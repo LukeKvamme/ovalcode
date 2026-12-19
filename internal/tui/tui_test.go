@@ -653,4 +653,22 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 	if app.totalInput != 42000 || !strings.Contains(app.viewport.GetContent(), "greedy mesher") {
 		t.Errorf("expected SessionSwitchedEvent to replay history and restore totals: totalInput=%d", app.totalInput)
 	}
+
+	// Test top-level `/` predictive command popup and `/sessio` Tab autocomplete.
+	app.composer.SetValue("/")
+	app.syncSuggestions()
+	if len(app.suggestions) < 8 {
+		t.Fatalf("expected bare '/' to show primary slash commands, got %d", len(app.suggestions))
+	}
+
+	app.composer.SetValue("/sessio")
+	app.syncSuggestions()
+	if len(app.suggestions) == 0 || app.suggestions[0].label != "/sessions" {
+		t.Fatalf("expected '/sessio' to predict '/sessions' first, got %+v", app.suggestions)
+	}
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	app = m.(*App)
+	if app.composer.Value() != "/sessions" {
+		t.Errorf("expected Tab on '/sessio' to complete '/sessions', got %q", app.composer.Value())
+	}
 }

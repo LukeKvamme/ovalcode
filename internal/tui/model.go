@@ -641,12 +641,42 @@ func (a *App) rightRailWidth() int {
 	return w
 }
 
+const maxSuggestionRows = 7
+
+type slashCmdMeta struct {
+	name       string
+	desc       string
+	insertText string // optional trailing space when arg is expected
+	primary    bool
+}
+
+var slashCommands = []slashCmdMeta{
+	{name: "/model", desc: "open multi-provider model picker or switch model", insertText: "/model", primary: true},
+	{name: "/effort", desc: "set thinking/effort level (auto, off, low, med, high, max)", insertText: "/effort ", primary: true},
+	{name: "/thinking", desc: "alias for /effort", insertText: "/thinking ", primary: false},
+	{name: "/sessions", desc: "search & switch past sessions (alias: /resume)", insertText: "/sessions", primary: true},
+	{name: "/resume", desc: "alias for /sessions", insertText: "/resume", primary: false},
+	{name: "/settings", desc: "toggle tiles, auto-resume, defaults & sandbox lifecycle", insertText: "/settings", primary: true},
+	{name: "/stats", desc: "cumulative session, project, sandbox & global cost/tokens", insertText: "/stats", primary: true},
+	{name: "/sandbox", desc: "manage workspace microVM (status, reset, stop)", insertText: "/sandbox ", primary: true},
+	{name: "/compact", desc: "summarize older turns to reclaim context", insertText: "/compact", primary: true},
+	{name: "/new", desc: "start a fresh session (keeps sandbox)", insertText: "/new", primary: true},
+	{name: "/help", desc: "toggle right-side help guide", insertText: "/help", primary: true},
+	{name: "/quit", desc: "stop sandbox & exit oval", insertText: "/quit", primary: true},
+	{name: "/show-thinking", desc: "toggle right-side live Thinking tile", insertText: "/show-thinking ", primary: false},
+	{name: "/show-tools", desc: "toggle right-side live Tools tile", insertText: "/show-tools ", primary: false},
+	{name: "/default", desc: "save active model and/or effort as default", insertText: "/default ", primary: false},
+	{name: "/agent", desc: "list or switch .oval/agents.json persona", insertText: "/agent ", primary: false},
+	{name: "/clear", desc: "alias for /new", insertText: "/clear", primary: false},
+	{name: "/session", desc: "print current JSONL session ID & file path", insertText: "/session", primary: false},
+}
+
 func (a *App) popupHeight() int {
 	if len(a.suggestions) == 0 {
 		return 0
 	}
-	// Border top+bottom (2) + header hint line (1) + up to 6 option rows.
-	return 3 + min(len(a.suggestions), 6)
+	// Border top+bottom (2) + header hint line (1) + up to maxSuggestionRows option rows.
+	return 3 + min(len(a.suggestions), maxSuggestionRows)
 }
 
 func (a *App) layout() {
@@ -850,28 +880,77 @@ func (a *App) computeSuggestions() []suggestion {
 		}
 	}
 
+	// Top-level slash command prediction (e.g. "/", "/s", "/sessio", "/st", "/co").
+	if !strings.Contains(lower, " ") {
+		var prefixMatches, subMatches []suggestion
+		for _, c := range slashCommands {
+			if lower == "/" {
+				if c.primary {
+					prefixMatches = append(prefixMatches, suggestion{
+						label:       c.name,
+						description: c.desc,
+						insertText:  c.insertText,
+					})
+				}
+				continue
+			}
+			if lower == c.name {
+				// Exact match for a zero-arg command: keep showing it subtly only if there are longer siblings (e.g. /set -> /settings).
+				continue
+			}
+			if strings.HasPrefix(c.name, lower) {
+				prefixMatches = append(prefixMatches, suggestion{
+					label:       c.name,
+					description: c.desc,
+					insertText:  c.insertText,
+				})
+			} else if len(lower) >= 2 && strings.Contains(c.name, strings.TrimPrefix(lower, "/")) {
+				subMatches = append(subMatches, suggestion{
+					label:       c.name,
+					description: c.desc,
+					insertText:  c.insertText,
+				})
+			}
+		}
+		return append(prefixMatches, subMatches...)
+	}
+
 	return nil
 }
 
 func (a *App) renderSuggestionsPopup() string {
 	var lines []string
-	lines = append(lines, a.theme.metaMuted.Render("Options  (↑/↓ pick • Tab fill • Enter apply • Esc close)"))
-	shown := min(len(a.suggestions), 6)
-	for i := 0; i < shown; i++ {
+	total := len(a.suggestions)
+	hdr := "Options  (↑/↓ pick • Tab fill • Enter apply • Esc close)"
+	if total > maxSuggestionRows {
+		hdr = fmt.Sprintf("Options (%d matches — ↑/↓ scroll • Tab fill • Enter apply • Esc close)", total)
+	}
+	lines = append(lines, a.theme.metaMuted.Render(hdr))
+
+	shown := min(total, maxSuggestionRows)
+	start := 0
+	if a.suggestPicked && a.suggestIdx >= shown {
+		start = a.suggestIdx - shown + 1
+	}
+	if start+shown > total {
+		start = max(0, total-shown)
+	}
+
+	for i := start; i < start+shown; i++ {
 		s := a.suggestions[i]
 		marker := "  "
 		if s.active {
 			marker = a.theme.suggestActive.Render("● ")
 		}
 		cursor := "  "
-		lbl := a.theme.suggestItem.Render(fmt.Sprintf("%-12s", s.label))
+		lbl := a.theme.suggestItem.Render(fmt.Sprintf("%-15s", s.label))
 		if a.suggestPicked && i == a.suggestIdx {
 			cursor = a.theme.suggestSel.Render("▸ ")
-			lbl = a.theme.suggestSel.Render(fmt.Sprintf("%-12s", s.label))
+			lbl = a.theme.suggestSel.Render(fmt.Sprintf("%-15s", s.label))
 		}
 		lines = append(lines, cursor+marker+lbl+" "+a.theme.metaMuted.Render(s.description))
 	}
-	w := max(10, a.width-2)
+	w := max(10, a.width)
 	return a.theme.suggestBox.Width(w).Render(strings.Join(lines, "\n"))
 }
 
