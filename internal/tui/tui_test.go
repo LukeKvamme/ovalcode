@@ -14,6 +14,7 @@ import (
 
 	"ovalcode/internal/config"
 	"ovalcode/internal/core"
+	"ovalcode/internal/git"
 	"ovalcode/internal/llm"
 	"ovalcode/internal/sandbox"
 	"ovalcode/internal/session"
@@ -36,12 +37,25 @@ type stubEngine struct {
 	thinking           string
 	reloadedPrompts    int
 	canceled           bool
+	approvalID         string
+	approvalDecision   core.ApprovalDecision
+	gitStatus          *git.StatusReport
+	gitWorktrees       []git.Worktree
+	gitDiffOut         string
+	gitCommitDraft     string
+	gitCommittedMsg    string
+	gitPushed          string
+	gitCreatedWT       string
 }
 
 func (s *stubEngine) Events() <-chan core.Event  { return s.events }
 func (s *stubEngine) Config() *config.Resolved   { return s.cfg }
 func (s *stubEngine) SendMessage(t string) error { s.sent = append(s.sent, t); return nil }
 func (s *stubEngine) CancelTurn()                { s.canceled = true }
+func (s *stubEngine) RespondApproval(id string, dec core.ApprovalDecision) {
+	s.approvalID = id
+	s.approvalDecision = dec
+}
 func (s *stubEngine) SwitchModel(n string) error { s.switched = n; return nil }
 func (s *stubEngine) SelectModel(prof, model string) error {
 	s.selectedProfile = prof
@@ -133,6 +147,60 @@ func (s *stubEngine) GlobalStats() (*session.StatsReport, error) {
 		},
 	}, nil
 }
+func (s *stubEngine) GitStatus(context.Context) (*git.StatusReport, error) {
+	if s.gitStatus != nil {
+		return s.gitStatus, nil
+	}
+	return &git.StatusReport{Repo: git.RepoInfo{IsGitRepo: true, Branch: "main"}}, nil
+}
+func (s *stubEngine) GitInit(context.Context) error { return nil }
+func (s *stubEngine) GitDiff(context.Context, bool, string) (string, error) {
+	if s.gitDiffOut != "" {
+		return s.gitDiffOut, nil
+	}
+	return "diff --git a/a.go b/a.go\n@@ -1 +1 @@\n-old\n+new\n", nil
+}
+func (s *stubEngine) GitStage(context.Context, ...string) error      { return nil }
+func (s *stubEngine) GitStageAll(context.Context) error              { return nil }
+func (s *stubEngine) GitUnstage(context.Context, ...string) error    { return nil }
+func (s *stubEngine) GitUnstageAll(context.Context) error            { return nil }
+func (s *stubEngine) GitDiscard(context.Context, string, bool) error { return nil }
+func (s *stubEngine) GitCommit(_ context.Context, msg string) (git.CommitResult, error) {
+	s.gitCommittedMsg = msg
+	return git.CommitResult{ShortSHA: "abc1234", Subject: msg}, nil
+}
+func (s *stubEngine) GitGenerateCommitMessage(context.Context) (string, error) {
+	if s.gitCommitDraft != "" {
+		return s.gitCommitDraft, nil
+	}
+	return "feat: drafted message", nil
+}
+func (s *stubEngine) GitFetch(context.Context, string) (string, error)  { return "Fetched origin", nil }
+func (s *stubEngine) GitPullFF(context.Context, string) (string, error) { return "Already up to date.", nil }
+func (s *stubEngine) GitPushPreview(context.Context, string, string) (*git.PushPlan, error) {
+	return &git.PushPlan{
+		Remote:      "origin",
+		Branch:      "main",
+		IsProtected: true,
+		Commits:     []git.CommitEntry{{ShortSHA: "abc1234", Subject: "feat: test", RelTime: "1m ago"}},
+	}, nil
+}
+func (s *stubEngine) GitPush(_ context.Context, remote, branch string) (string, error) {
+	s.gitPushed = remote + "/" + branch
+	return "Pushed " + branch, nil
+}
+func (s *stubEngine) GitWorktreeList(context.Context) ([]git.Worktree, error) {
+	return s.gitWorktrees, nil
+}
+func (s *stubEngine) GitWorktreeAdd(_ context.Context, branch, _ string) (*git.Worktree, error) {
+	s.gitCreatedWT = branch
+	return &git.Worktree{Branch: branch, Path: "/tmp/wt/" + branch, Managed: true}, nil
+}
+func (s *stubEngine) GitWorktreeRemove(context.Context, string, bool) error { return nil }
+func (s *stubEngine) GitCheckMerge(context.Context, string) (bool, []string, string, error) {
+	return true, nil, " enemy.gd | 10 ++++++++++", nil
+}
+func (s *stubEngine) GitMergeBranch(context.Context, string) (string, error) { return "Merged", nil }
 
 func TestTUIRenderingEventsAndCommands(t *testing.T) {
 	cfg, err := config.Load(t.TempDir(), t.TempDir())
@@ -835,5 +903,147 @@ func TestToolsTileTurnDividers(t *testing.T) {
 	got := app.toolsVP.GetContent()
 	if gotDividers := strings.Count(got, strings.Repeat("─", 24)); gotDividers != 1 {
 		t.Fatalf("expected 1 turn divider between Turn 1 and Turn 3 tools, got %d:\n%s", gotDividers, got)
+	}
+}
+
+func TestGitPanelHeaderTelemetryAndApprovalBanner(t *testing.T) {
+	cfg, err := config.Load(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &stubEngine{
+		cfg:            cfg,
+		events:         make(chan core.Event, 8),
+		thinking:       config.ThinkingAuto,
+		gitCommitDraft: "feat: wire enemy AI",
+		gitStatus: &git.StatusReport{
+			Repo: git.RepoInfo{
+				IsGitRepo:   true,
+				Branch:      "main",
+				Upstream:    "origin/main",
+				Ahead:       2,
+				Behind:      1,
+				Dirty:       true,
+				StagedCount: 1,
+			},
+			Files: []git.FileChange{
+				{Path: "enemy.gd", IndexStatus: 'M', WorktreeStatus: ' ', Staged: true},
+			},
+			Remotes: []string{"origin"},
+			RecentCommits: []git.CommitEntry{
+				{ShortSHA: "abc1234", Subject: "initial commit", RelTime: "2m ago"},
+			},
+		},
+		gitWorktrees: []git.Worktree{
+			{Path: "/tmp/my-game", Branch: "main", IsMain: true},
+			{Path: "/home/oval/.oval/worktrees/my-game/enemy-ai", Branch: "enemy-ai", Managed: true},
+		},
+	}
+
+	app := NewApp(eng)
+	m, _ := app.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	app = m.(*App)
+
+	// 1. Live GitStatusEvent updates header with ahead/behind counts.
+	m, _ = app.Update(coreEventMsg{
+		ev: core.GitStatusEvent{Info: eng.gitStatus.Repo},
+		ok: true,
+	})
+	app = m.(*App)
+	if !strings.Contains(app.View().Content, "git:main* ↑2 ↓1") {
+		t.Fatalf("expected header to show git:main* ↑2 ↓1:\n%s", app.View().Content)
+	}
+
+	// 2. Interactive ApprovalRequestedEvent banner renders warning and routes [a] Allow for session.
+	m, _ = app.Update(coreEventMsg{
+		ev: core.ApprovalRequestedEvent{
+			ID:       "req-1",
+			Kind:     "tool_call",
+			ToolName: "git_push",
+			Target:   tools.TargetHost,
+			Summary:  "Host git push: main -> origin/main (2 commit(s))",
+			Warning:  `Pushing directly to protected branch "main"!`,
+			Diff:     "abc1234  initial commit",
+		},
+		ok: true,
+	})
+	app = m.(*App)
+	apprView := app.View().Content
+	if !strings.Contains(apprView, "Approval Required") || !strings.Contains(apprView, "protected branch") {
+		t.Fatalf("expected approval banner with protected branch warning:\n%s", apprView)
+	}
+	m, _ = app.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
+	app = m.(*App)
+	if app.pendingApproval != nil || eng.approvalID != "req-1" || eng.approvalDecision != core.ApprovalAllowSession {
+		t.Fatalf("expected [a] to resolve ApprovalAllowSession, pending=%v id=%q dec=%q",
+			app.pendingApproval, eng.approvalID, eng.approvalDecision)
+	}
+
+	// 3. Open /git drawer, load status, open commit input, AI draft (Ctrl+G), and commit.
+	cmd := app.handleSlashCommand("/git")
+	if !app.gitOpen || cmd == nil {
+		t.Fatal("expected /git to open right-side Git panel and trigger load cmd")
+	}
+	m, _ = app.Update(cmd())
+	app = m.(*App)
+	if !strings.Contains(app.View().Content, "enemy.gd") {
+		t.Fatalf("expected Changes tab to list enemy.gd:\n%s", app.View().Content)
+	}
+
+	// Open commit input (`c`), draft via Ctrl+G, press Enter to commit.
+	m, _ = app.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
+	app = m.(*App)
+	m, draftCmd := app.Update(tea.KeyPressMsg{Code: 'g', Mod: tea.ModCtrl})
+	app = m.(*App)
+	if draftCmd == nil {
+		t.Fatal("expected Ctrl+G in commit mode to trigger AI draft cmd")
+	}
+	m, _ = app.Update(draftCmd())
+	app = m.(*App)
+	if app.gitInput.Value() != "feat: wire enemy AI" {
+		t.Fatalf("expected drafted commit message in gitInput, got %q", app.gitInput.Value())
+	}
+	m, commitCmd := app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	app = m.(*App)
+	if commitCmd == nil {
+		t.Fatal("expected Enter to trigger commit cmd")
+	}
+	m, _ = app.Update(commitCmd())
+	app = m.(*App)
+	if eng.gitCommittedMsg != "feat: wire enemy AI" {
+		t.Fatalf("expected commit message 'feat: wire enemy AI', got %q", eng.gitCommittedMsg)
+	}
+
+	// Tab to Sync tab -> press `p` for push preview -> press `y` to confirm push.
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	app = m.(*App)
+	if app.gitTab != 1 {
+		t.Fatalf("expected Tab to switch to Sync tab (1), got %d", app.gitTab)
+	}
+	m, previewCmd := app.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	app = m.(*App)
+	m, _ = app.Update(previewCmd())
+	app = m.(*App)
+	if app.gitMode != "confirm_push" || !strings.Contains(app.View().Content, "protected branch") {
+		t.Fatalf("expected push confirmation preview, mode=%q", app.gitMode)
+	}
+	m, pushCmd := app.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	app = m.(*App)
+	m, _ = app.Update(pushCmd())
+	app = m.(*App)
+	if eng.gitPushed != "origin/main" {
+		t.Fatalf("expected confirmed push to origin/main, got %q", eng.gitPushed)
+	}
+
+	// Tab to Worktrees tab -> lists managed worktree -> `n` creates new worktree -> Esc closes /git.
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	app = m.(*App)
+	if app.gitTab != 2 || !strings.Contains(app.View().Content, "enemy-ai") {
+		t.Fatalf("expected Worktrees tab (2) listing enemy-ai, tab=%d", app.gitTab)
+	}
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	app = m.(*App)
+	if app.gitOpen {
+		t.Errorf("expected Esc to close /git drawer")
 	}
 }

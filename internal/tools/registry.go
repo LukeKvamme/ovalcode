@@ -29,6 +29,7 @@ var (
 // ExecEnv provides execution capabilities and limits for a tool invocation.
 type ExecEnv struct {
 	Sandbox        sandbox.Instance
+	WorkspaceDir   string // Host workspace directory (used only by audited host-mediated tools such as git_*)
 	MaxOutputBytes int
 	DefaultTimeout time.Duration
 	OnOutput       func(stream string, chunk []byte)
@@ -64,6 +65,13 @@ type Tool interface {
 	Target() ExecutionTarget
 	ReadOnly() bool
 	Execute(ctx context.Context, env ExecEnv, rawArgs json.RawMessage) Result
+}
+
+// ApprovalAwareTool is implemented by tools (such as host-mediated Git write tools) that
+// require explicit user approval unless listed in the active global agent's approved_tools,
+// even when global approval_policy is "auto".
+type ApprovalAwareTool interface {
+	NeedsApproval() bool
 }
 
 // Registry stores available tools and enforces the sandbox-by-default / host-allowlist boundary.
@@ -104,6 +112,20 @@ func (r *Registry) Register(t Tool) error {
 		return fmt.Errorf("tools: invalid execution target %q for tool %q", target, name)
 	}
 
+	r.tools[name] = t
+	return nil
+}
+
+// registerAuditedHostTool registers a built-in, tightly constrained host-mediated tool
+// (such as internal/git operations) without opening the global host_allowlist to arbitrary host tools.
+func (r *Registry) registerAuditedHostTool(t Tool) error {
+	name := strings.TrimSpace(t.Name())
+	if name == "" {
+		return errors.New("tools: tool name must not be empty")
+	}
+	if _, exists := r.tools[name]; exists {
+		return fmt.Errorf("%w: %q", ErrDuplicateTool, name)
+	}
 	r.tools[name] = t
 	return nil
 }

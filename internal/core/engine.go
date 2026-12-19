@@ -76,10 +76,11 @@ type Engine struct {
 	totalCostUSD   float64
 	modelCtxCache  map[string]int // "profile:model" -> discovered context window
 	turnSeq        int
-	turnActive    bool
-	cancelTurn    context.CancelFunc
-	turnDone      chan struct{}
-	approvals     map[string]chan ApprovalDecision
+	turnActive      bool
+	cancelTurn      context.CancelFunc
+	turnDone        chan struct{}
+	approvals       map[string]chan ApprovalDecision
+	sessionApproved map[string]bool
 }
 
 // NewEngine constructs an Engine from Options. Call Start(ctx) before sending messages.
@@ -101,6 +102,9 @@ func NewEngine(opts Options) (*Engine, error) {
 	reg := tools.NewRegistry(opts.Config.Settings.Tools.HostAllowlist)
 	if err := tools.RegisterBuiltins(reg); err != nil {
 		return nil, fmt.Errorf("register built-in sandbox tools: %w", err)
+	}
+	if err := tools.RegisterBuiltinGitTools(reg); err != nil {
+		return nil, fmt.Errorf("register built-in host git tools: %w", err)
 	}
 
 	mode := sandbox.Mode(opts.Config.Settings.Sandbox.Mode)
@@ -158,9 +162,10 @@ func NewEngine(opts Options) (*Engine, error) {
 		activeModel:    modelProfileName,
 		activeThinking: thinkingLevel,
 		activeAgent:    agentName,
-		contextLimit:   profile.EffectiveContextWindow(),
-		modelCtxCache:  make(map[string]int),
-		approvals:      make(map[string]chan ApprovalDecision),
+		contextLimit:    profile.EffectiveContextWindow(),
+		modelCtxCache:   make(map[string]int),
+		approvals:       make(map[string]chan ApprovalDecision),
+		sessionApproved: make(map[string]bool),
 	}, nil
 }
 
@@ -274,6 +279,10 @@ func (e *Engine) Start(ctx context.Context) error {
 		Workspace:       e.cfg.WorkspaceDir,
 		Mode:            e.sbxMode,
 		Branch:          gitInfo.Branch,
+		Upstream:        gitInfo.Upstream,
+		Ahead:           gitInfo.Ahead,
+		Behind:          gitInfo.Behind,
+		IsWorktree:      gitInfo.IsWorktree,
 		DirtyTree:       gitInfo.Dirty,
 		DirtyCount:      gitInfo.ChangedCount,
 		ModelProfile:    activeModel,
@@ -1586,6 +1595,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 			if willAutoCompact {
 				e.maybeAutoCompact(ctx, used, limit)
 			}
+			e.refreshGitStatus(ctx)
 			if stopReason == "" {
 				stopReason = "stop"
 			}
@@ -1633,6 +1643,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 			callID := tc.ID
 			res, actualTarget := e.registry.Execute(ctx, tools.ExecEnv{
 				Sandbox:        inst,
+				WorkspaceDir:   e.cfg.WorkspaceDir,
 				MaxOutputBytes: e.cfg.Settings.Tools.MaxOutputBytes,
 				DefaultTimeout: time.Duration(e.cfg.Settings.Tools.DefaultCommandTimeoutSeconds) * time.Second,
 				OnOutput: func(stream string, chunk []byte) {
@@ -1657,9 +1668,13 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 			})
 
 			e.appendToolResult(tc, actualTarget, res, dur)
+			if strings.HasPrefix(tc.Name, "git_") && !res.IsError {
+				e.refreshGitStatus(ctx)
+			}
 		}
 	}
 
+	e.refreshGitStatus(ctx)
 	e.emit(WarningEvent{
 		Code:    "max_steps",
 		Message: fmt.Sprintf("Stopped after reaching max tool steps per turn (%d).", e.opts.MaxStepsPerTurn),
@@ -1668,28 +1683,58 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 }
 
 func (e *Engine) checkApproval(ctx context.Context, tc llm.ToolCall, target tools.ExecutionTarget) bool {
-	policy := e.cfg.Settings.ApprovalPolicy
-	if policy == "" || policy == config.ApprovalAuto {
-		return true
-	}
-	if policy == config.ApprovalTiered {
-		if registered, ok := e.registry.Get(tc.Name); ok && registered.ReadOnly() && target == tools.TargetSandbox {
-			return true
+	registered, hasReg := e.registry.Get(tc.Name)
+
+	// Determine whether approval is required by the tool itself (e.g. host-mediated git write tools)
+	// or by the configured global approval_policy.
+	needsApproval := false
+	if hasReg {
+		if aa, ok := registered.(tools.ApprovalAwareTool); ok && aa.NeedsApproval() {
+			needsApproval = true
 		}
 	}
+	policy := e.cfg.Settings.ApprovalPolicy
+	switch policy {
+	case config.ApprovalStrict:
+		needsApproval = true
+	case config.ApprovalTiered:
+		if !hasReg || !registered.ReadOnly() || target != tools.TargetSandbox {
+			needsApproval = true
+		}
+	}
+	if !needsApproval {
+		return true
+	}
+
+	// Honor explicit per-session allows and trusted global agent approved_tools.
+	e.mu.Lock()
+	if e.sessionApproved[tc.Name] {
+		e.mu.Unlock()
+		return true
+	}
+	activeAgent := e.activeAgent
+	e.mu.Unlock()
+	if agentCfg, ok := e.cfg.Agent(activeAgent); ok && agentCfg.IsToolApproved(tc.Name) {
+		return true
+	}
+
+	reqEv := e.buildApprovalEvent(ctx, tc, target)
+
 	ch := make(chan ApprovalDecision, 1)
 	e.mu.Lock()
 	e.approvals[tc.ID] = ch
 	e.mu.Unlock()
 
-	e.emit(ApprovalRequestedEvent{
-		ID:      tc.ID,
-		Kind:    "tool_call",
-		Summary: fmt.Sprintf("Run %s (%s): %s", tc.Name, target, formatArgsPreview(tc.Arguments)),
-	})
+	e.emit(reqEv)
 
 	select {
 	case dec := <-ch:
+		if dec == ApprovalAllowSession {
+			e.mu.Lock()
+			e.sessionApproved[tc.Name] = true
+			e.mu.Unlock()
+			return true
+		}
 		return dec == ApprovalApprove
 	case <-ctx.Done():
 		e.mu.Lock()
@@ -1697,6 +1742,58 @@ func (e *Engine) checkApproval(ctx context.Context, tc llm.ToolCall, target tool
 		e.mu.Unlock()
 		return false
 	}
+}
+
+func (e *Engine) buildApprovalEvent(ctx context.Context, tc llm.ToolCall, target tools.ExecutionTarget) ApprovalRequestedEvent {
+	ev := ApprovalRequestedEvent{
+		ID:       tc.ID,
+		Kind:     "tool_call",
+		ToolName: tc.Name,
+		Target:   target,
+		Summary:  fmt.Sprintf("Run %s (%s): %s", tc.Name, target, formatArgsPreview(tc.Arguments)),
+	}
+	switch tc.Name {
+	case "git_push":
+		var args struct {
+			Remote string `json:"remote"`
+			Branch string `json:"branch"`
+		}
+		_ = json.Unmarshal(tc.Arguments, &args)
+		if plan, err := git.PushPreview(ctx, e.cfg.WorkspaceDir, args.Remote, args.Branch); err == nil {
+			ev.Summary = fmt.Sprintf("Host git push: %s -> %s/%s (%d commit(s))", plan.Branch, plan.Remote, plan.Branch, len(plan.Commits))
+			if plan.IsProtected {
+				ev.Warning = fmt.Sprintf("Pushing directly to protected branch %q!", plan.Branch)
+			}
+			var lines []string
+			for _, c := range plan.Commits {
+				lines = append(lines, fmt.Sprintf("%s  %s (%s)", c.ShortSHA, c.Subject, c.RelTime))
+			}
+			if len(lines) > 0 {
+				ev.Diff = strings.Join(lines, "\n")
+			}
+		}
+	case "git_commit":
+		var args struct {
+			Message string `json:"message"`
+		}
+		_ = json.Unmarshal(tc.Arguments, &args)
+		if msg := strings.TrimSpace(args.Message); msg != "" {
+			first, _, _ := strings.Cut(msg, "\n")
+			ev.Summary = fmt.Sprintf("Host git commit: %q", first)
+		}
+		if rep, err := git.Status(ctx, e.cfg.WorkspaceDir); err == nil && rep.Repo.IsGitRepo {
+			var staged []string
+			for _, f := range rep.Files {
+				if f.Staged {
+					staged = append(staged, fmt.Sprintf("  %s %s", f.StatusBadge(), f.Path))
+				}
+			}
+			if len(staged) > 0 {
+				ev.Diff = "Staged files:\n" + strings.Join(staged, "\n")
+			}
+		}
+	}
+	return ev
 }
 
 func (e *Engine) appendToolResult(tc llm.ToolCall, target tools.ExecutionTarget, res tools.Result, dur time.Duration) {

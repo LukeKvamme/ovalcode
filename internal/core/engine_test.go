@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -628,5 +629,140 @@ func TestEngineSystemPromptOverrideAgentsMDAndHotReload(t *testing.T) {
 	sp2 := scripted.seen[1].SystemPrompt
 	if !strings.Contains(sp2, "REPO OVERRIDE PROMPT") || strings.Contains(sp2, "GLOBAL BASE PROMPT") || !strings.Contains(sp2, "PROJECT AGENTS GUIDE") {
 		t.Fatalf("Turn 2 SystemPrompt did not hot-swap global for repo override:\n%s", sp2)
+	}
+}
+
+func TestEngineGitApprovalFlowAndApprovedTools(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = ws
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "dev@ovalcode.local")
+	runGit("config", "user.name", "Oval Dev")
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "b.txt"), []byte("world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-approve ONLY `git_commit` in trusted global ~/.oval/agents.json (NOT `git_stage`!).
+	if err := os.WriteFile(filepath.Join(globalDir, "agents.json"), []byte(`{
+		"agents": {
+			"default": {
+				"description": "test",
+				"approved_tools": ["git_commit"]
+			}
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.ApprovalPolicy = config.ApprovalAuto // Host git write tools MUST STILL prompt unless in approved_tools!
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {Dialect: config.DialectOpenAICompat, BaseURL: "http://localhost:9999/v1", Model: "test-llm"},
+	}
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scripted := &scriptedProvider{
+		profile: cfg.Settings.Models["test-model"],
+		turns: [][]llm.StreamEvent{
+			// Step 1: request git_stage a.txt (should prompt -> we respond AllowSession!),
+			//         request git_stage b.txt (should NOT prompt again!),
+			//         request git_commit (pre-approved in global agents.json -> should NOT prompt!).
+			{
+				{Type: llm.EventToolCall, ToolCall: &llm.ToolCall{ID: "g1", Name: "git_stage", Arguments: json.RawMessage(`{"paths":["a.txt"]}`)}},
+				{Type: llm.EventToolCall, ToolCall: &llm.ToolCall{ID: "g2", Name: "git_stage", Arguments: json.RawMessage(`{"paths":["b.txt"]}`)}},
+				{Type: llm.EventToolCall, ToolCall: &llm.ToolCall{ID: "g3", Name: "git_commit", Arguments: json.RawMessage(`{"message":"feat: add a and b"}`)}},
+				{Type: llm.EventDone, StopReason: "tool_calls"},
+			},
+			// Step 2: finish turn.
+			{
+				{Type: llm.EventTextDelta, Text: "Committed both files!"},
+				{Type: llm.EventDone, StopReason: "stop"},
+			},
+			// Step 3: used by GitGenerateCommitMessage test below.
+			{
+				{Type: llm.EventTextDelta, Text: "feat: update c.txt"},
+				{Type: llm.EventDone, StopReason: "stop"},
+			},
+		},
+	}
+
+	eng, err := NewEngine(Options{
+		Config:          cfg,
+		SandboxProvider: sandbox.NewMockProvider(),
+		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
+			return scripted, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(ctx) }()
+	<-eng.Events() // SessionReadyEvent
+
+	if err := eng.SendMessage("stage and commit"); err != nil {
+		t.Fatal(err)
+	}
+
+	approvalPrompts := 0
+	for ev := range eng.Events() {
+		switch e := ev.(type) {
+		case ApprovalRequestedEvent:
+			approvalPrompts++
+			if e.ToolName != "git_stage" {
+				t.Fatalf("unexpected approval request for %q (git_commit should be pre-approved!)", e.ToolName)
+			}
+			eng.RespondApproval(e.ID, ApprovalAllowSession)
+		case TurnFinishedEvent:
+			goto turnDone
+		}
+	}
+turnDone:
+	if approvalPrompts != 1 {
+		t.Fatalf("expected exactly 1 approval prompt (g1 git_stage -> AllowSession, g2 skipped, g3 pre-approved), got %d", approvalPrompts)
+	}
+
+	// Verify commit landed cleanly in host repo!
+	rep, err := eng.GitStatus(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Repo.Dirty || len(rep.RecentCommits) != 1 || rep.RecentCommits[0].Subject != "feat: add a and b" {
+		t.Fatalf("expected clean repo with commit 'feat: add a and b', got %+v", rep)
+	}
+
+	// Verify GitGenerateCommitMessage works on staged diff.
+	if err := os.WriteFile(filepath.Join(ws, "c.txt"), []byte("third\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.GitStage(ctx, "c.txt"); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := eng.GitGenerateCommitMessage(ctx)
+	if err != nil || msg != "feat: update c.txt" {
+		t.Fatalf("GitGenerateCommitMessage() = (%q, %v), want 'feat: update c.txt'", msg, err)
 	}
 }

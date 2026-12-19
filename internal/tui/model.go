@@ -19,6 +19,7 @@ import (
 
 	"ovalcode/internal/config"
 	"ovalcode/internal/core"
+	"ovalcode/internal/git"
 	"ovalcode/internal/llm"
 	"ovalcode/internal/sandbox"
 	"ovalcode/internal/session"
@@ -30,6 +31,7 @@ type EngineClient interface {
 	Config() *config.Resolved
 	SendMessage(text string) error
 	CancelTurn()
+	RespondApproval(id string, decision core.ApprovalDecision)
 	SwitchModel(name string) error
 	SelectModel(profileName, modelID string) error
 	DiscoverAllModels(ctx context.Context) (*core.ModelCatalog, error)
@@ -55,6 +57,27 @@ type EngineClient interface {
 	SwitchSession(path string) error
 	WorkspaceStats() (*session.StatsReport, error)
 	GlobalStats() (*session.StatsReport, error)
+
+	// Host-side Git operations
+	GitStatus(ctx context.Context) (*git.StatusReport, error)
+	GitInit(ctx context.Context) error
+	GitDiff(ctx context.Context, staged bool, path string) (string, error)
+	GitStage(ctx context.Context, paths ...string) error
+	GitStageAll(ctx context.Context) error
+	GitUnstage(ctx context.Context, paths ...string) error
+	GitUnstageAll(ctx context.Context) error
+	GitDiscard(ctx context.Context, path string, untracked bool) error
+	GitCommit(ctx context.Context, message string) (git.CommitResult, error)
+	GitGenerateCommitMessage(ctx context.Context) (string, error)
+	GitFetch(ctx context.Context, remote string) (string, error)
+	GitPullFF(ctx context.Context, remote string) (string, error)
+	GitPushPreview(ctx context.Context, remote, branch string) (*git.PushPlan, error)
+	GitPush(ctx context.Context, remote, branch string) (string, error)
+	GitWorktreeList(ctx context.Context) ([]git.Worktree, error)
+	GitWorktreeAdd(ctx context.Context, branch, baseRef string) (*git.Worktree, error)
+	GitWorktreeRemove(ctx context.Context, wtPath string, force bool) error
+	GitCheckMerge(ctx context.Context, branch string) (clean bool, conflicts []string, diffStat string, err error)
+	GitMergeBranch(ctx context.Context, branch string) (string, error)
 }
 
 type coreEventMsg struct {
@@ -145,6 +168,10 @@ type App struct {
 	workspace     string
 	mode          sandbox.Mode
 	branch        string
+	upstream      string
+	ahead         int
+	behind        int
+	isWorktree    bool
 	dirtyTree     bool
 	modelProfile  string
 	modelName     string
@@ -193,6 +220,29 @@ type App struct {
 	sessionFilter     textinput.Model
 	sessionPickerIdx  int
 	sessionScrollTop  int
+
+	gitOpen         bool
+	gitTab          int // 0=Changes, 1=Sync, 2=Worktrees
+	gitLoading      bool
+	gitStatus       *git.StatusReport
+	gitWorktrees    []git.Worktree
+	gitFileIdx      int
+	gitFileScroll   int
+	gitWTIdx        int
+	gitMsg          string
+	gitDiffOpen     bool
+	gitDiffTitle    string
+	gitDiffVP       viewport.Model
+	gitMode         string
+	gitInput        textinput.Model
+	gitPushPlan     *git.PushPlan
+	gitMergeBranch  string
+	gitMergeSummary string
+	gitMergeClean   bool
+	gitDiscardFile  *git.FileChange
+	gitRemoveWT     *git.Worktree
+
+	pendingApproval *core.ApprovalRequestedEvent
 
 	suggestions      []suggestion
 	suggestIdx       int
@@ -254,6 +304,14 @@ func NewApp(eng EngineClient) *App {
 	sf.Placeholder = "Search messages, ID, or model..."
 	sf.SetWidth(36)
 
+	gi := textinput.New()
+	gi.Placeholder = "Commit message..."
+	gi.SetWidth(36)
+
+	gdVP := viewport.New()
+	gdVP.SoftWrap = false
+	gdVP.MouseWheelEnabled = true
+
 	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
 	sp.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("#7aa2f7"))
 
@@ -270,8 +328,10 @@ func NewApp(eng EngineClient) *App {
 		thinkingVP:       thinkVP,
 		toolsVP:          toolVP,
 		helpVP:           helpVP,
+		gitDiffVP:        gdVP,
 		modelFilter:      mf,
 		sessionFilter:    sf,
+		gitInput:         gi,
 		composer:         ta,
 		spin:             sp,
 		mode:             sandbox.ModeDirect,
@@ -356,6 +416,70 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.refreshViewport()
 		return a, nil
 
+	case gitStatusLoadedMsg:
+		a.handleGitLoaded(m)
+		return a, nil
+
+	case gitActionResultMsg:
+		a.gitLoading = false
+		if m.err != nil {
+			a.gitMsg = "✖ " + m.err.Error()
+			return a, nil
+		}
+		a.gitMsg = m.msg
+		return a, a.reloadGitCmd()
+
+	case gitDiffLoadedMsg:
+		a.gitLoading = false
+		if m.err != nil {
+			a.gitMsg = "✖ " + m.err.Error()
+			return a, nil
+		}
+		a.gitDiffTitle = m.title
+		a.gitDiffOpen = true
+		a.gitDiffVP.GotoTop()
+		a.gitDiffVP.SetContent(colorizeUnifiedDiff(m.diff, max(16, a.gitDiffVP.Width())))
+		return a, nil
+
+	case gitPushPreviewMsg:
+		a.gitLoading = false
+		if m.err != nil {
+			a.gitMsg = "✖ " + m.err.Error()
+			return a, nil
+		}
+		a.gitPushPlan = m.plan
+		a.gitMode = "confirm_push"
+		a.gitMsg = ""
+		return a, nil
+
+	case gitMergeCheckMsg:
+		a.gitLoading = false
+		if m.err != nil {
+			a.gitMsg = "✖ " + m.err.Error()
+			return a, nil
+		}
+		a.gitMergeBranch = m.branch
+		a.gitMergeClean = m.clean
+		if m.clean {
+			a.gitMergeSummary = m.diffStat
+		} else {
+			a.gitMergeSummary = strings.Join(m.conflicts, "\n")
+		}
+		a.gitMode = "confirm_wt_merge"
+		a.gitMsg = ""
+		return a, nil
+
+	case gitCommitDraftMsg:
+		a.gitLoading = false
+		if m.err != nil {
+			a.gitMsg = "✖ " + m.err.Error()
+			return a, nil
+		}
+		a.gitInput.SetValue(m.message)
+		a.gitInput.CursorEnd()
+		a.gitMsg = "✓ AI drafted commit message (edit or press Enter)"
+		return a, nil
+
 	case tea.MouseWheelMsg:
 		return a.handleMouseWheel(m)
 
@@ -365,6 +489,16 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyPressMsg:
 		key := m.String()
+
+		// Highest priority: interactive tool/action approval prompt.
+		if a.pendingApproval != nil {
+			return a.updateApprovalKey(m)
+		}
+
+		// When the right-side Git panel is open, route keys directly to it.
+		if a.gitOpen {
+			return a.updateGitPanelKey(m)
+		}
 
 		// When the right-side interactive Model Picker is open, route keys directly to it.
 		if a.modelPickerOpen {
@@ -584,6 +718,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	if a.gitOpen && (a.gitMode == "commit" || a.gitMode == "wt_add") {
+		var giCmd tea.Cmd
+		a.gitInput, giCmd = a.gitInput.Update(msg)
+		return a, giCmd
+	}
 	if a.modelPickerOpen {
 		var mfCmd tea.Cmd
 		a.modelFilter, mfCmd = a.modelFilter.Update(msg)
@@ -621,13 +760,15 @@ func (a *App) View() tea.View {
 			body = lipgloss.JoinHorizontal(lipgloss.Top, body, rail)
 		}
 		composerStyle := a.theme.composerFocus
-		if a.focusedTile != "" || a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen {
+		if a.focusedTile != "" || a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen || a.gitOpen || a.pendingApproval != nil {
 			composerStyle = a.theme.composerBox
 		}
 		composer := composerStyle.Width(a.width).Render(a.composer.View())
 		footer := a.renderFooter()
 		parts := []string{header, body}
-		if len(a.suggestions) > 0 {
+		if a.pendingApproval != nil {
+			parts = append(parts, a.renderApprovalBanner())
+		} else if len(a.suggestions) > 0 {
 			parts = append(parts, a.renderSuggestionsPopup())
 		}
 		parts = append(parts, composer, footer)
@@ -642,7 +783,7 @@ func (a *App) View() tea.View {
 }
 
 func (a *App) rightRailWidth() int {
-	if (!a.helpOpen && !a.modelPickerOpen && !a.settingsOpen && !a.sessionPickerOpen && !a.showThinkingTile && !a.showToolsTile) || a.width < 68 {
+	if (!a.helpOpen && !a.modelPickerOpen && !a.settingsOpen && !a.sessionPickerOpen && !a.gitOpen && !a.showThinkingTile && !a.showToolsTile) || a.width < 68 {
 		return 0
 	}
 	// Give the right rail generous width (~44%, up to 72 cols) so Thinking prose & tool logs read cleanly.
@@ -677,6 +818,7 @@ var slashCommands = []slashCmdMeta{
 	{name: "/resume", desc: "alias for /sessions", insertText: "/resume", primary: false},
 	{name: "/settings", desc: "toggle tiles, auto-resume, defaults & sandbox lifecycle", insertText: "/settings", primary: true},
 	{name: "/stats", desc: "cumulative session, project, sandbox & global cost/tokens", insertText: "/stats", primary: true},
+	{name: "/git", desc: "stage, diff, commit, sync (fetch/pull/push) & worktrees", insertText: "/git", primary: true},
 	{name: "/sandbox", desc: "manage workspace microVM (status, reset, stop)", insertText: "/sandbox ", primary: true},
 	{name: "/compact", desc: "compact now, or set auto-compact limit (e.g. /compact 70%)", insertText: "/compact", primary: true},
 	{name: "/new", desc: "start a fresh session (keeps sandbox)", insertText: "/new", primary: true},
@@ -703,7 +845,10 @@ func (a *App) layout() {
 		return
 	}
 	headerH := 1
-	popupH := a.popupHeight()
+	popupH := a.approvalBannerHeight()
+	if popupH == 0 {
+		popupH = a.popupHeight()
+	}
 	composerH := 5 // 3 inner rows + top/bottom border
 	footerH := 1
 	vpHeight := max(4, a.height-headerH-popupH-composerH-footerH)
@@ -718,8 +863,11 @@ func (a *App) layout() {
 		innerW := max(12, railW-4)
 		a.helpVP.SetWidth(innerW)
 		a.helpVP.SetHeight(max(1, vpHeight-5))
+		a.gitDiffVP.SetWidth(innerW)
+		a.gitDiffVP.SetHeight(max(3, vpHeight-10))
 		a.modelFilter.SetWidth(max(12, innerW-10))
 		a.sessionFilter.SetWidth(max(12, innerW-10))
+		a.gitInput.SetWidth(max(12, innerW-4))
 		if a.showThinkingTile && a.showToolsTile {
 			topH := vpHeight / 2
 			botH := vpHeight - topH
@@ -859,6 +1007,27 @@ func (a *App) computeSuggestions() []suggestion {
 					description: desc,
 					insertText:  "/compact " + lbl,
 					active:      pct == curPct,
+				})
+			}
+		}
+		return out
+	}
+
+	// /git <subcommand> -> show Git panel tabs
+	if strings.HasPrefix(lower, "/git ") {
+		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/git"))
+		subs := []struct{ name, desc string }{
+			{"changes", "stage, unstage, diff, discard & commit local changes"},
+			{"sync", "fetch, pull --ff-only, push & recent commit log"},
+			{"worktrees", "create, merge-check & manage ~/.oval/worktrees"},
+		}
+		var out []suggestion
+		for _, s := range subs {
+			if argPrefix == "" || strings.HasPrefix(s.name, argPrefix) {
+				out = append(out, suggestion{
+					label:       s.name,
+					description: s.desc,
+					insertText:  "/git " + s.name,
 				})
 			}
 		}
@@ -1006,6 +1175,10 @@ func (a *App) handleCoreEvent(ev core.Event) {
 		a.workspace = e.Workspace
 		a.mode = e.Mode
 		a.branch = e.Branch
+		a.upstream = e.Upstream
+		a.ahead = e.Ahead
+		a.behind = e.Behind
+		a.isWorktree = e.IsWorktree
 		a.dirtyTree = e.DirtyTree
 		a.modelProfile = e.ModelProfile
 		a.modelName = e.ModelName
@@ -1213,6 +1386,15 @@ func (a *App) handleCoreEvent(ev core.Event) {
 			}
 		}
 
+	case core.GitStatusEvent:
+		a.applyGitRepoInfo(e.Info)
+
+	case core.ApprovalRequestedEvent:
+		cp := e
+		a.pendingApproval = &cp
+		a.composer.Blur()
+		a.layout()
+
 	case core.InfoEvent:
 		a.entries = append(a.entries, viewEntry{kind: entryInfo, text: e.Message})
 
@@ -1248,6 +1430,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 			a.closeModelPicker()
 			a.closeSettings()
 			a.closeSessionPicker()
+			a.closeGitPanel()
 		}
 		a.layout()
 		if a.helpOpen {
@@ -1255,6 +1438,26 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 			a.refreshHelpContent()
 		}
 		return nil
+
+	case "/git":
+		sub := strings.ToLower(strings.TrimSpace(arg))
+		switch sub {
+		case "":
+			if a.gitOpen {
+				a.closeGitPanel()
+				return nil
+			}
+			return a.openGitPanel(0)
+		case "changes", "status", "diff":
+			return a.openGitPanel(0)
+		case "sync", "remote", "push", "pull", "fetch":
+			return a.openGitPanel(1)
+		case "worktrees", "worktree", "wt":
+			return a.openGitPanel(2)
+		default:
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Usage: /git [changes|sync|worktrees]"})
+			return nil
+		}
 
 	case "/settings", "/set":
 		if a.settingsOpen {
@@ -1281,6 +1484,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 			a.closeModelPicker()
 			a.closeSettings()
 			a.closeSessionPicker()
+			a.closeGitPanel()
 		}
 		a.layout()
 		if a.helpOpen {
@@ -1513,12 +1717,22 @@ func (a *App) renderHeader() string {
 
 	branchText := "no-git"
 	if a.branch != "" {
-		branchText = a.branch
+		prefix := ""
+		if a.isWorktree {
+			prefix = "wt:"
+		}
+		branchText = prefix + a.branch
 		if a.dirtyTree {
 			branchText += "*"
 		}
+		if a.ahead > 0 {
+			branchText += fmt.Sprintf(" ↑%d", a.ahead)
+		}
+		if a.behind > 0 {
+			branchText += fmt.Sprintf(" ↓%d", a.behind)
+		}
 	}
-	branchPart := a.theme.metaMuted.Render("git:" + truncatePlain(branchText, 16))
+	branchPart := a.theme.metaMuted.Render("git:" + truncatePlain(branchText, 24))
 
 	sbxStyle := a.theme.statusRunning
 	dot := "●"
@@ -1652,6 +1866,7 @@ func (a *App) refreshHelpContent() {
 			row("/thinking [lvl] or /effort [lvl]", "Set thinking/effort level (auto, off, low, medium, high, max)"),
 			row("/sessions [query]  (or /resume)", "Search & switch between past sessions for this project"),
 			row("/settings", "Toggle Thinking/Tools tiles, auto-resume, defaults & sandbox lifecycle"),
+			row("/git [changes|sync|worktrees]", "Stage, diff, commit, fetch/pull/push & manage worktrees"),
 			row("/sandbox [status|reset|stop]", "Inspect, recreate, or stop workspace microVM"),
 			row("/stats", "Cumulative Session / Project / Sandbox / Global cost & tokens"),
 			row("/compact [N%|off]", "Compact now, or set post-turn auto-compact threshold (e.g. /compact 70%)"),
@@ -1824,6 +2039,9 @@ func (a *App) renderStatsTab(innerW int) string {
 }
 
 func (a *App) renderRightRail(width, height int) string {
+	if a.gitOpen {
+		return a.renderGitPanel(width, height)
+	}
 	if a.sessionPickerOpen {
 		return a.renderSessionPicker(width, height)
 	}
@@ -2140,6 +2358,7 @@ func (a *App) openModelPicker() tea.Cmd {
 	a.helpOpen = false
 	a.settingsOpen = false
 	a.closeSessionPicker()
+	a.closeGitPanel()
 	a.modelPickerOpen = true
 	a.modelLoading = true
 	a.modelPickerIdx = 0
@@ -2463,6 +2682,9 @@ func (a *App) hitTestRightRail(x, y int) string {
 	if relY < 0 || relY >= a.viewport.Height() {
 		return ""
 	}
+	if a.gitOpen {
+		return "git"
+	}
 	if a.sessionPickerOpen {
 		return "sessions"
 	}
@@ -2503,6 +2725,12 @@ func (a *App) handleMouseWheel(m tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 	case "help":
 		a.helpVP, cmd = a.helpVP.Update(m)
 		return a, cmd
+	case "git":
+		if a.gitDiffOpen {
+			a.gitDiffVP, cmd = a.gitDiffVP.Update(m)
+			return a, cmd
+		}
+		return a, nil
 	case "sessions":
 		items := a.filteredSessions()
 		if len(items) > 0 {
@@ -2535,7 +2763,7 @@ func (a *App) handleMouseWheel(m tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 }
 
 func (a *App) handleMouseClick(m tea.MouseClickMsg) {
-	if a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen {
+	if a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen || a.gitOpen || a.pendingApproval != nil {
 		return
 	}
 	pos := m.Mouse()
@@ -2648,6 +2876,7 @@ func (a *App) openSettings() {
 	a.helpOpen = false
 	a.closeModelPicker()
 	a.closeSessionPicker()
+	a.closeGitPanel()
 	a.setTileFocus("")
 	a.composer.Blur()
 	a.settingsOpen = true
@@ -3149,6 +3378,7 @@ func (a *App) openSessionPicker(initialQuery string) {
 	a.helpOpen = false
 	a.closeModelPicker()
 	a.closeSettings()
+	a.closeGitPanel()
 	a.setTileFocus("")
 	a.composer.Blur()
 	a.sessionPickerOpen = true

@@ -2,7 +2,7 @@
 
 This document specifies how `ovalcode` handles local Git, remote Git (`fetch`/`pull`/`push`), `~/.oval/worktrees/<repo>/<branch>`, Clone Mode microVMs, host-mediated Git tools with per-agent `approved_tools`, and the `/git` TUI workflow.
 
-> **Status**: Design finalized — ready for phased implementation (see [`docs/ROADMAP.md`](ROADMAP.md)). No code changes from this design are implemented yet.
+> **Status**: **Phase 2A Complete** (host `internal/git` service, `approved_tools` trust boundary, host-mediated `git_*` tools, interactive approval banner, header `↑↓` telemetry, and tabbed `/git` TUI drawer). Next up: **Phase 2B** (Bundle-Synced Clone Mode + `Review` tab) and **Phase 2C** (One-TUI Multi-Lane Worktrees) — see [`docs/ROADMAP.md`](ROADMAP.md).
 
 ---
 

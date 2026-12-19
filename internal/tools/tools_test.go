@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -138,5 +141,72 @@ func TestTruncateOutput(t *testing.T) {
 	}
 	if !strings.Contains(out, "truncated") || !strings.HasPrefix(out, "aaa") || !strings.HasSuffix(out, "zzz") {
 		t.Fatalf("unexpected truncated output: %q", out)
+	}
+}
+
+func TestBuiltinGitToolsAndApprovalFlags(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry(nil)
+	if err := RegisterBuiltinGitTools(reg); err != nil {
+		t.Fatalf("RegisterBuiltinGitTools() error: %v", err)
+	}
+	// Arbitrary external TargetHost tools MUST still be rejected!
+	if err := reg.Register(fakeHostTool{name: "arbitrary_host", target: TargetHost}); !errors.Is(err, ErrHostToolNotAllowed) {
+		t.Fatalf("expected arbitrary host tool still rejected, got %v", err)
+	}
+
+	// Verify read-only vs approval-required metadata.
+	for _, ro := range []string{"git_status", "git_diff"} {
+		tool, ok := reg.Get(ro)
+		if !ok || !tool.ReadOnly() {
+			t.Fatalf("expected %s to be read-only", ro)
+		}
+		if aa, ok := tool.(ApprovalAwareTool); !ok || aa.NeedsApproval() {
+			t.Fatalf("expected %s NeedsApproval()==false", ro)
+		}
+	}
+	for _, rw := range []string{"git_stage", "git_commit", "git_fetch", "git_pull", "git_push"} {
+		tool, ok := reg.Get(rw)
+		if !ok || tool.ReadOnly() {
+			t.Fatalf("expected %s to be non-readonly", rw)
+		}
+		if aa, ok := tool.(ApprovalAwareTool); !ok || !aa.NeedsApproval() {
+			t.Fatalf("expected %s NeedsApproval()==true", rw)
+		}
+	}
+
+	// End-to-end git_status, git_stage, git_diff, git_commit on a real temp repo.
+	repo := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	run("init", "-b", "main")
+	run("config", "user.email", "test@ovalcode.local")
+	run("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env := ExecEnv{WorkspaceDir: repo, MaxOutputBytes: 4096}
+	res, target := reg.Execute(ctx, env, "git_status", json.RawMessage(`{}`))
+	if res.IsError || target != TargetHost || !strings.Contains(res.Content, "app.go") {
+		t.Fatalf("git_status unexpected: target=%q res=%+v", target, res)
+	}
+	res, _ = reg.Execute(ctx, env, "git_stage", json.RawMessage(`{"paths":["app.go"]}`))
+	if res.IsError {
+		t.Fatalf("git_stage failed: %+v", res)
+	}
+	res, _ = reg.Execute(ctx, env, "git_diff", json.RawMessage(`{"staged":true}`))
+	if res.IsError || !strings.Contains(res.Content, "+package main") {
+		t.Fatalf("git_diff staged unexpected: %+v", res)
+	}
+	res, _ = reg.Execute(ctx, env, "git_commit", json.RawMessage(`{"message":"feat: add app.go"}`))
+	if res.IsError || !strings.Contains(res.Content, "Committed") {
+		t.Fatalf("git_commit unexpected: %+v", res)
 	}
 }

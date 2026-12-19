@@ -314,9 +314,24 @@ type AgentsFile struct {
 
 // AgentConfig defines a named agent persona.
 type AgentConfig struct {
-	Description  string `json:"description,omitempty"`
-	Model        string `json:"model,omitempty"`
-	SystemPrompt string `json:"system_prompt"`
+	Description   string   `json:"description,omitempty"`
+	Model         string   `json:"model,omitempty"`
+	SystemPrompt  string   `json:"system_prompt"`
+	ApprovedTools []string `json:"approved_tools,omitempty"` // global ~/.oval/agents.json ONLY; stripped from repo .oval/agents.json
+}
+
+// IsToolApproved reports whether toolName is explicitly listed in this agent's trusted ApprovedTools list.
+func (a AgentConfig) IsToolApproved(toolName string) bool {
+	target := strings.TrimSpace(toolName)
+	if target == "" {
+		return false
+	}
+	for _, allowed := range a.ApprovedTools {
+		if strings.TrimSpace(allowed) == target {
+			return true
+		}
+	}
+	return false
 }
 
 // Resolved holds the merged effective configuration for a workspace.
@@ -495,12 +510,12 @@ func Load(globalDir, workspaceDir string) (*Resolved, error) {
 		mergeGlobalSettings(&res.Settings, gs)
 	}
 
-	// 2. Load global agents.json
+	// 2. Load trusted global agents.json
 	globalAgentsPath := filepath.Join(globalDir, "agents.json")
 	if ga, exists, err := readJSONFile[AgentsFile](globalAgentsPath); err != nil {
 		return nil, fmt.Errorf("load global agents (%s): %w", globalAgentsPath, err)
 	} else if exists {
-		mergeAgents(res.Agents, ga.Agents)
+		mergeAgents(res.Agents, ga.Agents, true)
 	}
 
 	// 3. Load repo-local .oval/settings.json with strict trust-boundary filtering
@@ -514,12 +529,13 @@ func Load(globalDir, workspaceDir string) (*Resolved, error) {
 			res.Warnings = append(res.Warnings, warnings...)
 		}
 
-		// 4. Load repo-local .oval/agents.json
+		// 4. Load repo-local .oval/agents.json (strip security-sensitive approved_tools)
 		repoAgentsPath := filepath.Join(repoOvalDir, "agents.json")
 		if ra, exists, err := readJSONFile[AgentsFile](repoAgentsPath); err != nil {
 			return nil, fmt.Errorf("load project agents (%s): %w", repoAgentsPath, err)
 		} else if exists {
-			mergeAgents(res.Agents, ra.Agents)
+			warnings := mergeAgents(res.Agents, ra.Agents, false)
+			res.Warnings = append(res.Warnings, warnings...)
 		}
 	}
 
@@ -1069,18 +1085,37 @@ func mergeRepoSettings(dst *Settings, repo Settings) (warnings []string) {
 	return warnings
 }
 
-func mergeAgents(dst, src map[string]AgentConfig) {
+func mergeAgents(dst, src map[string]AgentConfig, trusted bool) (warnings []string) {
 	for name, cfg := range src {
 		if strings.TrimSpace(name) == "" {
 			continue
 		}
-		if strings.TrimSpace(cfg.SystemPrompt) == "" {
-			if prev, ok := dst[name]; ok {
-				cfg.SystemPrompt = prev.SystemPrompt
+		prev, existed := dst[name]
+		if strings.TrimSpace(cfg.SystemPrompt) == "" && existed {
+			cfg.SystemPrompt = prev.SystemPrompt
+		}
+		if trusted {
+			var cleaned []string
+			for _, t := range cfg.ApprovedTools {
+				if tn := strings.TrimSpace(t); tn != "" && !slices.Contains(cleaned, tn) {
+					cleaned = append(cleaned, tn)
+				}
+			}
+			cfg.ApprovedTools = cleaned
+		} else {
+			if len(cfg.ApprovedTools) > 0 {
+				warnings = append(warnings, fmt.Sprintf("ignored repo .oval/agents.json agent %q \"approved_tools\" (security: auto-approved tools must be configured in global ~/.oval/agents.json)", name))
+			}
+			// Preserve trusted global ApprovedTools if the repo only customized description/prompt.
+			if existed {
+				cfg.ApprovedTools = slices.Clone(prev.ApprovedTools)
+			} else {
+				cfg.ApprovedTools = nil
 			}
 		}
 		dst[name] = cfg
 	}
+	return warnings
 }
 
 func approvalRank(policy string) (int, bool) {

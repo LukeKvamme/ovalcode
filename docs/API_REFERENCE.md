@@ -146,14 +146,18 @@ type Tool interface {
 ```
 
 - `NewRegistry(hostAllowlist []string) *Registry` — enforces explicit allowlist on `Register(t)` (rejects unlisted `TargetHost` tools with `ErrHostToolNotAllowed`).
-- `RegisterBuiltins(reg *Registry) error` — registers `bash`, `read_file`, `write_file`, `edit_file`, `list_files`, `grep` (all `TargetSandbox`).
+- `RegisterBuiltins(reg *Registry) error` — registers 6 sandbox tools (`bash`, `read_file`, `write_file`, `edit_file`, `list_files`, `grep`).
+- `RegisterBuiltinGitTools(reg *Registry) error` — registers 7 audited host-mediated Git tools (`git_status`, `git_diff` read-only; `git_stage`, `git_commit`, `git_fetch`, `git_pull`, `git_push` implementing `ApprovalAwareTool` so they prompt unless listed in global `~/.oval/agents.json` `approved_tools`).
 - `(*Registry).Execute(ctx, env, name, rawArgs) (Result, ExecutionTarget)` — validates tool existence & JSON validity (returning structured `IsError: true` errors for model self-correction) and caps outputs via `TruncateOutput(s, maxBytes)` (60% head + 35% tail).
 
 ---
 
 ### 1.6 `internal/git`
 
-- `Inspect(ctx context.Context, dir string) (*RepoInfo, error)` — non-fatal host inspection (`IsGitRepo`, `Root`, `Branch`, `HeadSHA`, `Dirty`, `ChangedCount`), handling unborn `HEAD` and missing `git` cleanly.
+- `Inspect(ctx, dir) (*RepoInfo, error)` / `Status(ctx, dir) (*StatusReport, error)` — non-fatal host inspection (`IsGitRepo`, `Root`, `Branch`, `HeadSHA`, `Upstream`, `Ahead`, `Behind`, `IsWorktree`, `Dirty`, `Files[]`, `Remotes[]`, `RecentCommits[]`).
+- `InitRepo(ctx, dir)` / `Diff(ctx, dir, staged, path)` / `Stage` / `StageAll` / `Unstage` / `UnstageAll` / `Discard` / `Remove` / `Commit` — local host Git mutations strictly validated within repo root.
+- `Fetch(ctx, dir, remote)` / `PullFF(ctx, dir, remote)` / `PushPreview(ctx, dir, remote, branch)` / `Push(ctx, dir, remote, branch)` — host-side remote ops inheriting host `$SSH_AUTH_SOCK`/credential helpers with `GIT_TERMINAL_PROMPT=0` + `BatchMode=yes`, refusing arbitrary URLs and `--force`.
+- `WorktreePath(globalDir, repoRoot, branch)` / `WorktreeList` / `WorktreeAdd` / `WorktreeRemove` / `CheckMerge` (`git merge-tree --write-tree`) / `MergeBranch` — managed `~/.oval/worktrees/<repo>/<branch>` lifecycle.
 
 ---
 
@@ -167,6 +171,7 @@ type Tool interface {
 - Agents: `SwitchAgent(agentName string) error`
 - Sessions & Stats: `SessionInfo() (id, path string, msgCount int)`, `ListSessions() ([]session.Summary, error)`, `SwitchSession(path string) error`, `WorkspaceStats() (*session.StatsReport, error)`, `GlobalStats() (*session.StatsReport, error)`
 - Sandbox: `ResetSandbox(ctx) error`, `StopSandbox(ctx) error`, `SandboxStatus(ctx) (SandboxStatusEvent, error)`
+- Git Operations (`internal/core/git.go`): `GitStatus`, `GitInit`, `GitDiff`, `GitStage`, `GitStageAll`, `GitUnstage`, `GitUnstageAll`, `GitDiscard`, `GitCommit`, `GitGenerateCommitMessage`, `GitFetch`, `GitPullFF`, `GitPushPreview`, `GitPush`, `GitWorktreeList`, `GitWorktreeAdd`, `GitWorktreeRemove`, `GitCheckMerge`, `GitMergeBranch`
 - Settings Persistence: `SaveDefaultModel() (string, error)`, `SaveDefaultThinking() (string, error)`, `SaveDefaults() (string, error)`, `SetAutoResume(enabled bool) error`, `SetAutoCompactPercent(pct int) error`, `SetUIPrefs(showThinking, showTools bool) error`, `SetSandboxLifecycle(lifecycle string) error`, `ReloadPrompts() (string, error)`
 
 **Complete Outbound `core.Event` Catalog**:

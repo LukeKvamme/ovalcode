@@ -3,6 +3,7 @@ package core
 import (
 	"time"
 
+	"ovalcode/internal/git"
 	"ovalcode/internal/sandbox"
 	"ovalcode/internal/session"
 	"ovalcode/internal/tools"
@@ -17,9 +18,10 @@ type Event interface {
 type ApprovalDecision string
 
 const (
-	ApprovalApprove ApprovalDecision = "approve"
-	ApprovalReject  ApprovalDecision = "reject"
-	ApprovalRevise  ApprovalDecision = "revise"
+	ApprovalApprove      ApprovalDecision = "approve"
+	ApprovalAllowSession ApprovalDecision = "allow_session"
+	ApprovalReject       ApprovalDecision = "reject"
+	ApprovalRevise       ApprovalDecision = "revise"
 )
 
 // HistoryItem represents a reconstructed turn item for UI display when resuming a session.
@@ -67,6 +69,10 @@ type SessionReadyEvent struct {
 	Workspace       string
 	Mode            sandbox.Mode
 	Branch          string
+	Upstream        string
+	Ahead           int
+	Behind          int
+	IsWorktree      bool
 	DirtyTree       bool
 	DirtyCount      int
 	ModelProfile    string
@@ -151,10 +157,17 @@ type UsageUpdatedEvent struct {
 }
 
 type ApprovalRequestedEvent struct {
-	ID      string
-	Kind    string
-	Summary string
-	Diff    string
+	ID       string
+	Kind     string
+	ToolName string
+	Target   tools.ExecutionTarget
+	Summary  string
+	Warning  string
+	Diff     string
+}
+
+type GitStatusEvent struct {
+	Info git.RepoInfo
 }
 
 type TurnFinishedEvent struct {
@@ -220,6 +233,7 @@ func (ToolOutputChunkEvent) isCoreEvent()   {}
 func (ToolCallFinishedEvent) isCoreEvent()  {}
 func (UsageUpdatedEvent) isCoreEvent()      {}
 func (ApprovalRequestedEvent) isCoreEvent() {}
+func (GitStatusEvent) isCoreEvent()         {}
 func (TurnFinishedEvent) isCoreEvent()      {}
 func (ModelSwitchedEvent) isCoreEvent()     {}
 func (ThinkingChangedEvent) isCoreEvent()   {}
