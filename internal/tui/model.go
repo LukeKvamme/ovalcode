@@ -1637,7 +1637,7 @@ func (a *App) refreshViewport() {
 	}
 	railOpen := a.rightRailWidth() > 0
 	hideInlineThinking := a.showThinkingTile && railOpen
-	hideInlineTools := a.showToolsTile && railOpen && !a.expandTools
+	hideInlineTools := a.showToolsTile && railOpen
 
 	var blocks []string
 	for _, ent := range a.entries {
@@ -1699,9 +1699,13 @@ func (a *App) refreshSideTiles() {
 			blocks = append(blocks, a.renderToolTileCard(ent, innerW))
 		}
 		if len(blocks) == 0 {
-			a.toolsVP.SetContent(a.theme.metaMuted.Width(innerW).Render("Live sandbox tool calls and command output stream here."))
+			a.toolsVP.SetContent(a.theme.metaMuted.Width(innerW).Render("Live sandbox tool calls stream here.\n\nPress Ctrl+O to expand or collapse tool output."))
 		} else {
-			a.toolsVP.SetContent(strings.Join(blocks, "\n\n"))
+			sep := "\n"
+			if a.expandTools {
+				sep = "\n\n"
+			}
+			a.toolsVP.SetContent(strings.Join(blocks, sep))
 			if a.followTools {
 				a.toolsVP.GotoBottom()
 			}
@@ -1710,6 +1714,10 @@ func (a *App) refreshSideTiles() {
 }
 
 func (a *App) renderToolTileCard(ent viewEntry, innerW int) string {
+	arrow := "▸"
+	if a.expandTools {
+		arrow = "▾"
+	}
 	status := fmt.Sprintf("✓ %s", ent.duration.Round(time.Millisecond))
 	hdrStyle := a.theme.toolHeader
 	if ent.running {
@@ -1721,10 +1729,10 @@ func (a *App) renderToolTileCard(ent viewEntry, innerW int) string {
 
 	args := ""
 	if ent.args != "" {
-		args = "(" + truncatePlain(ent.args, max(20, innerW-20)) + ")"
+		args = "(" + truncatePlain(ent.args, max(20, innerW-22)) + ")"
 	}
-	header := hdrStyle.Width(innerW).Render(fmt.Sprintf("%s%s  %s", ent.toolName, args, status))
-	if strings.TrimSpace(ent.text) == "" {
+	header := hdrStyle.Width(innerW).Render(fmt.Sprintf("%s %s%s  %s", arrow, ent.toolName, args, status))
+	if !a.expandTools || strings.TrimSpace(ent.text) == "" {
 		return header
 	}
 	lines := strings.Split(strings.TrimRight(ent.text, "\n"), "\n")

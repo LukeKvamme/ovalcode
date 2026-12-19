@@ -294,7 +294,7 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 	}
 
 	// Turn on Tools tile too -> both stack cleanly on the right rail with exact height match.
-	// When Tools tile is ON and Ctrl+O is OFF, main panel hides tool calls while Tools tile keeps #ms & output.
+	// When Tools tile is ON, tool calls stay out of main panel; Ctrl+O toggles compact vs expanded INSIDE the Tools tile (keeping #ms!).
 	app.expandTools = false
 	app.handleSlashCommand("/show-tools on")
 	app.refreshViewport()
@@ -302,28 +302,35 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 		t.Fatal("expected showToolsTile=true")
 	}
 	if strings.Contains(app.viewport.GetContent(), "tool[sandbox]: bash") {
-		t.Errorf("expected tool calls hidden in main viewport while Tools side tile is on and Ctrl+O is off")
+		t.Errorf("expected tool calls hidden in main viewport while Tools side tile is on")
 	}
 	rail := app.renderRightRail(app.rightRailWidth(), app.viewport.Height())
 	if gotH, wantH := lipgloss.Height(rail), app.viewport.Height(); gotH != wantH {
 		t.Errorf("stacked right rail height = %d, want exact viewport height %d", gotH, wantH)
 	}
-	if !strings.Contains(rail, "Thinking") || !strings.Contains(rail, "Tools") || !strings.Contains(rail, "25ms") || !strings.Contains(rail, "PASS") {
-		t.Errorf("expected both Thinking and Tools tiles with 25ms & PASS:\n%s", rail)
+	if !strings.Contains(rail, "Thinking") || !strings.Contains(rail, "Tools") || !strings.Contains(rail, "25ms") {
+		t.Errorf("expected both Thinking and Tools tiles with 25ms duration:\n%s", rail)
+	}
+	if strings.Contains(rail, "PASS") {
+		t.Errorf("expected Tools tile output to start compact (collapsed) until Ctrl+O is pressed:\n%s", rail)
 	}
 
-	// Pressing Ctrl+O while Tools tile is ON shows expanded tool calls (with 25ms) in main panel too.
-	m, _ = app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
-	app = m.(*App)
-	mainWithCtrlO := app.viewport.GetContent()
-	if !strings.Contains(mainWithCtrlO, "tool[sandbox]: bash") || !strings.Contains(mainWithCtrlO, "25ms") || !strings.Contains(mainWithCtrlO, "PASS") {
-		t.Errorf("expected Ctrl+O to show expanded tool call with 25ms and PASS in main panel, got:\n%s", mainWithCtrlO)
-	}
-	// Press Ctrl+O again to hide inline tools again.
+	// Pressing Ctrl+O expands tool output (PASS) INSIDE the Tools tile while keeping main panel clean!
 	m, _ = app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
 	app = m.(*App)
 	if strings.Contains(app.viewport.GetContent(), "tool[sandbox]: bash") {
-		t.Errorf("expected second Ctrl+O to hide inline tool calls again while Tools tile is on")
+		t.Errorf("expected main panel to remain free of tool calls while Tools side tile is open")
+	}
+	expandedRail := app.renderRightRail(app.rightRailWidth(), app.viewport.Height())
+	if !strings.Contains(expandedRail, "25ms") || !strings.Contains(expandedRail, "PASS") {
+		t.Errorf("expected Ctrl+O to expand tool output PASS (with 25ms) inside Tools tile:\n%s", expandedRail)
+	}
+	// Press Ctrl+O again to collapse back to compact rows inside the Tools tile.
+	m, _ = app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	app = m.(*App)
+	collapsedRail := app.renderRightRail(app.rightRailWidth(), app.viewport.Height())
+	if strings.Contains(collapsedRail, "PASS") || !strings.Contains(collapsedRail, "25ms") {
+		t.Errorf("expected second Ctrl+O to collapse Tools tile output while keeping 25ms:\n%s", collapsedRail)
 	}
 
 	// Opening /help overlays the right rail without destroying open tiles; Esc restores them.
