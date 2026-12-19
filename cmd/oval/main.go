@@ -387,7 +387,7 @@ func runStats(args []string) error {
 		return enc.Encode(rep)
 	}
 
-	fmt.Printf("oval stats — %s\n", title)
+	fmt.Printf("ovalcode stats — %s\n", title)
 	fmt.Printf("  Sessions: %d  |  Turns: %d\n", rep.Totals.Sessions, rep.Totals.Turns)
 	fmt.Printf("  Tokens:   in %s  out %s", formatCompactTokens(rep.Totals.InputTokens), formatCompactTokens(rep.Totals.OutputTokens))
 	if pct := rep.Totals.CacheHitPercent(); pct > 0 {
@@ -480,7 +480,7 @@ func runDoctor(args []string) error {
 		return errAlreadyReported
 	}
 
-	fmt.Printf("oval doctor (%s)\n\n", cfg.WorkspaceDir)
+	fmt.Printf("ovalcode doctor (%s)\n\n", cfg.WorkspaceDir)
 	fmt.Printf("✓ Config:      %s (mode=%s, lifecycle=%s, auto_resume=%v, auto_compact=%s, host_allowlist=%v)\n",
 		cfg.GlobalDir, cfg.Settings.Sandbox.Mode, cfg.Settings.Sandbox.Lifecycle, cfg.Settings.Sessions.AutoResume, config.FormatAutoCompactPercent(cfg.Settings.Sessions.AutoCompactPercent), cfg.Settings.Tools.HostAllowlist)
 	fmt.Printf("✓ Prompt:      %s\n", cfg.PromptSummary(cfg.Settings.DefaultAgent))
@@ -582,7 +582,8 @@ func reportStartupFailure(ctx context.Context, prov sandbox.Provider, startErr e
 }
 
 func printUsage() {
-	fmt.Print(`oval — personal AI agent harness with Docker Sandboxes (SBX)
+	fmt.Print(`ovalcode — personal AI agent harness with Docker Sandboxes (SBX)
+(CLI shorthands: oval, ov)
 
 Usage:
   oval [flags] [workspace]       Launch TUI in current directory (auto-initializes ~/.oval/)

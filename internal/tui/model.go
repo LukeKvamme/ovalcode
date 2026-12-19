@@ -637,7 +637,7 @@ func (a *App) View() tea.View {
 	v := tea.NewView(content)
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
-	v.WindowTitle = "oval"
+	v.WindowTitle = "ovalcode"
 	return v
 }
 
@@ -681,7 +681,7 @@ var slashCommands = []slashCmdMeta{
 	{name: "/compact", desc: "compact now, or set auto-compact limit (e.g. /compact 70%)", insertText: "/compact", primary: true},
 	{name: "/new", desc: "start a fresh session (keeps sandbox)", insertText: "/new", primary: true},
 	{name: "/help", desc: "toggle right-side help guide", insertText: "/help", primary: true},
-	{name: "/quit", desc: "stop sandbox & exit oval", insertText: "/quit", primary: true},
+	{name: "/quit", desc: "stop sandbox & exit ovalcode", insertText: "/quit", primary: true},
 	{name: "/show-thinking", desc: "toggle right-side live Thinking tile", insertText: "/show-thinking ", primary: false},
 	{name: "/show-tools", desc: "toggle right-side live Tools tile", insertText: "/show-tools ", primary: false},
 	{name: "/default", desc: "save active model and/or effort as default", insertText: "/default ", primary: false},
@@ -1502,7 +1502,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 }
 
 func (a *App) renderHeader() string {
-	brand := a.theme.brand.Render("oval")
+	brand := a.theme.brand.Render("ovalcode")
 
 	var modeBadge string
 	if a.mode == sandbox.ModeClone {
@@ -1657,7 +1657,7 @@ func (a *App) refreshHelpContent() {
 			row("/compact [N%|off]", "Compact now, or set post-turn auto-compact threshold (e.g. /compact 70%)"),
 			row("/new  (or /clear)", "Start a fresh session (keeps sandbox)"),
 			row("/help", "Toggle this side guide"),
-			row("/quit", "Stop sandbox & exit oval"),
+			row("/quit", "Stop sandbox & exit ovalcode"),
 		}, "\n")
 	case 1: // Keys
 		body = strings.Join([]string{
@@ -2039,7 +2039,7 @@ func (a *App) renderEntry(ent viewEntry) string {
 		}
 		return a.theme.thinkingBlock.Width(w).Render("thinking: " + strings.TrimSpace(ent.text))
 	case entryAssistant:
-		return a.theme.assistantLabel.Render("oval:") + "\n" + wrapText(ent.text)
+		return a.theme.assistantLabel.Render("ovalcode:") + "\n" + wrapText(ent.text)
 	case entryTool:
 		return a.renderToolEntry(ent)
 	case entryCompaction:

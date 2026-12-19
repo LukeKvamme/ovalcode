@@ -25,11 +25,11 @@ Therefore, Git operations split cleanly across the Host/MicroVM boundary:
 
 ## 2. How Host SSH Agent (`fetch` / `pull` / `push`) Actually Works
 
-Because `oval` itself is a regular Go binary running directly on **your host** (in your WSL2 / macOS / Windows terminal, as your user), it already lives in the same environment where you manually run `git push`:
+Because **`ovalcode`** itself is a regular Go binary running directly on **your host** (in your WSL2 / macOS / Windows terminal, as your user), it already lives in the same environment where you manually run `git push`:
 
 ```text
 Your Host Terminal ($SSH_AUTH_SOCK, ~/.ssh/, git credential.helper, gh auth)
-  └─ oval binary (Host Go process)
+  └─ ovalcode binary (`oval` / `ov`, Host Go process)
        ├─ internal/git  ──► exec.Command("git", "fetch" / "pull" / "push")  ──► GitHub / Remote
        │                     (inherits host SSH agent & credential helper!)
        │
@@ -52,7 +52,7 @@ Your Host Terminal ($SSH_AUTH_SOCK, ~/.ssh/, git credential.helper, gh auth)
 ## 3. Git Worktrees (`~/.oval/worktrees/<repo>/<branch>`) + MicroVMs
 
 ### 3.1 Directory Layout
-All `oval`-managed worktrees live under `~/.oval/worktrees/` so the user's code directory (`~/code/`) stays completely clean:
+All `ovalcode`-managed worktrees live under `~/.oval/worktrees/` so the user's code directory (`~/code/`) stays completely clean:
 
 ```text
 ~/.oval/
@@ -110,10 +110,11 @@ MicroVM (`ovalcode-<repo>-<branch>-<hash>`)
    - Each concurrent microVM consumes host RAM (~512 MiB–2 GiB depending on workload/kit).
    - Multi-agent orchestration MUST enforce a configurable concurrency cap (`sandbox.max_concurrent`, default `3`) and stop/delete completed task microVMs promptly while keeping the lightweight `~/.oval/worktrees/<repo>/<branch>` directory on disk until merged or removed.
 
-#### Mode B — Direct Worktree Mount (**Optional Zero-Copy Mode for Huge Repos**)
-For multi-GB repositories (e.g. game dev assets) where even a shallow bundle copy is undesirable:
+#### Mode B — Direct Worktree Mount (**Optional Zero-Copy Mode for Huge Repos / Game Dev**)
+For multi-GB repositories (e.g., Godot/Unity/Bevy/Unreal game projects with large art/audio/3D assets, Git LFS, or `.godot/imported/` caches) where even a shallow bundle copy adds disk overhead and forces engine asset re-imports:
 - Host creates `~/.oval/worktrees/<repo>/<branch>` and mounts it RW directly into the microVM (like Direct Mode today).
-- **Trade-off**: Instant zero-copy startup and file-level isolation between concurrent agents (each edits its own worktree directory), **but** raw `git` CLI commands inside the VM will not resolve the parent `.git` pointer; Git status/diff/stage/commit happen via the **host** (`/git` UI or host-mediated `git_*` tools).
+- **Benefits**: Zero disk copy, instant startup, file-level isolation between concurrent agents (each edits its own worktree branch directory), AND live host-IDE/engine preview (open the worktree directly in Godot/Blender on the host while the agent edits scripts/scenes in the microVM).
+- **Trade-off**: Raw `git` CLI commands inside the VM will not resolve the parent `.git` pointer; Git status/diff/stage/commit/push run cleanly on the **host** (`/git` UI or host-mediated `git_*` tools).
 
 ---
 

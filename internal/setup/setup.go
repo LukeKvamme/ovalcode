@@ -1093,7 +1093,7 @@ func (m *Model) View() tea.View {
 	}
 
 	header := lipgloss.JoinVertical(lipgloss.Left,
-		m.styles.title.Render("oval setup")+"  "+m.styles.muted.Render("Personal AI Agent Harness"),
+		m.styles.title.Render("ovalcode setup")+"  "+m.styles.muted.Render("Personal AI Agent Harness"),
 		strings.Join(stepsBar, m.styles.muted.Render(" › ")),
 	)
 
@@ -1126,7 +1126,7 @@ func (m *Model) View() tea.View {
 
 	v := tea.NewView(content)
 	v.AltScreen = true
-	v.WindowTitle = "oval setup"
+	v.WindowTitle = "ovalcode setup"
 	return v
 }
 
@@ -1409,7 +1409,7 @@ func (m *Model) viewProvisionConfirmStep() string {
 		b.WriteString("\n")
 	}
 
-	b.WriteString(m.styles.muted.Render("You will return to oval setup automatically when finished to verify status."))
+	b.WriteString(m.styles.muted.Render("You will return to ovalcode setup automatically when finished to verify status."))
 	b.WriteString("\n\n")
 	b.WriteString(m.styles.keyHint.Render("Enter / y run these steps now  •  Esc / n cancel and go back"))
 	return b.String()
