@@ -800,3 +800,40 @@ func TestSettingsPromptEditorFlowAndCleanup(t *testing.T) {
 		t.Errorf("expected reload confirmation in settingsMsg, got %q", app.settingsMsg)
 	}
 }
+
+func TestToolsTileTurnDividers(t *testing.T) {
+	cfg, err := config.Load(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &stubEngine{cfg: cfg, events: make(chan core.Event, 4), thinking: config.ThinkingAuto}
+	app := NewApp(eng)
+	app.showToolsTile = true
+	m, _ := app.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	app = m.(*App)
+
+	// Turn 1: two tool calls -> should NOT have a divider between them.
+	app.entries = []viewEntry{
+		{kind: entryUser, text: "first turn"},
+		{kind: entryTool, toolName: "read_file", args: "main.go", duration: 10 * time.Millisecond},
+		{kind: entryTool, toolName: "grep", args: "TODO", duration: 15 * time.Millisecond},
+		{kind: entryAssistant, text: "checked"},
+	}
+	app.refreshSideTiles()
+	if strings.Contains(app.toolsVP.GetContent(), "────────────") {
+		t.Fatalf("expected no turn divider within single turn:\n%s", app.toolsVP.GetContent())
+	}
+
+	// Turn 2 (no tools) + Turn 3 (one tool) -> should have exactly 1 divider separating Turn 1 and Turn 3.
+	app.entries = append(app.entries,
+		viewEntry{kind: entryUser, text: "second turn chat only"},
+		viewEntry{kind: entryAssistant, text: "sure"},
+		viewEntry{kind: entryUser, text: "third turn"},
+		viewEntry{kind: entryTool, toolName: "bash", args: "go test ./...", duration: 40 * time.Millisecond},
+	)
+	app.refreshSideTiles()
+	got := app.toolsVP.GetContent()
+	if gotDividers := strings.Count(got, "────────────"); gotDividers != 1 {
+		t.Fatalf("expected 1 turn divider between Turn 1 and Turn 3 tools, got %d:\n%s", gotDividers, got)
+	}
+}

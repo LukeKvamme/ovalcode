@@ -1963,11 +1963,21 @@ func (a *App) refreshSideTiles() {
 	if a.showToolsTile {
 		innerW := max(12, a.toolsVP.Width())
 		var blocks []string
+		turnNum := 0
+		lastToolTurn := -1
 		for _, ent := range a.entries {
+			if ent.kind == entryUser {
+				turnNum++
+				continue
+			}
 			if ent.kind != entryTool {
 				continue
 			}
+			if lastToolTurn != -1 && turnNum != lastToolTurn {
+				blocks = append(blocks, a.theme.tileDivider.Render(strings.Repeat("─", min(innerW, 24))))
+			}
 			blocks = append(blocks, a.renderToolTileCard(ent, innerW))
+			lastToolTurn = turnNum
 		}
 		if len(blocks) == 0 {
 			a.toolsVP.SetContent(a.theme.metaMuted.Width(innerW).Render("Live sandbox tool calls stream here.\n\nPress Ctrl+O to expand or collapse tool output."))
