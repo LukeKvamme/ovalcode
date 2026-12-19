@@ -1,0 +1,180 @@
+# ovalcode (`oval` / `ov`)
+
+A personal, single-binary Go AI coding agent harness with a tiled Bubble Tea terminal UI, host-side multi-provider LLM orchestration (local and cloud), and hypervisor-level **Docker Sandboxes (SBX)** microVM isolation.
+
+> **Status**: Phase 1 (**Direct Mode MVP**) is complete and working end-to-end. Phase 2 (**Clone Mode** + automated Git diff/merge review) is next on the roadmap — see [`architecture-overview.md`](architecture-overview.md).
+
+---
+
+## Why `ovalcode`?
+
+- **Host-side credentials & inference**: All API keys (`~/.oval/settings.json` or host env vars) and connections to cloud APIs or local/LAN inference servers stay strictly on the host. Neither secrets nor inference endpoints are exposed inside the sandbox VM.
+- **Hypervisor microVM isolation**: Agent tools execute inside a lightweight Linux microVM via the official Docker Sandboxes Go SDK (`github.com/docker/sandbox-sdk/go`), with its own kernel, isolated Docker daemon, and default `deny-all` outbound network egress.
+- **Sandbox-by-default tooling**: Every tool runs inside the microVM unless explicitly placed on a global host-tool allowlist (empty by default).
+- **First-class local & cloud LLMs**: Built-in streaming support for **OpenAI-compatible** servers (`llama-server`, `vLLM`, `oMLX`, LM Studio, Docker Model Runner, OpenRouter, OpenAI), **Anthropic Messages**, and **Ollama Native** (`num_ctx`, `keep_alive`, model discovery), with local-inference-friendly timeouts and malformed tool-call self-correction.
+- **Frontend-agnostic core**: `internal/core` communicates strictly through typed commands and events with zero Bubble Tea dependencies, making it straightforward to add headless CLI, web, or RPC frontends later.
+- **Human-readable JSONL history & cost tracking**: Every session is stored as crash-safe append-only `.jsonl` under `~/.oval/sessions/`, powering full-text session search, live hot-switching, auto-resume, and cumulative token/cache/cost/TTFT/TPS telemetry.
+
+---
+
+## Requirements
+
+- **Go**: `1.27+` (or Go `1.26+` with `GOTOOLCHAIN=auto`)
+- **Git**: for workspace inspection (and Phase 2 Clone Mode)
+- **Docker Sandboxes (`sbx`)**: standalone `sbx` CLI `v0.56.0+` (Docker Desktop is **not** required)
+  - **Linux / WSL2**: `/dev/kvm` available (nested virtualization enabled in WSL2) and user in the `kvm` group
+  - **macOS**: macOS 14+ (Apple Silicon)
+  - **Windows**: Windows 11 x64 with Windows Hypervisor Platform
+- **An LLM provider**: either a local inference server (Ollama, oMLX, llama.cpp, vLLM, LM Studio) or an API key (OpenRouter, Anthropic, OpenAI, etc.)
+
+---
+
+## Quick Start
+
+### 1. Clone, Build & Install
+
+```bash
+git clone git@github.com:LukeKvamme/ovalcode.git
+cd ovalcode
+make install
+```
+
+`make install` compiles `oval` into `~/.local/bin/oval` and creates the short alias `~/.local/bin/ov` (make sure `~/.local/bin` is on your `PATH`).
+
+### 2. Run the Interactive Setup Wizard
+
+```bash
+oval setup
+```
+
+The wizard walks you through:
+1. Choosing a default LLM provider (Ollama, Local OpenAI-Compatible, OpenRouter, Anthropic, OpenAI, or Custom LAN/Tailscale endpoint).
+2. Detecting existing API key env vars (like `OPENROUTER_API_KEY`) or letting you paste a key directly into `~/.oval/settings.json` (`0600`), plus a live filterable **Default Model** picker.
+3. Setting sandbox defaults (`persist` vs `ephemeral`, `deny_all` vs `allow_all`, kit).
+4. Checking KVM, `sbx`, local policy, and `sandboxd` — press **`i`** on Step 4 to run guided `sbx` / KVM / `sbx policy init` setup interactively (or jump straight to sandbox checks anytime with `ov setup --sandbox`).
+
+### 3. Verify & Launch
+
+```bash
+ov doctor            # Verify config, LLM, KVM, sbx CLI, policy, and sandboxd
+cd ~/your-project
+ov                   # Launch the TUI in the current directory
+```
+
+---
+
+## CLI Usage
+
+```text
+oval [flags] [workspace]       Launch TUI in current directory (auto-initializes ~/.oval/)
+oval setup [--sandbox]         Interactive onboarding wizard & guided SBX/KVM provisioning
+oval doctor                    Check config, LLM endpoint, KVM, sbx CLI, policy, and daemon
+oval init [--project]          Create starter ~/.oval/ (or ./.oval/ with --project)
+oval sessions [query]          List or full-text search saved JSONL sessions for this project
+oval stats [--all] [--json]    Show cumulative token, cache, and cost stats
+```
+
+### Common Launch Flags
+
+| Flag | Description |
+|---|---|
+| `-c`, `--continue` | Resume the most recent session in this workspace |
+| `-n`, `--new` | Start a fresh session (overrides `sessions.auto_resume`) |
+| `-r`, `--resume <id>` | Resume a specific session ID or unique prefix |
+| `-m`, `--model <profile>` | Override the default model profile for this run |
+| `-a`, `--agent <name>` | Override the agent persona from `.oval/agents.json` |
+| `-w`, `--workspace <dir>` | Target workspace directory (default `.`) |
+| `--mode <direct\|clone>` | Sandbox workspace mode (`direct` in Phase 1; `clone` in Phase 2) |
+| `--ephemeral` | Delete the workspace microVM on exit instead of stopping/persisting it |
+| `--reset-sandbox` | Delete and recreate a fresh workspace microVM on startup |
+
+---
+
+## In-TUI Commands & Keybindings
+
+Typing **`/`** opens a live predictive command popup directly above the composer (`Tab` autocompletes, `↑`/`↓` + `Enter` runs).
+
+### Slash Commands
+
+| Command | Action |
+|---|---|
+| `/model [name]` | Open the right-side multi-provider **Model Picker** (queries cloud APIs & local servers in parallel). `Enter` swaps for the current session; `Ctrl+D` swaps and saves as default. |
+| `/effort [lvl]` or `/thinking [lvl]` | Change thinking/effort level (`auto`, `off`, `low`, `medium`, `high`, `max`) with a live option popup. |
+| `/sessions [query]` or `/resume` | Open the right-side full-text searchable **Session Picker** and hot-switch sessions without restarting the sandbox. |
+| `/settings` (or `/set`) | Open the flat right-side **Settings** panel to toggle auto-resume, Thinking/Tools side tiles, default effort, sandbox lifecycle, default model, and agent persona (persisted immediately to `~/.oval/settings.json`). |
+| `/stats` | View cumulative **This Session**, **This Project / Sandbox**, **All Projects (Global)**, and **By Model** token, cache %, and `$` cost totals. |
+| `/sandbox [status\|reset\|stop]` | Inspect, recreate, or stop the workspace microVM. |
+| `/compact` | Summarize older conversation turns to reclaim context window space. |
+| `/new` (or `/clear`) | Start a fresh JSONL session while keeping the sandbox running. |
+| `/help` | Toggle the right-side tabbed guide (**Commands**, **Keys**, **Status**, **Stats**). |
+| `/quit` | Stop (or delete if ephemeral) the sandbox and exit. |
+
+### Keybindings
+
+- **`Enter`** / **`Shift+Enter`** (or `Ctrl+J`) — send prompt / insert newline
+- **`Ctrl+O`** — toggle compact (1-line + `#ms`) ↔ expanded tool output (inside the **Tools** side tile when open, or inline in chat when closed)
+- **Mouse wheel** — scroll whichever pane your cursor hovers over (Chat, Thinking, Tools, Help, Models, Sessions)
+- **`F2`** (or click a side tile) — cycle keyboard scroll focus (`Chat ↔ Thinking ↔ Tools`); **`Alt+↑`/`↓`/`PgUp`/`PgDn`** scrolls the active side tile without leaving the composer
+- **`Tab` / `Shift+Tab`** — autocomplete slash commands or switch tabs in `/help`
+- **`Esc`** — close active right-side drawer, exit tile scroll focus, or dismiss autocomplete popup
+- **`Ctrl+C`** — cancel active turn/tool execution (press twice while idle to quit)
+
+---
+
+## Configuration & `.oval/` Directory Layout
+
+```text
+~/.oval/                                  # Global user config (override via OVAL_HOME)
+├── settings.json                         # Model profiles (`api_key`: env var name or key, 0600), sandbox, session & UI prefs
+├── agents.json                           # Reusable global agent personas
+└── sessions/
+    └── <workspace-slug>-<hash>/
+        └── <timestamp>-<shortid>.jsonl   # Append-only human-readable session transcripts
+
+<project>/.oval/                          # Optional project-local config (`oval init --project`)
+├── settings.json                         # Safe project overrides only
+├── agents.json                           # Project-specific personas (e.g. Godot, Rust, Go)
+└── INSTRUCTIONS.md                       # Optional project instructions injected into system prompt
+```
+
+### Security Trust Boundary
+Repo-local `<project>/.oval/settings.json` may come from an untrusted repository, so `internal/config` strictly ignores repo attempts to define `models` (endpoints/credentials), widen `sandbox.network`, change `sandbox.socket_path`, populate `tools.host_allowlist`, or weaken `approval_policy`.
+
+### Understanding the Three Persistence Layers
+1. **Your project files** (`~/your-project`) — live on your host (mounted into the VM in Direct Mode); never deleted by `oval`.
+2. **Agent session history & stats** (`~/.oval/sessions/*.jsonl`) — always persisted on your host across runs (`ov -c`, `/sessions`, `ov stats`).
+3. **Sandbox microVM lifecycle** (`persist` vs `ephemeral`) — controls only the microVM's own Linux disk (installed packages, Go/Cargo/pip/npm caches, in-VM Docker images). `persist` stops the VM on exit to keep caches warm; `ephemeral` deletes the VM on exit for a clean slate every run.
+
+---
+
+## Project Layout & Testing
+
+```text
+ovalcode/
+├── cmd/oval/           # CLI entrypoint (`oval` / `ov`)
+├── internal/
+│   ├── config/         # Layered .oval/ JSON loader & trust-boundary merger
+│   ├── session/        # Append-only JSONL transcripts, full-text search & stats rollups
+│   ├── llm/            # Streaming OpenAI-compat, Anthropic Messages & Ollama Native clients
+│   ├── sandbox/        # Docker Sandboxes Go SDK provider, workspace strategies & MockProvider
+│   ├── tools/          # Sandbox-by-default registry, host allowlist & 6 built-in tools
+│   ├── git/            # Host Git repo inspection (Phase 2: clone fetch/diff/merge)
+│   ├── core/           # Frontend-agnostic Engine, agent loop, event bus & compaction
+│   ├── setup/          # Interactive `oval setup` Bubble Tea wizard & SBX/KVM provisioning
+│   └── tui/            # Bubble Tea v2 tiled terminal UI
+├── Makefile
+└── architecture-overview.md
+```
+
+Run the full race-checked test suite (uses `sandbox.MockProvider`, no live VM needed):
+
+```bash
+make vet
+make test
+```
+
+To run the opt-in live integration test against your local Docker Sandboxes daemon:
+
+```bash
+OVAL_LIVE_SBX=1 go test -v -run TestLiveSDKSandbox ./internal/sandbox/...
+```
