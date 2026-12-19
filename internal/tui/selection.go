@@ -9,9 +9,7 @@ import (
 	"charm.land/lipgloss/v2"
 )
 
-// Selection highlight ANSI SGR (Tokyo Night selection blue background + bright foreground).
 const (
-	selHighlightOpen  = "\x1b[48;2;54;74;130;38;2;224;232;255m"
 	selHighlightReset = "\x1b[0m"
 )
 
@@ -139,7 +137,7 @@ func (a *App) setPaneContent(pane, raw string) {
 	}
 	yOff := vp.YOffset()
 	if a.sel.active && a.sel.dragged && a.sel.pane == pane {
-		vp.SetContent(highlightContent(raw, a.sel))
+		vp.SetContent(highlightContent(raw, a.sel, a.theme.selOpenANSI))
 		vp.SetYOffset(yOff)
 		return
 	}
@@ -154,7 +152,7 @@ func (a *App) refreshSelectionPane(pane string) {
 	raw := a.paneRaw[pane]
 	yOff := vp.YOffset()
 	if a.sel.active && a.sel.dragged && a.sel.pane == pane {
-		vp.SetContent(highlightContent(raw, a.sel))
+		vp.SetContent(highlightContent(raw, a.sel, a.theme.selOpenANSI))
 	} else {
 		vp.SetContent(raw)
 	}
@@ -347,9 +345,12 @@ func extractLineRange(styledLine string, startCol, endCol int, toEndOfLine bool)
 
 // highlightContent overlays crisp selection highlighting onto ONLY the lines touched by sel,
 // preserving original ANSI SGR styling before and after the highlighted span on each line.
-func highlightContent(rawContent string, sel textSelection) string {
+func highlightContent(rawContent string, sel textSelection, openANSI string) string {
 	if rawContent == "" || !sel.active || !sel.dragged {
 		return rawContent
+	}
+	if openANSI == "" {
+		openANSI = "\x1b[7m"
 	}
 	lines := strings.Split(rawContent, "\n")
 	sLine, sCol, eLine, eCol := sel.normalized()
@@ -359,19 +360,19 @@ func highlightContent(rawContent string, sel textSelection) string {
 	for i := sLine; i <= eLine; i++ {
 		switch {
 		case sLine == eLine:
-			lines[i] = highlightLineRange(lines[i], sCol, eCol, false)
+			lines[i] = highlightLineRange(lines[i], sCol, eCol, false, openANSI)
 		case i == sLine:
-			lines[i] = highlightLineRange(lines[i], sCol, 0, true)
+			lines[i] = highlightLineRange(lines[i], sCol, 0, true, openANSI)
 		case i == eLine:
-			lines[i] = highlightLineRange(lines[i], 0, eCol, false)
+			lines[i] = highlightLineRange(lines[i], 0, eCol, false, openANSI)
 		default:
-			lines[i] = highlightLineRange(lines[i], 0, 0, true)
+			lines[i] = highlightLineRange(lines[i], 0, 0, true, openANSI)
 		}
 	}
 	return strings.Join(lines, "\n")
 }
 
-func highlightLineRange(styledLine string, startCol, endCol int, toEndOfLine bool) string {
+func highlightLineRange(styledLine string, startCol, endCol int, toEndOfLine bool, openANSI string) string {
 	var out strings.Builder
 	out.Grow(len(styledLine) + 32)
 
@@ -407,7 +408,7 @@ func highlightLineRange(styledLine string, startCol, endCol int, toEndOfLine boo
 
 		if selected && !inHighlight {
 			out.WriteString(selHighlightReset)
-			out.WriteString(selHighlightOpen)
+			out.WriteString(openANSI)
 			inHighlight = true
 		} else if !selected && inHighlight {
 			out.WriteString(selHighlightReset)

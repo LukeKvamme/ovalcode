@@ -137,8 +137,9 @@ Typing **`/`** opens a live predictive command popup directly above the composer
 ```text
 ~/.oval/                                  # Global user config (override via OVAL_HOME)
 ├── SYSTEM_PROMPT.md                      # Global default system prompt (plain Markdown; editable via /settings)
-├── settings.json                         # Model profiles (`api_key`: env var name or key, 0600), sandbox, session & UI prefs
+├── settings.json                         # Model profiles (`api_key`: env var name or key, 0600), sandbox, session & UI prefs (`ui.theme`)
 ├── agents.json                           # Reusable global agent personas (incl. trusted `approved_tools`)
+├── themes/                               # Optional custom CSS-like JSON themes (`<name>.json` with `extends`, `palette`, `overrides`)
 ├── documentation/                        # Auto-synced mirror of ovalcode's embedded docs (readable via `oval_docs`)
 ├── worktrees/                            # Managed Git worktrees (`<repo>-<hash>/<branch>`)
 └── sessions/

@@ -117,11 +117,15 @@ func FormatAutoCompactPercent(pct int) string {
 	return fmt.Sprintf("%d%%", pct)
 }
 
-// UIConfig defines persisted TUI workspace layout preferences.
+// UIConfig defines persisted TUI workspace layout and theme preferences.
 type UIConfig struct {
-	ShowThinking bool `json:"show_thinking,omitempty"`
-	ShowTools    bool `json:"show_tools,omitempty"`
+	Theme        string `json:"theme,omitempty"`
+	ShowThinking bool   `json:"show_thinking,omitempty"`
+	ShowTools    bool   `json:"show_tools,omitempty"`
 }
+
+// DefaultThemeName is the default TUI color/border theme.
+const DefaultThemeName = "tokyo-night"
 
 // ModelProfile configures one named LLM endpoint/model profile.
 type ModelProfile struct {
@@ -1002,6 +1006,9 @@ func mergeGlobalSettings(dst *Settings, src Settings) {
 	}
 	if src.Sessions.AutoCompactPercent != 0 {
 		dst.Sessions.AutoCompactPercent = src.Sessions.AutoCompactPercent
+	}
+	if src.UI.Theme != "" {
+		dst.UI.Theme = strings.TrimSpace(src.UI.Theme)
 	}
 	if src.UI.ShowThinking {
 		dst.UI.ShowThinking = true

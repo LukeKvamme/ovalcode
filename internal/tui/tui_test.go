@@ -34,6 +34,7 @@ type stubEngine struct {
 	savedDefaultModel  int
 	savedDefaultThink  int
 	savedDefaultBoth   int
+	savedUITheme       string
 	thinking           string
 	reloadedPrompts    int
 	canceled           bool
@@ -83,6 +84,13 @@ func (s *stubEngine) SetAutoCompactPercent(pct int) error {
 func (s *stubEngine) SetUIPrefs(showThinking, showTools bool) error {
 	s.cfg.Settings.UI.ShowThinking = showThinking
 	s.cfg.Settings.UI.ShowTools = showTools
+	return nil
+}
+func (s *stubEngine) SetUITheme(themeName string) error {
+	s.savedUITheme = themeName
+	if s.cfg != nil {
+		s.cfg.Settings.UI.Theme = themeName
+	}
 	return nil
 }
 func (s *stubEngine) SetSandboxLifecycle(lifecycle string) error {

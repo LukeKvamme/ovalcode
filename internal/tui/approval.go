@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 
 	"ovalcode/internal/core"
 )
@@ -104,10 +103,5 @@ func (a *App) renderApprovalBanner() string {
 		a.theme.errBanner.Render("[n / Esc] Deny")
 	lines = append(lines, actions)
 
-	boxStyle := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("#e0af68")).
-		Padding(0, 1).
-		Width(a.width)
-	return boxStyle.Render(strings.Join(lines, "\n"))
+	return a.theme.approvalBox.Width(a.width).Render(strings.Join(lines, "\n"))
 }

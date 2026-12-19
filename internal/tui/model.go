@@ -41,6 +41,7 @@ type EngineClient interface {
 	SetAutoResume(enabled bool) error
 	SetAutoCompactPercent(pct int) error
 	SetUIPrefs(showThinking, showTools bool) error
+	SetUITheme(themeName string) error
 	SetSandboxLifecycle(lifecycle string) error
 	ReloadPrompts() (string, error)
 	SetThinking(level string) error
@@ -129,6 +130,13 @@ type viewEntry struct {
 	exitCode  int
 	duration  time.Duration
 	truncated bool
+
+	// Per-entry Markdown render cache (invalidated on width/theme/text/streaming change).
+	cachedW        int
+	cachedThemeGen int
+	cachedStream   bool
+	cachedText     string
+	cachedRendered string
 }
 
 type suggestion struct {
@@ -151,8 +159,10 @@ var helpTabNames = []string{"Commands", "Keys", "Status", "Stats"}
 
 // App is the Bubble Tea v2 model for oval.
 type App struct {
-	eng   EngineClient
-	theme theme
+	eng       EngineClient
+	theme     theme
+	themeName string
+	themeGen  int
 
 	width  int
 	height int
@@ -277,13 +287,26 @@ func NewApp(eng EngineClient) *App {
 		}
 		return "  "
 	})
+	var initShowThinking, initShowTools bool
+	initThemeName := config.DefaultThemeName
+	globalDir := ""
+	if eng != nil && eng.Config() != nil {
+		initShowThinking = eng.Config().Settings.UI.ShowThinking
+		initShowTools = eng.Config().Settings.UI.ShowTools
+		if strings.TrimSpace(eng.Config().Settings.UI.Theme) != "" {
+			initThemeName = strings.TrimSpace(eng.Config().Settings.UI.Theme)
+		}
+		globalDir = eng.Config().GlobalDir
+	}
+	th, loadedSpec := LoadTheme(globalDir, initThemeName)
+
 	taStyles := textarea.DefaultDarkStyles()
 	taStyles.Focused.CursorLine = lipgloss.NewStyle()
 	taStyles.Focused.EndOfBuffer = lipgloss.NewStyle()
-	taStyles.Focused.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color("#7aa2f7")).Bold(true)
+	taStyles.Focused.Prompt = th.composerPrompt
 	taStyles.Blurred.CursorLine = lipgloss.NewStyle()
 	taStyles.Blurred.EndOfBuffer = lipgloss.NewStyle()
-	taStyles.Blurred.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color("#787c99"))
+	taStyles.Blurred.Prompt = th.composerBlurPmt
 	ta.SetStyles(taStyles)
 	ta.Focus()
 
@@ -320,17 +343,13 @@ func NewApp(eng EngineClient) *App {
 	gdVP.MouseWheelEnabled = true
 
 	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
-	sp.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("#7aa2f7"))
-
-	var initShowThinking, initShowTools bool
-	if eng != nil && eng.Config() != nil {
-		initShowThinking = eng.Config().Settings.UI.ShowThinking
-		initShowTools = eng.Config().Settings.UI.ShowTools
-	}
+	sp.Style = th.spinnerStyle
 
 	return &App{
 		eng:              eng,
-		theme:            defaultTheme(),
+		theme:            th,
+		themeName:        loadedSpec.Name,
+		themeGen:         1,
 		viewport:         vp,
 		thinkingVP:       thinkVP,
 		toolsVP:          toolVP,
@@ -451,7 +470,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.gitDiffTitle = m.title
 		a.gitDiffOpen = true
 		a.gitDiffVP.GotoTop()
-		a.gitDiffVP.SetContent(colorizeUnifiedDiff(m.diff, max(16, a.gitDiffVP.Width())))
+		a.gitDiffVP.SetContent(colorizeUnifiedDiff(m.diff, max(16, a.gitDiffVP.Width()), a.theme))
 		return a, nil
 
 	case gitPushPreviewMsg:
@@ -1983,7 +2002,7 @@ func (a *App) refreshHelpContent() {
 	innerW := max(18, a.helpVP.Width())
 	row := func(k, desc string) string {
 		return a.theme.helpKey.Width(innerW).Render(k) + "\n" +
-			lipgloss.NewStyle().PaddingLeft(2).Width(innerW).Foreground(lipgloss.Color("#a9b1d6")).Render(desc)
+			a.theme.helpDesc.PaddingLeft(2).Width(innerW).Render(desc)
 	}
 
 	var body string
@@ -2259,14 +2278,16 @@ func (a *App) refreshViewport() {
 	hideInlineTools := a.showToolsTile && railOpen
 
 	var blocks []string
-	for _, ent := range a.entries {
+	for i := range a.entries {
+		ent := &a.entries[i]
 		if ent.kind == entryThinking && hideInlineThinking {
 			continue
 		}
 		if ent.kind == entryTool && hideInlineTools {
 			continue
 		}
-		blocks = append(blocks, a.renderEntry(ent))
+		isStreaming := a.turnActive && i == len(a.entries)-1 && ent.kind == entryAssistant
+		blocks = append(blocks, a.renderEntryCached(ent, isStreaming))
 	}
 	a.setPaneContent("chat", strings.Join(blocks, "\n\n"))
 	if a.followBottom && !(a.sel.active && a.sel.pane == "chat") {
@@ -2281,10 +2302,7 @@ func (a *App) refreshSideTiles() {
 	if a.showThinkingTile {
 		innerW := max(12, a.thinkingVP.Width())
 		// Word-wrap prose via Lip Gloss Width so words are never split mid-word (e.g. "Minecr\naft").
-		proseStyle := lipgloss.NewStyle().
-			Italic(true).
-			Foreground(lipgloss.Color("#a9b1d6")).
-			Width(innerW)
+		proseStyle := a.theme.thinkingProse.Width(innerW)
 
 		var blocks []string
 		step := 0
@@ -2373,6 +2391,10 @@ func (a *App) renderToolTileCard(ent viewEntry, innerW int) string {
 }
 
 func (a *App) renderEntry(ent viewEntry) string {
+	return a.renderEntryCached(&ent, false)
+}
+
+func (a *App) renderEntryCached(ent *viewEntry, streaming bool) string {
 	w := max(20, a.viewport.Width()-1)
 	wrapText := func(s string) string {
 		return lipgloss.NewStyle().Width(w).Render(s)
@@ -2387,11 +2409,28 @@ func (a *App) renderEntry(ent viewEntry) string {
 		}
 		return a.theme.thinkingBlock.Width(w).Render("thinking: " + strings.TrimSpace(ent.text))
 	case entryAssistant:
-		return a.theme.assistantLabel.Render("ovalcode:") + "\n" + wrapText(ent.text)
+		if ent.cachedRendered != "" && ent.cachedW == w && ent.cachedThemeGen == a.themeGen && ent.cachedStream == streaming && ent.cachedText == ent.text {
+			return ent.cachedRendered
+		}
+		rendered := a.theme.assistantLabel.Render("ovalcode:") + "\n" + renderMarkdown(ent.text, w, a.theme, streaming)
+		ent.cachedW = w
+		ent.cachedThemeGen = a.themeGen
+		ent.cachedStream = streaming
+		ent.cachedText = ent.text
+		ent.cachedRendered = rendered
+		return rendered
 	case entryTool:
-		return a.renderToolEntry(ent)
+		return a.renderToolEntry(*ent)
 	case entryCompaction:
-		return a.theme.infoBanner.Width(w).Render("── Compaction Summary ──\n" + ent.text)
+		if ent.cachedRendered != "" && ent.cachedW == w && ent.cachedThemeGen == a.themeGen && ent.cachedText == ent.text {
+			return ent.cachedRendered
+		}
+		rendered := a.theme.infoBanner.Width(w).Render("── Compaction Summary ──") + "\n" + renderMarkdown(ent.text, w, a.theme, false)
+		ent.cachedW = w
+		ent.cachedThemeGen = a.themeGen
+		ent.cachedText = ent.text
+		ent.cachedRendered = rendered
+		return rendered
 	case entryInfo:
 		return a.theme.infoBanner.Width(w).Render("ℹ " + ent.text)
 	case entryWarning:
@@ -3000,7 +3039,7 @@ func (a *App) scrollSideTile(target, action string) {
 	*follow = vp.AtBottom()
 }
 
-const settingsRowCount = 10
+const settingsRowCount = 11
 
 func (a *App) openSettings() {
 	a.helpOpen = false
@@ -3174,8 +3213,54 @@ func (a *App) applySettingRow(row, dir int, activate bool) tea.Cmd {
 			return nil
 		}
 		return a.launchPromptEditor("repo")
+
+	case 10: // UI Theme (built-in presets + ~/.oval/themes/*.json)
+		globalDir := ""
+		if cfg != nil {
+			globalDir = cfg.GlobalDir
+		}
+		themes := AvailableThemes(globalDir)
+		if len(themes) == 0 {
+			return nil
+		}
+		curIdx := 0
+		for i, tm := range themes {
+			if tm.Name == a.themeName {
+				curIdx = i
+				break
+			}
+		}
+		next := themes[(curIdx+dir+len(themes))%len(themes)]
+		a.applyTheme(next.Name)
+		if err := a.eng.SetUITheme(next.Name); err != nil {
+			a.settingsMsg = "✖ " + err.Error()
+			return nil
+		}
+		a.settingsMsg = fmt.Sprintf("✓ Theme set to %s (saved)", next.Name)
 	}
 	return nil
+}
+
+// applyTheme reloads and hot-swaps the active theme across all TUI components immediately.
+func (a *App) applyTheme(name string) {
+	globalDir := ""
+	if cfg := a.eng.Config(); cfg != nil {
+		globalDir = cfg.GlobalDir
+	}
+	th, spec := LoadTheme(globalDir, name)
+	a.theme = th
+	a.themeName = spec.Name
+	a.themeGen++
+
+	taStyles := textarea.DefaultDarkStyles()
+	taStyles.Focused.CursorLine = lipgloss.NewStyle()
+	taStyles.Focused.EndOfBuffer = lipgloss.NewStyle()
+	taStyles.Focused.Prompt = th.composerPrompt
+	taStyles.Blurred.CursorLine = lipgloss.NewStyle()
+	taStyles.Blurred.EndOfBuffer = lipgloss.NewStyle()
+	taStyles.Blurred.Prompt = th.composerBlurPmt
+	a.composer.SetStyles(taStyles)
+	a.spin.Style = th.spinnerStyle
 }
 
 func (a *App) launchPromptEditor(scope string) tea.Cmd {
@@ -3448,6 +3533,11 @@ func (a *App) renderSettingsPanel(width, height int) string {
 			value: repoPromptVal,
 			desc:  repoPromptDesc,
 		},
+		{
+			label: "Theme",
+			value: badgeVal(a.themeName),
+			desc:  "Live UI/Markdown/diagram theme (←/→ or ~/.oval/themes/*.json)",
+		},
 	}
 
 	// Window visible rows so small terminals never clip selected rows or the status footer.
@@ -3475,7 +3565,7 @@ func (a *App) renderSettingsPanel(width, height int) string {
 			lbl = a.theme.suggestSel.Render(fmt.Sprintf("%-21s", r.label))
 		}
 		rendered = append(rendered, cursor+lbl+" "+r.value)
-		rendered = append(rendered, lipgloss.NewStyle().PaddingLeft(4).Width(innerW).Foreground(lipgloss.Color("#787c99")).Render(truncatePlain(r.desc, max(12, innerW-4))))
+		rendered = append(rendered, a.theme.metaMuted.PaddingLeft(4).Width(innerW).Render(truncatePlain(r.desc, max(12, innerW-4))))
 	}
 
 	scrollHint := ""

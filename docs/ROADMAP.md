@@ -92,11 +92,10 @@ Because `internal/core.Engine` has zero UI dependencies, all Phase 3 frontends a
   - **`/copy`** (all assistant output since last user prompt, joining multi-step assistant blocks), **`/copy code`** (last fenced code block), and **`/copy all`** (full Markdown transcript), plus predictive `/copy ` popup suggestions.
   - Pane-aware terminal mouse highlight-to-copy (`MouseClickMsg` + `MouseMotionMsg` + `MouseReleaseMsg`) across **Chat**, **Thinking**, **Tools**, and **Help** viewports: clamps strictly inside the clicked pane (never bleeding across the right-rail border), highlights live with SGR-preserving Tokyo Night blue, gently auto-scrolls at pane edges, strips ANSI & trailing padding on release, and auto-copies to clipboard.
 
-### 3. Rich Terminal Output Formatting — Markdown Tables, Syntax Highlighting & Mermaid Diagrams *(Planned Last)*
-**Goal**: Render Markdown tables, code blocks, and Mermaid diagrams readably inside the terminal instead of raw text.
-**Files**: `internal/tui/markdown.go` (new), `internal/tui/mermaid.go` (new), `internal/tui/model.go`
-- **Markdown & Tables**:
-  - Render headings, bold/italic, lists, inline code, syntax-highlighted fenced code blocks, and dynamically width-fitted Unicode box-drawn tables (`┌───┬───┐` / `│ … │ … │`) sized to `viewport.Width()` without mid-word breaks or flicker during streaming.
-  - Preserve raw Markdown source in `viewEntry.text` so `/copy` and JSONL transcripts remain lossless!
-- **Mermaid Diagrams**:
-  - Detect ```` ```mermaid ```` blocks and render readable Unicode/ASCII box-and-arrow diagrams in pure Go (starting with `flowchart`/`graph TD|LR` and `sequenceDiagram`), with graceful fallback to highlighted source and preserving original Mermaid syntax for `/copy`.
+### 3. Semantic Theme Engine (`~/.oval/themes/`) & Rich Terminal Output Formatting — **DONE**
+**Files**: `internal/config/config.go`, `internal/core/engine.go`, `internal/tui/theme.go`, `internal/tui/styles.go`, `internal/tui/highlight.go`, `internal/tui/markdown.go`, `internal/tui/mermaid.go`, `internal/tui/model.go`, `internal/tui/theme_test.go`, `internal/tui/markdown_test.go`, `internal/tui/mermaid_test.go`
+- **Shipped (Stages 0–3)**:
+  - CSS-like Semantic Theme Engine with 6 built-in themes (`tokyo-night`, `tokyo-light`, `catppuccin-mocha`, `gruvbox-dark`, `emacs-ansi`, `monochrome`), custom `~/.oval/themes/*.json` (`extends`, `$token` palette variables, `border` geometry, selector `overrides`), zero hardcoded colors in views/renderers, and instant hot-swap & persistence (`ui.theme`) in `/settings`.
+  - Theme-driven Markdown & Table renderer: headings, hanging-indent lists & checklists, blockquotes, links, inline code & word-bounded underscores (`approved_tools` safe), zero-dep lexical syntax highlighting (Go, GDScript, Python, JS/TS, Bash, JSON, YAML, TOML, SQL, Rust, C/C++, Diff, Mermaid), and proportionally budgeted word-wrapped Unicode tables via `lipgloss/v2/table` with automatic stacked key-value cards on narrow panes.
+  - Pure-Go architecture-first Mermaid renderer: 2D styled Unicode canvas with 4-bit box-junction merging, `flowchart`/`graph` (`TD`/`TB`/`LR`/`RL`/`BT`) with cleanly tiered `subgraph` trust-boundary frames, semantic shapes (`[Service]`, `[(DB)]`, `{Gateway}`, `([Client])`), labeled/styled edges (`-->`, `<-->`, `-.->`, `==>`), cycle safety, auto `LR→TD` reflow, `sequenceDiagram` (lifelines + compact narrow fallback), `stateDiagram-v2`, and styled fallback for unsupported types.
+  - Per-entry render cache keyed by `(width, text, themeGen, streaming)` keeping streaming smooth, unclosed Mermaid fences calm (`mermaid (streaming…)`), and `/copy` + JSONL 100% lossless raw Markdown.

@@ -830,12 +830,12 @@ func (a *App) renderGitWorktreesTab(innerW, availH int) string {
 	return strings.Join(lines, "\n")
 }
 
-func colorizeUnifiedDiff(raw string, width int) string {
-	addStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#9ece6a")).Width(width)
-	delStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#f7768e")).Width(width)
-	hunkStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#7dcfff")).Bold(true).Width(width)
-	hdrStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#bb9af7")).Bold(true).Width(width)
-	ctxStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#a9b1d6")).Width(width)
+func colorizeUnifiedDiff(raw string, width int, th theme) string {
+	addStyle := th.diffAdd.Width(width)
+	delStyle := th.diffDel.Width(width)
+	hunkStyle := th.diffHunk.Width(width)
+	hdrStyle := th.diffHdr.Width(width)
+	ctxStyle := th.diffCtx.Width(width)
 
 	rawLines := strings.Split(strings.TrimRight(raw, "\n"), "\n")
 	if len(rawLines) == 1 && rawLines[0] == "" {

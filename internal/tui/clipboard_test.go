@@ -161,8 +161,9 @@ func TestSelectionExtractAndHighlightPreservesANSILayout(t *testing.T) {
 	}
 
 	// Highlighting preserves exact visible text and visible cell width on every line.
-	hl := highlightContent(styled, sel)
-	if !strings.Contains(hl, selHighlightOpen) {
+	openANSI := defaultTheme().selOpenANSI
+	hl := highlightContent(styled, sel, openANSI)
+	if !strings.Contains(hl, openANSI) {
 		t.Fatalf("expected selection highlight ANSI sequence in output")
 	}
 	if stripANSI(hl) != stripANSI(styled) {
@@ -235,7 +236,7 @@ func TestMouseDragHighlightToCopyClampsStrictlyInsideChatPane(t *testing.T) {
 	if !app.sel.active || !app.sel.dragged || app.sel.pane != "chat" {
 		t.Fatalf("expected active dragged chat selection, got %+v", app.sel)
 	}
-	if !strings.Contains(app.viewport.View(), selHighlightOpen) {
+	if !strings.Contains(app.viewport.View(), app.theme.selOpenANSI) {
 		t.Fatalf("expected live highlight rendered inside chat viewport during drag")
 	}
 

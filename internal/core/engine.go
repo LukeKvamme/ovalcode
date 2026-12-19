@@ -593,6 +593,26 @@ func (e *Engine) SetUIPrefs(showThinking, showTools bool) error {
 	return nil
 }
 
+// SetUITheme persists the user's preferred TUI theme name in global ~/.oval/settings.json.
+func (e *Engine) SetUITheme(themeName string) error {
+	name := strings.TrimSpace(themeName)
+	if name == "" {
+		name = config.DefaultThemeName
+	}
+	settings, err := config.LoadGlobalSettings(e.cfg.GlobalDir)
+	if err != nil {
+		return err
+	}
+	settings.UI.Theme = name
+	if _, err := config.SaveGlobalSettings(e.cfg.GlobalDir, settings); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.cfg.Settings.UI.Theme = name
+	e.mu.Unlock()
+	return nil
+}
+
 // SetSandboxLifecycle persists sandbox.lifecycle ("persist" or "ephemeral") and applies it
 // immediately to the current session's shutdown behavior.
 func (e *Engine) SetSandboxLifecycle(lifecycle string) error {
