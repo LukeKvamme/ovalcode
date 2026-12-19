@@ -292,6 +292,7 @@ func runSessions(args []string) error {
 		}
 		return err
 	}
+	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
 
 	cfg, err := config.Load("", workspace)
 	if err != nil {
@@ -301,15 +302,39 @@ func runSessions(args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(items) == 0 {
-		fmt.Printf("No saved sessions for %s\n", cfg.WorkspaceDir)
+	var filtered []session.Summary
+	for _, item := range items {
+		if item.MatchesQuery(query) {
+			filtered = append(filtered, item)
+		}
+	}
+	if len(filtered) == 0 {
+		if query != "" {
+			fmt.Printf("No sessions matching %q in %s\n", query, cfg.WorkspaceDir)
+		} else {
+			fmt.Printf("No saved sessions for %s\n", cfg.WorkspaceDir)
+		}
 		return nil
 	}
-	fmt.Printf("Sessions for %s:\n", cfg.WorkspaceDir)
-	for _, item := range items {
-		fmt.Printf("  %-24s  %-14s  %-8s  %4d lines  %s\n",
-			item.ID, item.Model, item.Mode, item.LineCount, item.Path)
+	if query != "" {
+		fmt.Printf("Sessions matching %q in %s (%d/%d):\n", query, cfg.WorkspaceDir, len(filtered), len(items))
+	} else {
+		fmt.Printf("Sessions for %s (%d):\n", cfg.WorkspaceDir, len(filtered))
 	}
+	for _, item := range filtered {
+		costPart := ""
+		if item.Totals.CostUSD > 0 {
+			costPart = fmt.Sprintf("  $%.4f", item.Totals.CostUSD)
+		}
+		fmt.Printf("  %-22s  %2dt  ↑%-6s ↓%-6s%s  %s\n",
+			item.ID, item.Totals.Turns,
+			formatCompactTokens(item.Totals.InputTokens),
+			formatCompactTokens(item.Totals.OutputTokens),
+			costPart,
+			item.Preview,
+		)
+	}
+	fmt.Printf("\nResume with: oval -r <session-id>  (or open `/sessions` inside the TUI)\n")
 	return nil
 }
 
@@ -563,7 +588,7 @@ Usage:
   oval setup [--sandbox]         Interactive setup wizard (LLM, models, sandbox, guided SBX/KVM install)
   oval doctor                    Check config, LLM endpoint, KVM, sbx CLI, and daemon status
   oval init [--project]          Create starter ~/.oval/ (or ./.oval/ with --project)
-  oval sessions                  List saved JSONL sessions for the current workspace
+  oval sessions [query]          List or search saved JSONL sessions for the current workspace
   oval stats [--all] [--json]    Show cumulative token & cost stats per project, sandbox, and model
 
 Flags:

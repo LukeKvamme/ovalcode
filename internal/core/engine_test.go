@@ -209,6 +209,34 @@ func TestEngineMultiStepToolLoopAndResume(t *testing.T) {
 	if len(ready.ResumedMessages) == 0 || ready.ResumedMessages[0].Kind != "compaction" {
 		t.Fatalf("expected compacted history item on resume, got %+v", ready.ResumedMessages)
 	}
+
+	// Verify ListSessions & live SwitchSession (creating a fresh session then switching back to sessionPath).
+	if err := eng2.ClearHistory(); err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := eng2.ListSessions()
+	if err != nil || len(sessions) < 2 {
+		t.Fatalf("expected >= 2 sessions after ClearHistory, got %d err=%v", len(sessions), err)
+	}
+	if err := eng2.SwitchSession(sessionPath); err != nil {
+		t.Fatalf("SwitchSession() error: %v", err)
+	}
+	var switched *SessionSwitchedEvent
+	deadline := time.After(2 * time.Second)
+	for switched == nil {
+		select {
+		case ev := <-eng2.Events():
+			if s, ok := ev.(SessionSwitchedEvent); ok {
+				switched = &s
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for SessionSwitchedEvent")
+		}
+	}
+	if switched.SessionPath != sessionPath || switched.Totals.InputTokens == 0 {
+		t.Fatalf("unexpected SessionSwitchedEvent: %+v", switched)
+	}
+
 	if err := eng2.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -104,4 +104,15 @@ func TestStoreLifecycleAndResume(t *testing.T) {
 	if !strings.HasPrefix(key, "my-cool-game-proj-") {
 		t.Errorf("unexpected workspace key: %q", key)
 	}
+
+	items, err := List(globalDir, ws)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("List() = (%d, %v), want 1", len(items), err)
+	}
+	if items[0].Preview != "Hello world" || items[0].MessageCount != 2 {
+		t.Errorf("unexpected summary preview/count: %+v", items[0])
+	}
+	if !items[0].MatchesQuery("hello") || !items[0].MatchesQuery("hi!") || items[0].MatchesQuery("nonexistent-topic") {
+		t.Errorf("MatchesQuery behaved unexpectedly for %+v", items[0])
+	}
 }

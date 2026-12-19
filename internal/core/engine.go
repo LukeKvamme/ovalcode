@@ -1123,6 +1123,67 @@ func (e *Engine) SessionInfo() (id, path string, messageCount int) {
 	return id, path, len(e.messages)
 }
 
+// ListSessions returns saved JSONL sessions for the active workspace sorted newest-first.
+func (e *Engine) ListSessions() ([]session.Summary, error) {
+	return session.List(e.cfg.GlobalDir, e.cfg.WorkspaceDir)
+}
+
+// SwitchSession swaps the active JSONL session in place (keeping the running sandbox warm),
+// replaying its messages and cumulative token/cost totals.
+func (e *Engine) SwitchSession(path string) error {
+	e.mu.Lock()
+	if !e.started {
+		e.mu.Unlock()
+		return ErrNotStarted
+	}
+	if e.turnActive {
+		e.mu.Unlock()
+		return ErrTurnInProgress
+	}
+	oldStore := e.store
+	if oldStore != nil && oldStore.Path() == path {
+		e.mu.Unlock()
+		e.emit(InfoEvent{Message: "Already on session " + oldStore.ID()})
+		return nil
+	}
+	ctxLimit := e.contextLimit
+	e.mu.Unlock()
+
+	newStore, records, err := session.Open(path)
+	if err != nil {
+		return fmt.Errorf("open session: %w", err)
+	}
+
+	replayedMsgs, items := replayRecords(records)
+	totals := session.ReplayTotals(records)
+	ctxUsed := estimateHistoryTokens(replayedMsgs)
+
+	if oldStore != nil {
+		_ = oldStore.Close()
+	}
+
+	e.mu.Lock()
+	e.store = newStore
+	e.messages = replayedMsgs
+	e.contextUsed = ctxUsed
+	e.totalInput = totals.InputTokens
+	e.totalOutput = totals.OutputTokens
+	e.totalCacheRead = totals.CacheReadTokens
+	e.totalCacheWr = totals.CacheWriteTokens
+	e.totalCostUSD = totals.CostUSD
+	e.mu.Unlock()
+
+	e.emit(SessionSwitchedEvent{
+		SessionID:    newStore.ID(),
+		SessionPath:  newStore.Path(),
+		Messages:     items,
+		Totals:       totals,
+		ContextUsed:  ctxUsed,
+		ContextLimit: ctxLimit,
+	})
+	return nil
+}
+
 // WorkspaceStats returns cumulative token/cost stats across all sessions in this project workspace.
 func (e *Engine) WorkspaceStats() (*session.StatsReport, error) {
 	return session.ComputeWorkspaceStats(e.cfg.GlobalDir, e.cfg.WorkspaceDir)

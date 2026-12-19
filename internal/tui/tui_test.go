@@ -26,6 +26,8 @@ type stubEngine struct {
 	selectedProfile    string
 	selectedModel      string
 	catalog            *core.ModelCatalog
+	sessions           []session.Summary
+	switchedSession    string
 	savedDefaultModel  int
 	savedDefaultThink  int
 	savedDefaultBoth   int
@@ -86,6 +88,13 @@ func (s *stubEngine) SandboxStatus(context.Context) (core.SandboxStatusEvent, er
 }
 func (s *stubEngine) ClearHistory() error                { return nil }
 func (s *stubEngine) SessionInfo() (string, string, int) { return "sess-1", "/tmp/sess-1.jsonl", 2 }
+func (s *stubEngine) ListSessions() ([]session.Summary, error) {
+	return s.sessions, nil
+}
+func (s *stubEngine) SwitchSession(path string) error {
+	s.switchedSession = path
+	return nil
+}
 func (s *stubEngine) WorkspaceStats() (*session.StatsReport, error) {
 	return &session.StatsReport{
 		Totals: session.Totals{Sessions: 2, Turns: 5, InputTokens: 25000, OutputTokens: 3200, CacheReadTokens: 12000, CostUSD: 0.042},
@@ -578,5 +587,70 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 	bootApp := NewApp(eng)
 	if !bootApp.showThinkingTile || !bootApp.showToolsTile {
 		t.Errorf("expected NewApp to restore persisted UI tile defaults: think=%v tools=%v", bootApp.showThinkingTile, bootApp.showToolsTile)
+	}
+
+	// Test /sessions searchable picker: filter by message content and press Enter to switch live!
+	eng.sessions = []session.Summary{
+		{
+			ID:         "sess-1",
+			Path:       "/tmp/sess-1.jsonl",
+			ModTime:    time.Now().Add(-5 * time.Minute),
+			Model:      "openrouter/meta/muse-ember-1.1",
+			Preview:    "Fix composer rendering",
+			SearchText: "fix composer rendering ansi border",
+			Totals:     session.Totals{Turns: 4, InputTokens: 5000, OutputTokens: 800, CostUSD: 0.005},
+		},
+		{
+			ID:         "sess-2",
+			Path:       "/tmp/sess-2.jsonl",
+			ModTime:    time.Now().Add(-2 * time.Hour),
+			Model:      "local-omlx/qwen3-coder",
+			Preview:    "Build voxel chunk mesher",
+			SearchText: "build voxel chunk mesher minecraft ambient occlusion",
+			Totals:     session.Totals{Turns: 12, InputTokens: 42000, OutputTokens: 6100},
+		},
+	}
+
+	app.handleSlashCommand("/sessions")
+	if !app.sessionPickerOpen {
+		t.Fatal("expected /sessions to open right-side Session Picker")
+	}
+	if !strings.Contains(app.View().Content, "Fix composer rendering") || !strings.Contains(app.View().Content, "Build voxel chunk mesher") {
+		t.Errorf("expected both sessions in /sessions picker:\n%s", app.View().Content)
+	}
+
+	// Filter by full-text content "minecraft" (present in SearchText of sess-2, not preview!).
+	app.sessionFilter.SetValue("minecraft")
+	app.clampSessionPickerCursor()
+	filtered := app.filteredSessions()
+	if len(filtered) != 1 || filtered[0].ID != "sess-2" {
+		t.Fatalf("expected full-text search 'minecraft' to match sess-2, got %+v", filtered)
+	}
+
+	// Press Enter -> switches live to sess-2 and closes picker!
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	app = m.(*App)
+	if app.sessionPickerOpen || eng.switchedSession != "/tmp/sess-2.jsonl" {
+		t.Fatalf("expected Enter to switch to /tmp/sess-2.jsonl and close picker, open=%v switched=%q",
+			app.sessionPickerOpen, eng.switchedSession)
+	}
+
+	// Feeding SessionSwitchedEvent replaces chat entries & restores cumulative totals.
+	m, _ = app.Update(coreEventMsg{
+		ev: core.SessionSwitchedEvent{
+			SessionID:   "sess-2",
+			SessionPath: "/tmp/sess-2.jsonl",
+			Messages: []core.HistoryItem{
+				{Kind: "user", Text: "Build voxel chunk mesher"},
+				{Kind: "assistant", Text: "Here is the greedy mesher."},
+			},
+			Totals:      session.Totals{Turns: 12, InputTokens: 42000, OutputTokens: 6100},
+			ContextUsed: 9500,
+		},
+		ok: true,
+	})
+	app = m.(*App)
+	if app.totalInput != 42000 || !strings.Contains(app.viewport.GetContent(), "greedy mesher") {
+		t.Errorf("expected SessionSwitchedEvent to replay history and restore totals: totalInput=%d", app.totalInput)
 	}
 }

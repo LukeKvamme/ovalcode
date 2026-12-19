@@ -46,6 +46,8 @@ type EngineClient interface {
 	SandboxStatus(ctx context.Context) (core.SandboxStatusEvent, error)
 	ClearHistory() error
 	SessionInfo() (id, path string, messageCount int)
+	ListSessions() ([]session.Summary, error)
+	SwitchSession(path string) error
 	WorkspaceStats() (*session.StatsReport, error)
 	GlobalStats() (*session.StatsReport, error)
 }
@@ -172,6 +174,12 @@ type App struct {
 	settingsIdx  int
 	settingsMsg  string
 
+	sessionPickerOpen bool
+	sessionList       []session.Summary
+	sessionFilter     textinput.Model
+	sessionPickerIdx  int
+	sessionScrollTop  int
+
 	suggestions      []suggestion
 	suggestIdx       int
 	suggestPicked    bool
@@ -228,6 +236,10 @@ func NewApp(eng EngineClient) *App {
 	mf.Placeholder = "Filter provider or model..."
 	mf.SetWidth(36)
 
+	sf := textinput.New()
+	sf.Placeholder = "Search messages, ID, or model..."
+	sf.SetWidth(36)
+
 	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
 	sp.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("#7aa2f7"))
 
@@ -245,6 +257,7 @@ func NewApp(eng EngineClient) *App {
 		toolsVP:          toolVP,
 		helpVP:           helpVP,
 		modelFilter:      mf,
+		sessionFilter:    sf,
 		composer:         ta,
 		spin:             sp,
 		mode:             sandbox.ModeDirect,
@@ -342,6 +355,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// When the right-side Settings panel is open, route keys directly to it.
 		if a.settingsOpen {
 			return a.updateSettingsKey(m)
+		}
+
+		// When the right-side Session Picker is open, route keys directly to it.
+		if a.sessionPickerOpen {
+			return a.updateSessionPickerKey(m)
 		}
 
 		// F2 cycles keyboard scroll focus between Composer -> Thinking -> Tools -> Composer.
@@ -552,6 +570,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.modelFilter, mfCmd = a.modelFilter.Update(msg)
 		return a, mfCmd
 	}
+	if a.sessionPickerOpen {
+		var sfCmd tea.Cmd
+		a.sessionFilter, sfCmd = a.sessionFilter.Update(msg)
+		return a, sfCmd
+	}
 
 	var taCmd tea.Cmd
 	prevInput := a.composer.Value()
@@ -579,7 +602,7 @@ func (a *App) View() tea.View {
 			body = lipgloss.JoinHorizontal(lipgloss.Top, body, rail)
 		}
 		composerStyle := a.theme.composerFocus
-		if a.focusedTile != "" || a.modelPickerOpen || a.settingsOpen {
+		if a.focusedTile != "" || a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen {
 			composerStyle = a.theme.composerBox
 		}
 		composer := composerStyle.Width(a.width).Render(a.composer.View())
@@ -600,7 +623,7 @@ func (a *App) View() tea.View {
 }
 
 func (a *App) rightRailWidth() int {
-	if (!a.helpOpen && !a.modelPickerOpen && !a.settingsOpen && !a.showThinkingTile && !a.showToolsTile) || a.width < 68 {
+	if (!a.helpOpen && !a.modelPickerOpen && !a.settingsOpen && !a.sessionPickerOpen && !a.showThinkingTile && !a.showToolsTile) || a.width < 68 {
 		return 0
 	}
 	// Give the right rail generous width (~44%, up to 72 cols) so Thinking prose & tool logs read cleanly.
@@ -647,6 +670,7 @@ func (a *App) layout() {
 		a.helpVP.SetWidth(innerW)
 		a.helpVP.SetHeight(max(1, vpHeight-5))
 		a.modelFilter.SetWidth(max(12, innerW-10))
+		a.sessionFilter.SetWidth(max(12, innerW-10))
 		if a.showThinkingTile && a.showToolsTile {
 			topH := vpHeight / 2
 			botH := vpHeight - topH
@@ -1015,6 +1039,51 @@ func (a *App) handleCoreEvent(ev core.Event) {
 			text: fmt.Sprintf("Compacted %d earlier messages:\n%s", e.DroppedCount, e.Summary),
 		})
 
+	case core.SessionSwitchedEvent:
+		a.entries = nil
+		a.toolIdxByID = make(map[string]int)
+		a.totalInput = e.Totals.InputTokens
+		a.totalOutput = e.Totals.OutputTokens
+		a.totalCacheRead = e.Totals.CacheReadTokens
+		a.totalCacheWrite = e.Totals.CacheWriteTokens
+		a.totalCostUSD = e.Totals.CostUSD
+		a.contextUsed = e.ContextUsed
+		if e.ContextLimit > 0 {
+			a.contextLimit = e.ContextLimit
+		}
+		a.lastTTFT = 0
+		a.lastGenTPS = 0
+		a.lastPromptTPS = 0
+		a.followBottom = true
+		a.followThinking = true
+		a.followTools = true
+		a.entries = append(a.entries, viewEntry{
+			kind: entryInfo,
+			text: fmt.Sprintf("Switched to session %s (%d entries)", e.SessionID, len(e.Messages)),
+		})
+		for _, item := range e.Messages {
+			switch item.Kind {
+			case "user":
+				a.entries = append(a.entries, viewEntry{kind: entryUser, text: item.Text})
+			case "thinking":
+				a.entries = append(a.entries, viewEntry{kind: entryThinking, text: item.Text})
+			case "assistant":
+				a.entries = append(a.entries, viewEntry{kind: entryAssistant, text: item.Text})
+			case "compaction":
+				a.entries = append(a.entries, viewEntry{kind: entryCompaction, text: item.Text})
+			case "tool":
+				a.entries = append(a.entries, viewEntry{
+					kind:      entryTool,
+					toolName:  item.ToolName,
+					target:    item.Target,
+					text:      item.Text,
+					isError:   item.IsError,
+					duration:  item.Duration,
+					truncated: item.Truncated,
+				})
+			}
+		}
+
 	case core.InfoEvent:
 		a.entries = append(a.entries, viewEntry{kind: entryInfo, text: e.Message})
 
@@ -1049,6 +1118,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 			a.helpTab = 0
 			a.closeModelPicker()
 			a.closeSettings()
+			a.closeSessionPicker()
 		}
 		a.layout()
 		if a.helpOpen {
@@ -1065,6 +1135,14 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		}
 		return nil
 
+	case "/sessions", "/resume":
+		if a.sessionPickerOpen && arg == "" {
+			a.closeSessionPicker()
+		} else {
+			a.openSessionPicker(arg)
+		}
+		return nil
+
 	case "/stats":
 		if a.helpOpen && a.helpTab == 3 {
 			a.helpOpen = false
@@ -1073,6 +1151,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 			a.helpTab = 3
 			a.closeModelPicker()
 			a.closeSettings()
+			a.closeSessionPicker()
 		}
 		a.layout()
 		if a.helpOpen {
@@ -1356,6 +1435,8 @@ func (a *App) renderFooter() string {
 	// 5. Contextual key hint
 	hint := "Ctrl+O tools • /settings • /help"
 	switch {
+	case a.sessionPickerOpen:
+		hint = "Type search • Enter resume • Ctrl+R refresh • Esc close"
 	case a.settingsOpen:
 		hint = "↑/↓ move • Space/Enter toggle • Esc close"
 	case a.modelPickerOpen:
@@ -1410,6 +1491,7 @@ func (a *App) refreshHelpContent() {
 		body = strings.Join([]string{
 			row("/model [name]", "Open multi-provider model picker or switch model (session-only)"),
 			row("/thinking [lvl] or /effort [lvl]", "Set thinking/effort level (auto, off, low, medium, high, max)"),
+			row("/sessions [query]  (or /resume)", "Search & switch between past sessions for this project"),
 			row("/settings", "Toggle Thinking/Tools tiles, auto-resume, defaults & sandbox lifecycle"),
 			row("/sandbox [status|reset|stop]", "Inspect, recreate, or stop workspace microVM"),
 			row("/stats", "Cumulative Session / Project / Sandbox / Global cost & tokens"),
@@ -1571,6 +1653,9 @@ func (a *App) renderStatsTab(innerW int) string {
 }
 
 func (a *App) renderRightRail(width, height int) string {
+	if a.sessionPickerOpen {
+		return a.renderSessionPicker(width, height)
+	}
 	if a.settingsOpen {
 		return a.renderSettingsPanel(width, height)
 	}
@@ -1873,6 +1958,7 @@ func onOff(b bool) string {
 func (a *App) openModelPicker() tea.Cmd {
 	a.helpOpen = false
 	a.settingsOpen = false
+	a.closeSessionPicker()
 	a.modelPickerOpen = true
 	a.modelLoading = true
 	a.modelPickerIdx = 0
@@ -2196,6 +2282,9 @@ func (a *App) hitTestRightRail(x, y int) string {
 	if relY < 0 || relY >= a.viewport.Height() {
 		return ""
 	}
+	if a.sessionPickerOpen {
+		return "sessions"
+	}
 	if a.modelPickerOpen {
 		return "models"
 	}
@@ -2233,6 +2322,18 @@ func (a *App) handleMouseWheel(m tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 	case "help":
 		a.helpVP, cmd = a.helpVP.Update(m)
 		return a, cmd
+	case "sessions":
+		items := a.filteredSessions()
+		if len(items) > 0 {
+			switch pos.Button {
+			case tea.MouseWheelUp:
+				a.sessionPickerIdx = max(0, a.sessionPickerIdx-1)
+			case tea.MouseWheelDown:
+				a.sessionPickerIdx = min(len(items)-1, a.sessionPickerIdx+1)
+			}
+			a.clampSessionPickerCursor()
+		}
+		return a, nil
 	case "models":
 		entries := a.filteredCatalogEntries()
 		if len(entries) > 0 {
@@ -2253,7 +2354,7 @@ func (a *App) handleMouseWheel(m tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 }
 
 func (a *App) handleMouseClick(m tea.MouseClickMsg) {
-	if a.modelPickerOpen {
+	if a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen {
 		return
 	}
 	pos := m.Mouse()
@@ -2365,6 +2466,7 @@ const settingsRowCount = 7
 func (a *App) openSettings() {
 	a.helpOpen = false
 	a.closeModelPicker()
+	a.closeSessionPicker()
 	a.setTileFocus("")
 	a.composer.Blur()
 	a.settingsOpen = true
@@ -2609,4 +2711,244 @@ func (a *App) renderSettingsPanel(width, height int) string {
 	)
 
 	return a.theme.helpBox.Width(width).Height(height).MaxHeight(height).Render(content)
+}
+
+func (a *App) openSessionPicker(initialQuery string) {
+	a.helpOpen = false
+	a.closeModelPicker()
+	a.closeSettings()
+	a.setTileFocus("")
+	a.composer.Blur()
+	a.sessionPickerOpen = true
+	a.sessionPickerIdx = 0
+	a.sessionScrollTop = 0
+	a.sessionFilter.SetValue(strings.TrimSpace(initialQuery))
+	a.sessionFilter.CursorEnd()
+	a.sessionFilter.Focus()
+	a.reloadSessions()
+	a.layout()
+}
+
+func (a *App) closeSessionPicker() {
+	if !a.sessionPickerOpen {
+		return
+	}
+	a.sessionPickerOpen = false
+	a.sessionFilter.Blur()
+	a.composer.Focus()
+	a.layout()
+}
+
+func (a *App) reloadSessions() {
+	items, err := a.eng.ListSessions()
+	if err != nil {
+		a.entries = append(a.entries, viewEntry{kind: entryError, text: "List sessions error: " + err.Error()})
+		a.sessionList = nil
+		return
+	}
+	a.sessionList = items
+	a.clampSessionPickerCursor()
+}
+
+func (a *App) filteredSessions() []session.Summary {
+	query := a.sessionFilter.Value()
+	if strings.TrimSpace(query) == "" {
+		return a.sessionList
+	}
+	var out []session.Summary
+	for _, s := range a.sessionList {
+		if s.MatchesQuery(query) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (a *App) sessionPickerVisibleCards(height int) int {
+	// Border (2) + title (1) + search (1) + blank (1) + footer (1) = 6 overhead rows; each card is 2 lines.
+	return max(2, (height-6)/2)
+}
+
+func (a *App) clampSessionPickerCursor() {
+	items := a.filteredSessions()
+	if len(items) == 0 {
+		a.sessionPickerIdx = 0
+		a.sessionScrollTop = 0
+		return
+	}
+	if a.sessionPickerIdx >= len(items) {
+		a.sessionPickerIdx = len(items) - 1
+	}
+	if a.sessionPickerIdx < 0 {
+		a.sessionPickerIdx = 0
+	}
+	vis := a.sessionPickerVisibleCards(a.viewport.Height())
+	if a.sessionPickerIdx < a.sessionScrollTop {
+		a.sessionScrollTop = a.sessionPickerIdx
+	}
+	if a.sessionPickerIdx >= a.sessionScrollTop+vis {
+		a.sessionScrollTop = a.sessionPickerIdx - vis + 1
+	}
+	if a.sessionScrollTop < 0 {
+		a.sessionScrollTop = 0
+	}
+}
+
+func (a *App) updateSessionPickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	items := a.filteredSessions()
+	vis := a.sessionPickerVisibleCards(a.viewport.Height())
+
+	switch msg.String() {
+	case "esc", "ctrl+c":
+		a.closeSessionPicker()
+		a.refreshViewport()
+		return a, nil
+
+	case "ctrl+r":
+		a.reloadSessions()
+		return a, nil
+
+	case "down", "ctrl+n":
+		if len(items) > 0 && a.sessionPickerIdx < len(items)-1 {
+			a.sessionPickerIdx++
+			a.clampSessionPickerCursor()
+		}
+		return a, nil
+
+	case "up", "ctrl+p":
+		if len(items) > 0 && a.sessionPickerIdx > 0 {
+			a.sessionPickerIdx--
+			a.clampSessionPickerCursor()
+		}
+		return a, nil
+
+	case "pgdown":
+		if len(items) > 0 {
+			a.sessionPickerIdx = min(len(items)-1, a.sessionPickerIdx+vis)
+			a.clampSessionPickerCursor()
+		}
+		return a, nil
+
+	case "pgup":
+		if len(items) > 0 {
+			a.sessionPickerIdx = max(0, a.sessionPickerIdx-vis)
+			a.clampSessionPickerCursor()
+		}
+		return a, nil
+
+	case "enter":
+		if len(items) == 0 {
+			return a, nil
+		}
+		chosen := items[a.sessionPickerIdx]
+		a.closeSessionPicker()
+		if err := a.eng.SwitchSession(chosen.Path); err != nil {
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+		}
+		a.refreshViewport()
+		return a, nil
+	}
+
+	prev := a.sessionFilter.Value()
+	var cmd tea.Cmd
+	a.sessionFilter, cmd = a.sessionFilter.Update(msg)
+	if a.sessionFilter.Value() != prev {
+		a.sessionPickerIdx = 0
+		a.sessionScrollTop = 0
+		a.clampSessionPickerCursor()
+	}
+	return a, cmd
+}
+
+func (a *App) renderSessionPicker(width, height int) string {
+	innerW := max(20, width-4)
+	items := a.filteredSessions()
+	activeID, activePath, _ := a.eng.SessionInfo()
+
+	title := a.theme.helpTitle.Render("Sessions") + "  " +
+		a.theme.metaMuted.Render(fmt.Sprintf("%d/%d in %s", len(items), len(a.sessionList), filepath.Base(a.workspace)))
+	searchLine := a.theme.metaMuted.Render("Search: ") + a.sessionFilter.View()
+
+	vis := a.sessionPickerVisibleCards(height)
+	a.clampSessionPickerCursor()
+
+	var rows []string
+	if len(items) == 0 {
+		rows = append(rows, a.theme.metaMuted.Render("No matching sessions. Clear search or start chatting!"))
+	} else {
+		end := min(len(items), a.sessionScrollTop+vis)
+		for i := a.sessionScrollTop; i < end; i++ {
+			s := items[i]
+			isCurrent := s.ID == activeID || (activePath != "" && s.Path == activePath)
+
+			cursor := "  "
+			if i == a.sessionPickerIdx {
+				cursor = a.theme.suggestSel.Render("▸ ")
+			}
+			marker := "  "
+			if isCurrent {
+				marker = a.theme.suggestActive.Render("● ")
+			}
+
+			preview := truncatePlain(s.Preview, max(12, innerW-5))
+			if i == a.sessionPickerIdx {
+				rows = append(rows, lipgloss.NewStyle().MaxWidth(innerW).MaxHeight(1).Render(cursor+marker+a.theme.suggestSel.Render(preview)))
+			} else {
+				rows = append(rows, lipgloss.NewStyle().MaxWidth(innerW).MaxHeight(1).Render(cursor+marker+a.theme.suggestItem.Render(preview)))
+			}
+
+			metaParts := []string{formatRelativeAge(s.ModTime)}
+			if s.Totals.Turns > 0 {
+				metaParts = append(metaParts, fmt.Sprintf("%dt", s.Totals.Turns))
+			} else {
+				metaParts = append(metaParts, fmt.Sprintf("%dm", s.MessageCount))
+			}
+			if s.Totals.InputTokens > 0 || s.Totals.OutputTokens > 0 {
+				metaParts = append(metaParts, fmt.Sprintf("↑%s ↓%s", formatK(s.Totals.InputTokens), formatK(s.Totals.OutputTokens)))
+			}
+			if s.Totals.CostUSD > 0 {
+				metaParts = append(metaParts, formatCostUSD(s.Totals.CostUSD))
+			}
+			if s.Model != "" {
+				metaParts = append(metaParts, truncatePlain(s.Model, 22))
+			}
+			metaLine := "    " + strings.Join(metaParts, " • ")
+			rows = append(rows, a.theme.metaMuted.MaxWidth(innerW).MaxHeight(1).Render(metaLine))
+		}
+	}
+
+	targetLines := vis * 2
+	for len(rows) < targetLines {
+		rows = append(rows, "")
+	}
+	footerHint := a.theme.metaMuted.MaxWidth(innerW).MaxHeight(1).Render("Enter resume • Type to search • Ctrl+R refresh • Esc close")
+
+	content := lipgloss.JoinVertical(
+		lipgloss.Left,
+		title,
+		searchLine,
+		"",
+		strings.Join(rows, "\n"),
+		footerHint,
+	)
+	return a.theme.helpBox.Width(width).Height(height).MaxHeight(height).Render(content)
+}
+
+func formatRelativeAge(t time.Time) string {
+	if t.IsZero() {
+		return "unknown"
+	}
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	case d < 7*24*time.Hour:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	default:
+		return t.Format("Jan 2")
+	}
 }

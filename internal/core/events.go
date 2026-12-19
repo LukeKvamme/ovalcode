@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"ovalcode/internal/sandbox"
+	"ovalcode/internal/session"
 	"ovalcode/internal/tools"
 )
 
@@ -183,6 +184,15 @@ type CompactionEvent struct {
 	Summary      string
 }
 
+type SessionSwitchedEvent struct {
+	SessionID    string
+	SessionPath  string
+	Messages     []HistoryItem
+	Totals       session.Totals
+	ContextUsed  int
+	ContextLimit int
+}
+
 type InfoEvent struct {
 	Message string
 }
@@ -212,6 +222,7 @@ func (ModelSwitchedEvent) isCoreEvent()     {}
 func (ThinkingChangedEvent) isCoreEvent()   {}
 func (AgentSwitchedEvent) isCoreEvent()     {}
 func (CompactionEvent) isCoreEvent()        {}
+func (SessionSwitchedEvent) isCoreEvent()   {}
 func (InfoEvent) isCoreEvent()              {}
 func (WarningEvent) isCoreEvent()           {}
 func (ErrorEvent) isCoreEvent()             {}

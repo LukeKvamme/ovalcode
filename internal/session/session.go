@@ -101,15 +101,36 @@ type Meta struct {
 	SandboxName string
 }
 
-// Summary describes an existing session file on disk.
+// Summary describes an existing session file on disk with preview and searchable text.
 type Summary struct {
-	ID        string
-	Path      string
-	ModTime   time.Time
-	Model     string
-	Agent     string
-	Mode      string
-	LineCount int
+	ID           string
+	Path         string
+	ModTime      time.Time
+	Model        string
+	Agent        string
+	Mode         string
+	LineCount    int
+	MessageCount int
+	Preview      string // first user prompt (single-line)
+	SearchText   string // bounded lowercased text from messages for full-text search
+	Totals       Totals
+}
+
+// MatchesQuery performs case-insensitive multi-token search across session ID, model,
+// preview, and message content.
+func (s Summary) MatchesQuery(query string) bool {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return true
+	}
+	tokens := strings.Fields(q)
+	haystack := strings.ToLower(s.ID+" "+s.Model+" "+s.Agent+" "+s.Preview) + " " + s.SearchText
+	for _, tok := range tokens {
+		if !strings.Contains(haystack, tok) {
+			return false
+		}
+	}
+	return true
 }
 
 // Store manages an append-only JSONL session file.
@@ -276,17 +297,41 @@ func List(globalDir, absWorkspace string) ([]Summary, error) {
 		}
 		if recs, err := ReadAll(fullPath); err == nil {
 			sum.LineCount = len(recs)
+			sum.Totals = ReplayTotals(recs)
+			var searchBuf strings.Builder
+			const maxSearchBytes = 16 * 1024
 			for _, r := range recs {
-				if r.Type == TypeSessionMeta {
+				switch r.Type {
+				case TypeSessionMeta:
 					if r.SessionID != "" {
 						sum.ID = r.SessionID
 					}
 					sum.Model = r.Model
 					sum.Agent = r.Agent
 					sum.Mode = r.Mode
-					break
+				case TypeMessage:
+					sum.MessageCount++
+					if r.Model != "" {
+						sum.Model = r.Model
+					}
+					if r.Role == "user" && sum.Preview == "" && strings.TrimSpace(r.Content) != "" {
+						sum.Preview = singleLinePreview(r.Content, 100)
+					}
+					if searchBuf.Len() < maxSearchBytes && r.Content != "" {
+						rem := maxSearchBytes - searchBuf.Len()
+						chunk := r.Content
+						if len(chunk) > rem {
+							chunk = chunk[:rem]
+						}
+						searchBuf.WriteString(strings.ToLower(chunk))
+						searchBuf.WriteByte(' ')
+					}
 				}
 			}
+			sum.SearchText = searchBuf.String()
+		}
+		if sum.Preview == "" {
+			sum.Preview = "(empty session)"
 		}
 		out = append(out, sum)
 	}
@@ -392,4 +437,15 @@ func newSessionID() string {
 	var b [3]byte
 	_, _ = rand.Read(b[:])
 	return fmt.Sprintf("%s-%s", time.Now().UTC().Format("20060102-150405"), hex.EncodeToString(b[:]))
+}
+
+func singleLinePreview(s string, maxLen int) string {
+	s = strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+	if len(s) <= maxLen {
+		return s
+	}
+	if maxLen <= 3 {
+		return s[:maxLen]
+	}
+	return s[:maxLen-1] + "…"
 }
