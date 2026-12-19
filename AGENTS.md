@@ -1,0 +1,82 @@
+# AGENTS.md — AI Coding Agent Guide for `ovalcode`
+
+Welcome to **`ovalcode`** (installed CLI: `oval` and alias `ov`) — a single-binary Go personal AI coding agent harness with host-side LLM orchestration, a Bubble Tea v2 tiled TUI, and Docker Sandboxes (SBX) microVM isolation.
+
+Read this file first before making changes. Deeper engineering docs live in `docs/`:
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System design, data flows, Architectural Decision Records (ADRs), and live `sbx` quirks.
+- [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) — Complete Go package APIs, external wire protocols (Docker SBX, OpenAI-compat/OpenRouter, Anthropic, Ollama), config/JSONL schemas, and tool schemas.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Step-by-step engineering blueprints for Phase 2 (Clone Mode + Git review/merge) and Phase 3 (headless CLI, web/WS daemon, tiered approvals, in-VM worker, MCP).
+
+---
+
+## Fast Orientation
+
+- **Language / Toolchain**: Go `1.27.0` (`go.mod` specifies `go 1.27.0`, required by `github.com/docker/sandbox-sdk/go`).
+- **Direct Dependencies** (keep dependency footprint minimal!):
+  - `github.com/docker/sandbox-sdk/go` — Docker Sandboxes local/cloud API SDK
+  - `charm.land/bubbletea/v2`, `charm.land/bubbles/v2`, `charm.land/lipgloss/v2` — TUI framework (**always import `charm.land/*/v2`**, never deprecated `github.com/charmbracelet/*` v1).
+- **Git Object Format**: This repository uses **`sha256`** (`git rev-parse --show-object-format` → `sha256`) to match `origin` (`git@github.com:LukeKvamme/ovalcode.git`). Do not re-init as `sha1`.
+
+### Standard Commands
+
+```bash
+make vet         # go vet ./...
+make test        # go test -race -count=1 ./... (all 9 internal packages; uses MockProvider)
+make build       # builds ./oval
+make install     # builds and installs ~/.local/bin/oval + symlink ~/.local/bin/ov
+make clean       # removes ./oval from repo root
+
+# Opt-in live integration test against local Docker Sandboxes daemon (requires sbx + KVM):
+OVAL_LIVE_SBX=1 go test -v -run TestLiveSDKSandbox ./internal/sandbox/...
+```
+
+Always run `make vet && make test` before committing, and `make install` (followed by `rm -f ./oval` or `make clean`) when validating live CLI/TUI changes.
+
+---
+
+## Non-Negotiable Security & Architectural Invariants
+
+Do **not** violate these invariants when adding features or refactoring:
+
+1. **Strict Frontend ↔ Core Decoupling**:
+   - `internal/core`, `internal/config`, `internal/session`, `internal/llm`, `internal/sandbox`, `internal/tools`, and `internal/git` must have **zero** imports of `bubbletea`, `bubbles`, `lipgloss`, or terminal/ANSI packages.
+   - All UI frontends (TUI today; CLI/web/RPC tomorrow) must interact with `core.Engine` exclusively through its typed command methods and outbound `Events() <-chan core.Event`.
+2. **Host-Side Credentials & Inference Only**:
+   - LLM API keys (`~/.oval/settings.json` mode `0600` or host env vars) and HTTP connections to cloud/local LLM endpoints stay **strictly on the host**.
+   - Always pass `dockersbx.WithoutSpecAutomaticBinding()` when creating sandboxes so Docker account secrets are never auto-bound into the microVM.
+3. **Sandbox-by-Default Tooling (Host Allowlist)**:
+   - Every agent-callable tool in `internal/tools` defaults to `TargetSandbox`.
+   - `Registry.Register` MUST reject any `TargetHost` tool whose name is not explicitly present in the trusted global `tools.host_allowlist` (empty in MVP).
+   - Never expose privileged host lifecycle actions (e.g., Phase 2 host git merge) as agent-callable tools; they must be harness-controlled flows gated by explicit user approval.
+4. **Global vs. Repo `.oval/` Trust Boundary**:
+   - `<repo>/.oval/settings.json` is treated as **untrusted input**.
+   - `internal/config.mergeRepoSettings` MUST ignore repo-defined `models`, `sandbox.network`, `sandbox.socket_path`, `tools.host_allowlist`, and MUST NEVER allow a repo to weaken `approval_policy` or exceed global `cpus`/`memory_mib` caps.
+5. **Local-LLM Resilience**:
+   - Never attach a short total `http.Client.Timeout` to streaming LLM requests (local prompt prefill can take 60–180s before first token). Use `DialContext` timeout + `ResponseHeaderTimeout` + per-chunk `scanLinesWithIdleTimeout`.
+   - Unknown tool names or malformed tool JSON arguments must return `tools.Result{IsError: true}` back to the model so local models can self-correct rather than aborting the turn.
+
+---
+
+## Package Map
+
+| Path | Responsibility | Key Files |
+|---|---|---|
+| `cmd/oval` | CLI flags, subcommands (`setup`, `doctor`, `init`, `sessions`, `stats`), auto-init, signal teardown | `main.go` |
+| `internal/config` | `~/.oval/` + `<repo>/.oval/` JSON config loading, trust-boundary merge, `api_key` resolution, thinking level normalization | `config.go` |
+| `internal/session` | Append-only JSONL store, crash-tolerant replay, full-text search summaries, cumulative project/sandbox/model stats | `session.go`, `stats.go` |
+| `internal/llm` | Unified streaming `Provider` & `ModelDiscoverer` across OpenAI-compat/OpenRouter, Anthropic Messages, Ollama Native | `types.go`, `http.go`, `openai_compat.go`, `anthropic.go`, `ollama.go` |
+| `internal/sandbox` | `Provider`, `Instance`, `WorkspaceStrategy` (`DirectStrategy`, Phase 2 `CloneStrategy` seam), Go SDK wrapper, host KVM/policy diagnostics, `MockProvider` | `sandbox.go`, `sdk.go`, `mock.go` |
+| `internal/tools` | Sandbox-default `Registry`, host allowlist guard, output truncation, workspace escape check, 6 built-in tools | `registry.go`, `builtins.go` |
+| `internal/git` | Host read-only repo inspection (branch, HEAD, dirty state); future Phase 2 bundle/fetch/diff/merge | `git.go` |
+| `internal/core` | Frontend-agnostic `Engine`, agent tool loop, event bus, multi-provider model discovery, compaction, live session switching, settings persistence | `engine.go`, `events.go` |
+| `internal/setup` | Bubble Tea v2 interactive `oval setup` wizard + OS-aware `sbx`/KVM/policy provisioning via `tea.ExecProcess` | `setup.go`, `provision.go` |
+| `internal/tui` | Bubble Tea v2 tiled UI (Chat + Thinking/Tools/Help/Models/Sessions/Settings right rail, predictive `/` popup, telemetry footer) | `model.go`, `styles.go` |
+
+---
+
+## Coding & Testing Conventions
+
+- **Testability**: Every external boundary is mocked in unit tests (`httptest.NewServer` for all 3 LLM dialects, `sandbox.MockProvider` for `tools`/`core`/`setup`, `stubEngine` implementing `tui.EngineClient` for `tui`). All tests must pass under `go test -race -count=1 ./...`.
+- **Lip Gloss v2 Sizing**: In Lip Gloss v2 (`charm.land/lipgloss/v2`), `Style.Width(w)` and `Style.Height(h)` specify **outer dimensions including border and padding** (unlike v1). Always wrap prose via Lip Gloss `.Width(innerW)` before inserting into `viewport.Model` (do not rely on `viewport.SoftWrap`, which hard-breaks mid-word).
+- **Zero TUI Flicker**: Keep header and footer locked to `MaxHeight(1)`, never rebuild `viewport.SetContent` on `spinner.TickMsg`, and never auto-expand/collapse tool cards mid-turn.
+- **No Raw Secrets in Logs/Output**: Never echo raw API keys to stdout, stderr, or JSONL transcripts; use `config.MaskSecret` or `ModelProfile.APIKeySource()`.
