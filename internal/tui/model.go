@@ -1635,11 +1635,16 @@ func (a *App) refreshViewport() {
 	if !a.ready {
 		return
 	}
-	hideInlineThinking := a.showThinkingTile && a.rightRailWidth() > 0
+	railOpen := a.rightRailWidth() > 0
+	hideInlineThinking := a.showThinkingTile && railOpen
+	hideInlineTools := a.showToolsTile && railOpen && !a.expandTools
 
 	var blocks []string
 	for _, ent := range a.entries {
 		if ent.kind == entryThinking && hideInlineThinking {
+			continue
+		}
+		if ent.kind == entryTool && hideInlineTools {
 			continue
 		}
 		blocks = append(blocks, a.renderEntry(ent))

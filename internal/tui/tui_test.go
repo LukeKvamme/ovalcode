@@ -294,17 +294,36 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 	}
 
 	// Turn on Tools tile too -> both stack cleanly on the right rail with exact height match.
+	// When Tools tile is ON and Ctrl+O is OFF, main panel hides tool calls while Tools tile keeps #ms & output.
+	app.expandTools = false
 	app.handleSlashCommand("/show-tools on")
 	app.refreshViewport()
 	if !app.showToolsTile {
 		t.Fatal("expected showToolsTile=true")
 	}
+	if strings.Contains(app.viewport.GetContent(), "tool[sandbox]: bash") {
+		t.Errorf("expected tool calls hidden in main viewport while Tools side tile is on and Ctrl+O is off")
+	}
 	rail := app.renderRightRail(app.rightRailWidth(), app.viewport.Height())
 	if gotH, wantH := lipgloss.Height(rail), app.viewport.Height(); gotH != wantH {
 		t.Errorf("stacked right rail height = %d, want exact viewport height %d", gotH, wantH)
 	}
-	if !strings.Contains(rail, "Thinking") || !strings.Contains(rail, "Tools") || !strings.Contains(rail, "PASS") {
-		t.Errorf("expected both Thinking and Tools tiles with output PASS:\n%s", rail)
+	if !strings.Contains(rail, "Thinking") || !strings.Contains(rail, "Tools") || !strings.Contains(rail, "25ms") || !strings.Contains(rail, "PASS") {
+		t.Errorf("expected both Thinking and Tools tiles with 25ms & PASS:\n%s", rail)
+	}
+
+	// Pressing Ctrl+O while Tools tile is ON shows expanded tool calls (with 25ms) in main panel too.
+	m, _ = app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	app = m.(*App)
+	mainWithCtrlO := app.viewport.GetContent()
+	if !strings.Contains(mainWithCtrlO, "tool[sandbox]: bash") || !strings.Contains(mainWithCtrlO, "25ms") || !strings.Contains(mainWithCtrlO, "PASS") {
+		t.Errorf("expected Ctrl+O to show expanded tool call with 25ms and PASS in main panel, got:\n%s", mainWithCtrlO)
+	}
+	// Press Ctrl+O again to hide inline tools again.
+	m, _ = app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	app = m.(*App)
+	if strings.Contains(app.viewport.GetContent(), "tool[sandbox]: bash") {
+		t.Errorf("expected second Ctrl+O to hide inline tool calls again while Tools tile is on")
 	}
 
 	// Opening /help overlays the right rail without destroying open tiles; Esc restores them.
