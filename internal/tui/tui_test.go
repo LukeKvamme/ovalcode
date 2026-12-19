@@ -833,7 +833,7 @@ func TestToolsTileTurnDividers(t *testing.T) {
 	)
 	app.refreshSideTiles()
 	got := app.toolsVP.GetContent()
-	if gotDividers := strings.Count(got, "────────────"); gotDividers != 1 {
+	if gotDividers := strings.Count(got, strings.Repeat("─", 24)); gotDividers != 1 {
 		t.Fatalf("expected 1 turn divider between Turn 1 and Turn 3 tools, got %d:\n%s", gotDividers, got)
 	}
 }
