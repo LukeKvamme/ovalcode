@@ -18,8 +18,8 @@ This document explains how `ovalcode` is structured, how data and control flow t
 
 ```text
 ┌──────────────────────────────────────── HOST MACHINE ────────────────────────────────────────┐
-│  ~/.oval/settings.json (0600), agents.json, sessions/<ws>/<id>.jsonl                         │
-│  <repo>/.oval/settings.json (restricted), agents.json, INSTRUCTIONS.md                       │
+│  ~/.oval/SYSTEM_PROMPT.md, settings.json (0600), agents.json, sessions/<ws>/<id>.jsonl       │
+│  <repo>/AGENTS.md (auto-detected), <repo>/.oval/SYSTEM_PROMPT.md, settings.json, agents.json │
 │                                                                                              │
 │  ┌──────────────────────────────────── oval binary ───────────────────────────────────────┐  │
 │  │                                                                                        │  │
@@ -78,7 +78,7 @@ This document explains how `ovalcode` is structured, how data and control flow t
 ### 2.2 Agent Turn Loop (`core.Engine.runTurn`)
 1. Appends user message to in-memory `messages` and flushes a `message` line to JSONL.
 2. Loops up to `MaxStepsPerTurn` (default `32`):
-   - Builds effective system prompt: active agent `SystemPrompt` + optional `<repo>/.oval/INSTRUCTIONS.md` + runtime environment block (workspace path, mode, sandbox boundary).
+   - Builds effective system prompt: base prompt (`<repo>/.oval/SYSTEM_PROMPT.md` override > `~/.oval/SYSTEM_PROMPT.md` global > active agent `SystemPrompt` > built-in; named custom personas keep their `agents.json` prompt) + auto-detected `<repo>/AGENTS.md` + optional legacy `<repo>/.oval/INSTRUCTIONS.md` + runtime environment block (workspace path, mode, sandbox boundary).
    - Calls `provider.Stream(ctx, ChatRequest{Model, SystemPrompt, Messages, Tools, MaxTokens, Thinking})`.
    - Streams `ThinkingDeltaEvent` and `TextDeltaEvent` immediately to the frontend while accumulating `ToolCall`s and `Usage`.
    - Updates cumulative session totals (`totalInput`, `totalOutput`, `totalCacheRead`, `totalCacheWr`, `totalCostUSD`), writes assistant `message` + `usage` + `model` to JSONL, emits `UsageUpdatedEvent` (and warns at ≥85% context usage if `contextLimit > 0`).

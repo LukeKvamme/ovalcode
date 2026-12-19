@@ -481,8 +481,9 @@ func runDoctor(args []string) error {
 	}
 
 	fmt.Printf("oval doctor (%s)\n\n", cfg.WorkspaceDir)
-	fmt.Printf("✓ Config:      %s (mode=%s, lifecycle=%s, auto_resume=%v, host_allowlist=%v)\n",
-		cfg.GlobalDir, cfg.Settings.Sandbox.Mode, cfg.Settings.Sandbox.Lifecycle, cfg.Settings.Sessions.AutoResume, cfg.Settings.Tools.HostAllowlist)
+	fmt.Printf("✓ Config:      %s (mode=%s, lifecycle=%s, auto_resume=%v, auto_compact=%s, host_allowlist=%v)\n",
+		cfg.GlobalDir, cfg.Settings.Sandbox.Mode, cfg.Settings.Sandbox.Lifecycle, cfg.Settings.Sessions.AutoResume, config.FormatAutoCompactPercent(cfg.Settings.Sessions.AutoCompactPercent), cfg.Settings.Tools.HostAllowlist)
+	fmt.Printf("✓ Prompt:      %s\n", cfg.PromptSummary(cfg.Settings.DefaultAgent))
 	for _, w := range cfg.Warnings {
 		fmt.Printf("! Config warn: %s\n", w)
 	}

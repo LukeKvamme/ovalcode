@@ -530,3 +530,103 @@ func TestChooseCompactionSplitNeverOrphansToolRole(t *testing.T) {
 		t.Fatalf("expected plain chat to preserve last [U,A] turn, got toSum=%d tail=%+v", len(toSum2), tail2)
 	}
 }
+
+func TestEngineSystemPromptOverrideAgentsMDAndHotReload(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(globalDir, config.SystemPromptFileName), []byte("GLOBAL BASE PROMPT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, config.AgentsMDFileName), []byte("PROJECT AGENTS GUIDE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {Dialect: config.DialectOpenAICompat, BaseURL: "http://localhost:9999/v1", Model: "test-llm"},
+	}
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scripted := &scriptedProvider{
+		profile: cfg.Settings.Models["test-model"],
+		turns: [][]llm.StreamEvent{
+			{{Type: llm.EventTextDelta, Text: "ok 1"}, {Type: llm.EventDone, StopReason: "stop"}},
+			{{Type: llm.EventTextDelta, Text: "ok 2"}, {Type: llm.EventDone, StopReason: "stop"}},
+		},
+	}
+
+	eng, err := NewEngine(Options{
+		Config:          cfg,
+		SandboxProvider: sandbox.NewMockProvider(),
+		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
+			return scripted, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(ctx) }()
+	<-eng.Events() // SessionReadyEvent
+
+	// Turn 1: should include global SYSTEM_PROMPT.md + auto-detected AGENTS.md.
+	if err := eng.SendMessage("turn 1"); err != nil {
+		t.Fatal(err)
+	}
+	for ev := range eng.Events() {
+		if _, ok := ev.(TurnFinishedEvent); ok {
+			break
+		}
+	}
+	if len(scripted.seen) != 1 {
+		t.Fatalf("expected 1 LLM call, got %d", len(scripted.seen))
+	}
+	sp1 := scripted.seen[0].SystemPrompt
+	if !strings.Contains(sp1, "GLOBAL BASE PROMPT") || !strings.Contains(sp1, "PROJECT AGENTS GUIDE") {
+		t.Fatalf("Turn 1 SystemPrompt missing global prompt or AGENTS.md:\n%s", sp1)
+	}
+
+	// Write repo .oval/SYSTEM_PROMPT.md override and hot-reload without restarting!
+	if err := os.MkdirAll(filepath.Join(ws, ".oval"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".oval", config.SystemPromptFileName), []byte("REPO OVERRIDE PROMPT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := eng.ReloadPrompts()
+	if err != nil {
+		t.Fatalf("ReloadPrompts() error: %v", err)
+	}
+	if !strings.Contains(summary, "repo") || !strings.Contains(summary, "AGENTS.md") {
+		t.Errorf("unexpected ReloadPrompts summary: %q", summary)
+	}
+
+	// Turn 2: should now use REPO OVERRIDE PROMPT (replacing GLOBAL BASE PROMPT) + AGENTS.md.
+	if err := eng.SendMessage("turn 2"); err != nil {
+		t.Fatal(err)
+	}
+	for ev := range eng.Events() {
+		if _, ok := ev.(TurnFinishedEvent); ok {
+			break
+		}
+	}
+	if len(scripted.seen) != 2 {
+		t.Fatalf("expected 2 LLM calls, got %d", len(scripted.seen))
+	}
+	sp2 := scripted.seen[1].SystemPrompt
+	if !strings.Contains(sp2, "REPO OVERRIDE PROMPT") || strings.Contains(sp2, "GLOBAL BASE PROMPT") || !strings.Contains(sp2, "PROJECT AGENTS GUIDE") {
+		t.Fatalf("Turn 2 SystemPrompt did not hot-swap global for repo override:\n%s", sp2)
+	}
+}

@@ -155,8 +155,8 @@ func TestInitGlobal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InitGlobal() error: %v", err)
 	}
-	if len(created) != 2 {
-		t.Fatalf("expected 2 created files, got %v", created)
+	if len(created) != 3 {
+		t.Fatalf("expected 3 created files (settings.json, agents.json, SYSTEM_PROMPT.md), got %v", created)
 	}
 
 	// Second call should be a no-op.
@@ -196,11 +196,73 @@ func TestInitProject(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() after InitProject failed: %v", err)
 	}
-	if !strings.Contains(cfg.ProjectInstructions, "Project Instructions") {
-		t.Errorf("expected starter INSTRUCTIONS.md loaded, got %q", cfg.ProjectInstructions)
+	if !cfg.HasRepoSystemPrompt() {
+		t.Errorf("expected starter .oval/SYSTEM_PROMPT.md loaded, got %q", cfg.RepoSystemPrompt)
 	}
 	if len(cfg.Warnings) != 0 {
 		t.Errorf("expected 0 security warnings on starter project config, got %v", cfg.Warnings)
+	}
+}
+
+func TestSystemPromptPrecedenceAndAgentsMD(t *testing.T) {
+	globalDir := filepath.Join(t.TempDir(), ".oval")
+	ws := t.TempDir()
+
+	// 1. Global SYSTEM_PROMPT.md overrides built-in default.
+	if err := os.MkdirAll(globalDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(globalDir, SystemPromptFileName), []byte("GLOBAL PROMPT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, AgentsMDFileName), []byte("# Repo AGENTS guide\nRun go test."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(globalDir, ws)
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	prompt, src := cfg.EffectiveBaseSystemPrompt(DefaultAgentName)
+	if prompt != "GLOBAL PROMPT" || !strings.Contains(src, "global") {
+		t.Fatalf("expected global prompt, got (%q, %q)", prompt, src)
+	}
+	if !cfg.HasAgentsMD() || !strings.Contains(cfg.AgentsMD, "Run go test.") {
+		t.Fatalf("expected auto-detected AGENTS.md, got %q", cfg.AgentsMD)
+	}
+	if !strings.Contains(cfg.PromptSummary(DefaultAgentName), AgentsMDFileName) {
+		t.Errorf("expected PromptSummary to mention AGENTS.md, got %q", cfg.PromptSummary(DefaultAgentName))
+	}
+
+	// 2. Repo .oval/SYSTEM_PROMPT.md overrides global SYSTEM_PROMPT.md!
+	if err := os.MkdirAll(filepath.Join(ws, ".oval"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".oval", SystemPromptFileName), []byte("REPO OVERRIDE PROMPT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy .oval/INSTRUCTIONS.md remains supported when present.
+	if err := os.WriteFile(filepath.Join(ws, ".oval", "INSTRUCTIONS.md"), []byte("Legacy instructions"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg2, err := Load(globalDir, ws)
+	if err != nil {
+		t.Fatalf("Load() with repo override error: %v", err)
+	}
+	prompt2, src2 := cfg2.EffectiveBaseSystemPrompt(DefaultAgentName)
+	if prompt2 != "REPO OVERRIDE PROMPT" || !strings.Contains(src2, "repo") {
+		t.Fatalf("expected repo override prompt, got (%q, %q)", prompt2, src2)
+	}
+	if cfg2.ProjectInstructions != "Legacy instructions" {
+		t.Errorf("expected legacy INSTRUCTIONS.md preserved, got %q", cfg2.ProjectInstructions)
+	}
+
+	// 3. Custom named agent persona continues using its own system_prompt.
+	cfg2.Agents["reviewer"] = AgentConfig{SystemPrompt: "CUSTOM REVIEWER PROMPT"}
+	p3, s3 := cfg2.EffectiveBaseSystemPrompt("reviewer")
+	if p3 != "CUSTOM REVIEWER PROMPT" || s3 != "agent:reviewer" {
+		t.Fatalf("expected custom agent persona prompt, got (%q, %q)", p3, s3)
 	}
 }
 

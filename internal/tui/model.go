@@ -3,7 +3,10 @@ package tui
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -37,6 +40,7 @@ type EngineClient interface {
 	SetAutoCompactPercent(pct int) error
 	SetUIPrefs(showThinking, showTools bool) error
 	SetSandboxLifecycle(lifecycle string) error
+	ReloadPrompts() (string, error)
 	SetThinking(level string) error
 	Thinking() string
 	SwitchAgent(name string) error
@@ -66,6 +70,14 @@ type slashResultMsg struct {
 type modelCatalogMsg struct {
 	catalog *core.ModelCatalog
 	err     error
+}
+
+type promptEditedMsg struct {
+	scope         string // "global" or "repo"
+	path          string
+	createdNew    bool
+	seededContent string
+	err           error
 }
 
 type entryKind string
@@ -171,9 +183,10 @@ type App struct {
 	modelPickerIdx  int
 	modelScrollTop  int
 
-	settingsOpen bool
-	settingsIdx  int
-	settingsMsg  string
+	settingsOpen      bool
+	settingsIdx       int
+	settingsScrollTop int
+	settingsMsg       string
 
 	sessionPickerOpen bool
 	sessionList       []session.Summary
@@ -336,6 +349,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.modelCatalog = m.catalog
 			a.clampModelPickerCursor()
 		}
+		return a, nil
+
+	case promptEditedMsg:
+		a.handlePromptEdited(m)
+		a.refreshViewport()
 		return a, nil
 
 	case tea.MouseWheelMsg:
@@ -1695,11 +1713,16 @@ func (a *App) refreshHelpContent() {
 		if len(perfParts) > 0 {
 			perfLine = strings.Join(perfParts, "  •  ")
 		}
+		promptLine := "built-in"
+		if cfg := a.eng.Config(); cfg != nil {
+			promptLine = cfg.PromptSummary(a.agentName)
+		}
 		rows := []string{
 			kv("Model", modelDisp),
 			kv("Profile", a.modelProfile),
 			kv("Effort", a.thinkingLevel),
 			kv("Agent", a.agentName),
+			kv("Prompt", promptLine),
 			kv("Tokens", tokensLine),
 			kv("Context", ctxLine),
 			kv("Speed", perfLine),
@@ -2609,7 +2632,7 @@ func (a *App) scrollSideTile(target, action string) {
 	*follow = vp.AtBottom()
 }
 
-const settingsRowCount = 8
+const settingsRowCount = 10
 
 func (a *App) openSettings() {
 	a.helpOpen = false
@@ -2645,18 +2668,22 @@ func (a *App) updateSettingsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.settingsIdx = (a.settingsIdx + 1) % settingsRowCount
 		return a, nil
 	case "left", "h":
-		a.applySettingRow(a.settingsIdx, -1)
+		cmd := a.applySettingRow(a.settingsIdx, -1, false)
 		a.refreshViewport()
-		return a, nil
-	case "right", "l", "space", "enter":
-		a.applySettingRow(a.settingsIdx, 1)
+		return a, cmd
+	case "right", "l":
+		cmd := a.applySettingRow(a.settingsIdx, 1, false)
 		a.refreshViewport()
-		return a, nil
+		return a, cmd
+	case "space", "enter":
+		cmd := a.applySettingRow(a.settingsIdx, 1, true)
+		a.refreshViewport()
+		return a, cmd
 	}
 	return a, nil
 }
 
-func (a *App) applySettingRow(row, dir int) {
+func (a *App) applySettingRow(row, dir int, activate bool) tea.Cmd {
 	cfg := a.eng.Config()
 	switch row {
 	case 0: // Auto-resume last session
@@ -2666,7 +2693,7 @@ func (a *App) applySettingRow(row, dir int) {
 		}
 		if err := a.eng.SetAutoResume(next); err != nil {
 			a.settingsMsg = "✖ " + err.Error()
-			return
+			return nil
 		}
 		a.settingsMsg = fmt.Sprintf("✓ Auto-resume %s (saved to ~/.oval/settings.json)", onOff(next))
 
@@ -2678,7 +2705,7 @@ func (a *App) applySettingRow(row, dir int) {
 		next := stepAutoCompactPreset(cur, dir)
 		if err := a.eng.SetAutoCompactPercent(next); err != nil {
 			a.settingsMsg = "✖ " + err.Error()
-			return
+			return nil
 		}
 		if next == 0 {
 			a.settingsMsg = "✓ Auto-compact turned off (saved to ~/.oval/settings.json)"
@@ -2691,7 +2718,7 @@ func (a *App) applySettingRow(row, dir int) {
 		a.followThinking = true
 		if err := a.eng.SetUIPrefs(a.showThinkingTile, a.showToolsTile); err != nil {
 			a.settingsMsg = "✖ " + err.Error()
-			return
+			return nil
 		}
 		a.settingsMsg = fmt.Sprintf("✓ Thinking side tile %s (saved)", onOff(a.showThinkingTile))
 
@@ -2700,7 +2727,7 @@ func (a *App) applySettingRow(row, dir int) {
 		a.followTools = true
 		if err := a.eng.SetUIPrefs(a.showThinkingTile, a.showToolsTile); err != nil {
 			a.settingsMsg = "✖ " + err.Error()
-			return
+			return nil
 		}
 		a.settingsMsg = fmt.Sprintf("✓ Tools side tile %s (saved)", onOff(a.showToolsTile))
 
@@ -2716,12 +2743,12 @@ func (a *App) applySettingRow(row, dir int) {
 		nextLvl := levels[(curIdx+dir+len(levels))%len(levels)]
 		if err := a.eng.SetThinking(nextLvl); err != nil {
 			a.settingsMsg = "✖ " + err.Error()
-			return
+			return nil
 		}
 		a.thinkingLevel = nextLvl
 		if _, err := a.eng.SaveDefaultThinking(); err != nil {
 			a.settingsMsg = "✖ " + err.Error()
-			return
+			return nil
 		}
 		a.settingsMsg = fmt.Sprintf("✓ Default effort set to %s (saved)", nextLvl)
 
@@ -2732,25 +2759,25 @@ func (a *App) applySettingRow(row, dir int) {
 		}
 		if err := a.eng.SetSandboxLifecycle(next); err != nil {
 			a.settingsMsg = "✖ " + err.Error()
-			return
+			return nil
 		}
 		a.settingsMsg = fmt.Sprintf("✓ Sandbox lifecycle set to %s (saved)", next)
 
 	case 6: // Save active model as default
 		if _, err := a.eng.SaveDefaultModel(); err != nil {
 			a.settingsMsg = "✖ " + err.Error()
-			return
+			return nil
 		}
 		a.settingsMsg = fmt.Sprintf("✓ Default model saved (%s / %s)", a.modelProfile, a.modelName)
 
 	case 7: // Agent persona
 		if cfg == nil {
-			return
+			return nil
 		}
 		names := cfg.AgentNames()
 		if len(names) <= 1 {
 			a.settingsMsg = "Only 1 agent defined in .oval/agents.json"
-			return
+			return nil
 		}
 		curIdx := 0
 		for i, n := range names {
@@ -2762,11 +2789,162 @@ func (a *App) applySettingRow(row, dir int) {
 		nextAgent := names[(curIdx+dir+len(names))%len(names)]
 		if err := a.eng.SwitchAgent(nextAgent); err != nil {
 			a.settingsMsg = "✖ " + err.Error()
-			return
+			return nil
 		}
 		a.agentName = nextAgent
 		a.settingsMsg = fmt.Sprintf("✓ Switched active agent to %s", nextAgent)
+
+	case 8: // Edit global ~/.oval/SYSTEM_PROMPT.md
+		if !activate {
+			return nil
+		}
+		return a.launchPromptEditor("global")
+
+	case 9: // Edit repo <workspace>/.oval/SYSTEM_PROMPT.md
+		if !activate {
+			return nil
+		}
+		return a.launchPromptEditor("repo")
 	}
+	return nil
+}
+
+func (a *App) launchPromptEditor(scope string) tea.Cmd {
+	cfg := a.eng.Config()
+	if cfg == nil {
+		a.settingsMsg = "✖ Configuration not loaded"
+		return nil
+	}
+	cmd, meta, err := preparePromptEdit(cfg, scope)
+	if err != nil {
+		a.settingsMsg = "✖ " + err.Error()
+		return nil
+	}
+	return tea.ExecProcess(cmd, func(execErr error) tea.Msg {
+		meta.err = execErr
+		return meta
+	})
+}
+
+func (a *App) handlePromptEdited(m promptEditedMsg) {
+	if m.err != nil {
+		if m.scope == "repo" && m.createdNew {
+			cleanupUnchangedPromptFile(m.path, m.seededContent)
+		}
+		a.settingsMsg = "✖ Editor exited with error: " + m.err.Error()
+		return
+	}
+	if m.scope == "repo" && m.createdNew {
+		if cleanupUnchangedPromptFile(m.path, m.seededContent) {
+			_, _ = a.eng.ReloadPrompts()
+			a.settingsMsg = "No changes — repo continues inheriting global SYSTEM_PROMPT.md"
+			return
+		}
+	}
+	summary, err := a.eng.ReloadPrompts()
+	if err != nil {
+		a.settingsMsg = "✖ Failed to reload prompt: " + err.Error()
+		return
+	}
+	a.settingsMsg = "✓ Prompt reloaded: " + summary
+}
+
+func preparePromptEdit(cfg *config.Resolved, scope string) (*exec.Cmd, promptEditedMsg, error) {
+	var (
+		path          string
+		createdNew    bool
+		seededContent string
+	)
+
+	switch scope {
+	case "global":
+		path = cfg.GlobalSystemPromptPath()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, promptEditedMsg{}, fmt.Errorf("create %s: %w", filepath.Dir(path), err)
+		}
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			seed := config.DefaultSystemPrompt
+			if strings.TrimSpace(cfg.GlobalSystemPrompt) != "" {
+				seed = strings.TrimSpace(cfg.GlobalSystemPrompt)
+			}
+			seededContent = seed + "\n"
+			if err := os.WriteFile(path, []byte(seededContent), 0o644); err != nil {
+				return nil, promptEditedMsg{}, fmt.Errorf("create %s: %w", path, err)
+			}
+			createdNew = true
+		}
+
+	case "repo":
+		path = cfg.RepoSystemPromptPath()
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				return nil, promptEditedMsg{}, fmt.Errorf("create %s: %w", filepath.Dir(path), err)
+			}
+			seed := config.DefaultSystemPrompt
+			if strings.TrimSpace(cfg.GlobalSystemPrompt) != "" {
+				seed = strings.TrimSpace(cfg.GlobalSystemPrompt)
+			}
+			seededContent = seed + "\n"
+			if err := os.WriteFile(path, []byte(seededContent), 0o644); err != nil {
+				return nil, promptEditedMsg{}, fmt.Errorf("create %s: %w", path, err)
+			}
+			createdNew = true
+		}
+
+	default:
+		return nil, promptEditedMsg{}, fmt.Errorf("unknown prompt scope %q", scope)
+	}
+
+	cmd, err := resolveEditorCommand(path)
+	if err != nil {
+		if scope == "repo" && createdNew {
+			cleanupUnchangedPromptFile(path, seededContent)
+		}
+		return nil, promptEditedMsg{}, err
+	}
+	return cmd, promptEditedMsg{
+		scope:         scope,
+		path:          path,
+		createdNew:    createdNew,
+		seededContent: seededContent,
+	}, nil
+}
+
+func resolveEditorCommand(targetPath string) (*exec.Cmd, error) {
+	for _, envKey := range []string{"VISUAL", "EDITOR"} {
+		if raw := strings.TrimSpace(os.Getenv(envKey)); raw != "" {
+			parts := strings.Fields(raw)
+			if len(parts) > 0 {
+				args := append(parts[1:], targetPath)
+				return exec.Command(parts[0], args...), nil
+			}
+		}
+	}
+	candidates := []string{"nano", "vim", "vi"}
+	if runtime.GOOS == "windows" {
+		candidates = []string{"notepad", "code"}
+	}
+	for _, bin := range candidates {
+		if p, err := exec.LookPath(bin); err == nil {
+			return exec.Command(p, targetPath), nil
+		}
+	}
+	return nil, fmt.Errorf("no editor found — set $EDITOR (e.g. export EDITOR=nano)")
+}
+
+// cleanupUnchangedPromptFile deletes a newly seeded repo SYSTEM_PROMPT.md (and removes .oval/
+// only if it became empty) when the user closed the editor without making edits.
+func cleanupUnchangedPromptFile(path, seededContent string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	if strings.TrimSpace(string(data)) == "" || string(data) == seededContent {
+		_ = os.Remove(path)
+		_ = os.Remove(filepath.Dir(path)) // succeeds only if .oval/ is empty
+		return true
+	}
+	return false
 }
 
 func stepAutoCompactPreset(cur, dir int) int {
@@ -2803,9 +2981,13 @@ func (a *App) renderSettingsPanel(width, height int) string {
 	autoCompactPct := 0
 	lifecycle := config.LifecyclePersist
 	isDefaultModel := false
+	hasRepoPrompt := false
+	hasAgentsMD := false
 	if cfg != nil {
 		autoResume = cfg.Settings.Sessions.AutoResume
 		autoCompactPct = cfg.Settings.Sessions.AutoCompactPercent
+		hasRepoPrompt = cfg.HasRepoSystemPrompt()
+		hasAgentsMD = cfg.HasAgentsMD()
 		if cfg.Settings.Sandbox.Lifecycle != "" {
 			lifecycle = cfg.Settings.Sandbox.Lifecycle
 		}
@@ -2826,6 +3008,14 @@ func (a *App) renderSettingsPanel(width, height int) string {
 	autoCompactVal := a.theme.metaMuted.Render("[ OFF ]")
 	if autoCompactPct > 0 {
 		autoCompactVal = badgeVal(config.FormatAutoCompactPercent(autoCompactPct))
+	}
+	repoPromptVal := a.theme.metaMuted.Render("inherit ↗")
+	if hasRepoPrompt {
+		repoPromptVal = a.theme.statusRunning.Render("[ override ]")
+	}
+	repoPromptDesc := "Edit .oval/SYSTEM_PROMPT.md in $EDITOR (overrides global)"
+	if hasAgentsMD {
+		repoPromptDesc = "Edit .oval/SYSTEM_PROMPT.md (AGENTS.md auto-detected)"
 	}
 
 	defaultModelVal := badgeVal("save active")
@@ -2879,10 +3069,36 @@ func (a *App) renderSettingsPanel(width, height int) string {
 			value: badgeVal(a.agentName),
 			desc:  "Cycle personas from .oval/agents.json",
 		},
+		{
+			label: "Global system prompt",
+			value: badgeVal("edit ↗"),
+			desc:  "Edit ~/.oval/SYSTEM_PROMPT.md in $EDITOR (live reload)",
+		},
+		{
+			label: "Repo system prompt",
+			value: repoPromptVal,
+			desc:  repoPromptDesc,
+		},
 	}
 
+	// Window visible rows so small terminals never clip selected rows or the status footer.
+	availLines := max(4, height-6) // border(2) + title(2) + status(2)
+	rowsPerPage := max(2, availLines/2)
+	if a.settingsIdx < a.settingsScrollTop {
+		a.settingsScrollTop = a.settingsIdx
+	}
+	if a.settingsIdx >= a.settingsScrollTop+rowsPerPage {
+		a.settingsScrollTop = a.settingsIdx - rowsPerPage + 1
+	}
+	maxTop := max(0, len(rows)-rowsPerPage)
+	if a.settingsScrollTop > maxTop {
+		a.settingsScrollTop = maxTop
+	}
+	endIdx := min(len(rows), a.settingsScrollTop+rowsPerPage)
+
 	var rendered []string
-	for i, r := range rows {
+	for i := a.settingsScrollTop; i < endIdx; i++ {
+		r := rows[i]
 		cursor := "  "
 		lbl := a.theme.suggestItem.Render(fmt.Sprintf("%-21s", r.label))
 		if i == a.settingsIdx {
@@ -2890,7 +3106,12 @@ func (a *App) renderSettingsPanel(width, height int) string {
 			lbl = a.theme.suggestSel.Render(fmt.Sprintf("%-21s", r.label))
 		}
 		rendered = append(rendered, cursor+lbl+" "+r.value)
-		rendered = append(rendered, lipgloss.NewStyle().PaddingLeft(4).Width(innerW).Foreground(lipgloss.Color("#787c99")).Render(r.desc))
+		rendered = append(rendered, lipgloss.NewStyle().PaddingLeft(4).Width(innerW).Foreground(lipgloss.Color("#787c99")).Render(truncatePlain(r.desc, max(12, innerW-4))))
+	}
+
+	scrollHint := ""
+	if len(rows) > rowsPerPage {
+		scrollHint = fmt.Sprintf("  (%d/%d)", a.settingsIdx+1, len(rows))
 	}
 
 	statusLine := a.theme.metaMuted.Render("Changes save automatically to ~/.oval/settings.json")
@@ -2904,7 +3125,7 @@ func (a *App) renderSettingsPanel(width, height int) string {
 
 	content := lipgloss.JoinVertical(
 		lipgloss.Left,
-		a.theme.helpTitle.Render("Settings")+"  "+a.theme.metaMuted.Render("↑/↓ move • Space toggle • Esc close"),
+		a.theme.helpTitle.Render("Settings")+a.theme.metaMuted.Render(scrollHint+"  ↑/↓ • Enter/Space • Esc"),
 		"",
 		strings.Join(rendered, "\n"),
 		"",

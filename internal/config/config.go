@@ -50,6 +50,9 @@ const (
 
 	MinAutoCompactPercent = 10
 	MaxAutoCompactPercent = 95
+
+	SystemPromptFileName = "SYSTEM_PROMPT.md"
+	AgentsMDFileName     = "AGENTS.md"
 )
 
 const DefaultSystemPrompt = `You are ovalcode, a pragmatic software engineering assistant operating inside an isolated Docker Sandbox microVM.
@@ -320,10 +323,128 @@ type AgentConfig struct {
 type Resolved struct {
 	Settings            Settings
 	Agents              map[string]AgentConfig
+	GlobalSystemPrompt  string
+	RepoSystemPrompt    string
+	AgentsMD            string
 	ProjectInstructions string
 	GlobalDir           string
 	WorkspaceDir        string
 	Warnings            []string
+}
+
+// GlobalSystemPromptPath returns ~/.oval/SYSTEM_PROMPT.md.
+func (r *Resolved) GlobalSystemPromptPath() string {
+	return filepath.Join(r.GlobalDir, SystemPromptFileName)
+}
+
+// RepoSystemPromptPath returns <workspace>/.oval/SYSTEM_PROMPT.md.
+func (r *Resolved) RepoSystemPromptPath() string {
+	return filepath.Join(r.WorkspaceDir, ".oval", SystemPromptFileName)
+}
+
+// AgentsMDPath returns <workspace>/AGENTS.md.
+func (r *Resolved) AgentsMDPath() string {
+	return filepath.Join(r.WorkspaceDir, AgentsMDFileName)
+}
+
+// HasRepoSystemPrompt reports whether a non-empty workspace .oval/SYSTEM_PROMPT.md override is loaded.
+func (r *Resolved) HasRepoSystemPrompt() bool {
+	return strings.TrimSpace(r.RepoSystemPrompt) != ""
+}
+
+// HasGlobalSystemPrompt reports whether a non-empty global ~/.oval/SYSTEM_PROMPT.md is loaded.
+func (r *Resolved) HasGlobalSystemPrompt() bool {
+	return strings.TrimSpace(r.GlobalSystemPrompt) != ""
+}
+
+// HasAgentsMD reports whether <workspace>/AGENTS.md was auto-detected.
+func (r *Resolved) HasAgentsMD() bool {
+	return strings.TrimSpace(r.AgentsMD) != ""
+}
+
+// EffectiveBaseSystemPrompt returns the active base system prompt text and a human-readable source label.
+// Precedence for the default agent:
+//  1. <workspace>/.oval/SYSTEM_PROMPT.md (project override)
+//  2. ~/.oval/SYSTEM_PROMPT.md (global default)
+//  3. agents.json "default" system_prompt
+//  4. Built-in DefaultSystemPrompt
+//
+// Custom named agents (agentName != "default") continue to use their persona system_prompt from agents.json.
+func (r *Resolved) EffectiveBaseSystemPrompt(agentName string) (prompt, source string) {
+	if agentName != "" && agentName != DefaultAgentName {
+		if ag, ok := r.Agents[agentName]; ok && strings.TrimSpace(ag.SystemPrompt) != "" {
+			return strings.TrimSpace(ag.SystemPrompt), "agent:" + agentName
+		}
+	}
+	if s := strings.TrimSpace(r.RepoSystemPrompt); s != "" {
+		return s, "repo (.oval/" + SystemPromptFileName + ")"
+	}
+	if s := strings.TrimSpace(r.GlobalSystemPrompt); s != "" {
+		return s, "global (~/.oval/" + SystemPromptFileName + ")"
+	}
+	if ag, ok := r.Agents[DefaultAgentName]; ok && strings.TrimSpace(ag.SystemPrompt) != "" {
+		return strings.TrimSpace(ag.SystemPrompt), "agents.json (default)"
+	}
+	return DefaultSystemPrompt, "built-in"
+}
+
+// PromptSummary formats a concise status line showing the active system prompt source and auto-detected guides.
+func (r *Resolved) PromptSummary(agentName string) string {
+	_, src := r.EffectiveBaseSystemPrompt(agentName)
+	var extras []string
+	if r.HasAgentsMD() {
+		extras = append(extras, AgentsMDFileName)
+	}
+	if strings.TrimSpace(r.ProjectInstructions) != "" {
+		extras = append(extras, ".oval/INSTRUCTIONS.md")
+	}
+	if len(extras) == 0 {
+		return src
+	}
+	return src + " + " + strings.Join(extras, " + ")
+}
+
+// LoadPromptFiles reads global SYSTEM_PROMPT.md, repo .oval/SYSTEM_PROMPT.md, workspace AGENTS.md,
+// and legacy .oval/INSTRUCTIONS.md from disk. Missing files return empty strings without error.
+func LoadPromptFiles(globalDir, workspaceDir string) (globalPrompt, repoPrompt, agentsMD, projectInstructions string, err error) {
+	readOpt := func(path string) (string, error) {
+		data, rerr := os.ReadFile(path)
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				return "", nil
+			}
+			return "", rerr
+		}
+		return strings.TrimSpace(string(data)), nil
+	}
+
+	if globalDir != "" {
+		globalPrompt, err = readOpt(filepath.Join(globalDir, SystemPromptFileName))
+		if err != nil {
+			return "", "", "", "", fmt.Errorf("read global system prompt (%s): %w", filepath.Join(globalDir, SystemPromptFileName), err)
+		}
+	}
+
+	if workspaceDir != "" {
+		agentsMD, err = readOpt(filepath.Join(workspaceDir, AgentsMDFileName))
+		if err != nil {
+			return "", "", "", "", fmt.Errorf("read %s (%s): %w", AgentsMDFileName, filepath.Join(workspaceDir, AgentsMDFileName), err)
+		}
+
+		repoOvalDir := filepath.Join(workspaceDir, ".oval")
+		if filepath.Clean(repoOvalDir) != filepath.Clean(globalDir) {
+			repoPrompt, err = readOpt(filepath.Join(repoOvalDir, SystemPromptFileName))
+			if err != nil {
+				return "", "", "", "", fmt.Errorf("read repo system prompt (%s): %w", filepath.Join(repoOvalDir, SystemPromptFileName), err)
+			}
+			projectInstructions, err = readOpt(filepath.Join(repoOvalDir, "INSTRUCTIONS.md"))
+			if err != nil {
+				return "", "", "", "", fmt.Errorf("read project instructions (%s): %w", filepath.Join(repoOvalDir, "INSTRUCTIONS.md"), err)
+			}
+		}
+	}
+
+	return globalPrompt, repoPrompt, agentsMD, projectInstructions, nil
 }
 
 // GlobalDir resolves the global .oval directory (OVAL_HOME or ~/.oval).
@@ -400,15 +521,17 @@ func Load(globalDir, workspaceDir string) (*Resolved, error) {
 		} else if exists {
 			mergeAgents(res.Agents, ra.Agents)
 		}
-
-		// 5. Load optional repo-local .oval/INSTRUCTIONS.md
-		instructionsPath := filepath.Join(repoOvalDir, "INSTRUCTIONS.md")
-		if data, err := os.ReadFile(instructionsPath); err == nil {
-			res.ProjectInstructions = strings.TrimSpace(string(data))
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("read project instructions (%s): %w", instructionsPath, err)
-		}
 	}
+
+	// 5. Load global/repo SYSTEM_PROMPT.md, auto-detected workspace AGENTS.md, and legacy .oval/INSTRUCTIONS.md
+	globalPrompt, repoPrompt, agentsMD, projInstr, err := LoadPromptFiles(globalDir, workspaceDir)
+	if err != nil {
+		return nil, err
+	}
+	res.GlobalSystemPrompt = globalPrompt
+	res.RepoSystemPrompt = repoPrompt
+	res.AgentsMD = agentsMD
+	res.ProjectInstructions = projInstr
 
 	// Ensure at least one fallback model profile exists if user hasn't configured any yet.
 	if len(res.Settings.Models) == 0 {
@@ -556,6 +679,13 @@ func SaveGlobalSettings(globalDir string, s Settings) (settingsPath string, err 
 			return settingsPath, err
 		}
 	}
+
+	promptPath := filepath.Join(globalDir, SystemPromptFileName)
+	if _, err := os.Stat(promptPath); errors.Is(err, os.ErrNotExist) {
+		if err := os.WriteFile(promptPath, []byte(DefaultSystemPrompt+"\n"), 0o644); err != nil {
+			return settingsPath, err
+		}
+	}
 	return settingsPath, nil
 }
 
@@ -587,6 +717,14 @@ func InitGlobal(globalDir string) (created []string, err error) {
 			return created, err
 		}
 		created = append(created, agentsPath)
+	}
+
+	promptPath := filepath.Join(globalDir, SystemPromptFileName)
+	if _, err := os.Stat(promptPath); errors.Is(err, os.ErrNotExist) {
+		if err := os.WriteFile(promptPath, []byte(DefaultSystemPrompt+"\n"), 0o644); err != nil {
+			return created, err
+		}
+		created = append(created, promptPath)
 	}
 
 	return created, nil
@@ -633,13 +771,18 @@ func InitProject(workspaceDir string) (created []string, err error) {
 		created = append(created, agentsPath)
 	}
 
-	instructionsPath := filepath.Join(ovalDir, "INSTRUCTIONS.md")
-	if _, err := os.Stat(instructionsPath); errors.Is(err, os.ErrNotExist) {
-		starter := "# Project Instructions\n\nAdd repository conventions, build/test commands, and architecture notes for oval agents here.\n"
-		if err := os.WriteFile(instructionsPath, []byte(starter), 0o644); err != nil {
+	promptPath := filepath.Join(ovalDir, SystemPromptFileName)
+	if _, err := os.Stat(promptPath); errors.Is(err, os.ErrNotExist) {
+		seed := DefaultSystemPrompt
+		if gdir, gerr := GlobalDir(); gerr == nil {
+			if data, rerr := os.ReadFile(filepath.Join(gdir, SystemPromptFileName)); rerr == nil && strings.TrimSpace(string(data)) != "" {
+				seed = strings.TrimSpace(string(data))
+			}
+		}
+		if err := os.WriteFile(promptPath, []byte(seed+"\n"), 0o644); err != nil {
 			return created, err
 		}
-		created = append(created, instructionsPath)
+		created = append(created, promptPath)
 	}
 
 	return created, nil

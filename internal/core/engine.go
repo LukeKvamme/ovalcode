@@ -1728,12 +1728,31 @@ func (e *Engine) appendToolResult(tc llm.ToolCall, target tools.ExecutionTarget,
 	}
 }
 
+// ReloadPrompts re-reads ~/.oval/SYSTEM_PROMPT.md, <workspace>/.oval/SYSTEM_PROMPT.md,
+// <workspace>/AGENTS.md, and legacy .oval/INSTRUCTIONS.md into the live engine immediately.
+func (e *Engine) ReloadPrompts() (string, error) {
+	globalPrompt, repoPrompt, agentsMD, projInstr, err := config.LoadPromptFiles(e.cfg.GlobalDir, e.cfg.WorkspaceDir)
+	if err != nil {
+		return "", err
+	}
+	e.mu.Lock()
+	e.cfg.GlobalSystemPrompt = globalPrompt
+	e.cfg.RepoSystemPrompt = repoPrompt
+	e.cfg.AgentsMD = agentsMD
+	e.cfg.ProjectInstructions = projInstr
+	summary := e.cfg.PromptSummary(e.activeAgent)
+	e.mu.Unlock()
+	e.emit(InfoEvent{Message: "Reloaded system prompts: " + summary})
+	return summary, nil
+}
+
 func (e *Engine) buildSystemPromptLocked() string {
 	var parts []string
-	if agentCfg, ok := e.cfg.Agent(e.activeAgent); ok && strings.TrimSpace(agentCfg.SystemPrompt) != "" {
-		parts = append(parts, strings.TrimSpace(agentCfg.SystemPrompt))
-	} else {
-		parts = append(parts, config.DefaultSystemPrompt)
+	basePrompt, _ := e.cfg.EffectiveBaseSystemPrompt(e.activeAgent)
+	parts = append(parts, basePrompt)
+
+	if e.cfg.AgentsMD != "" {
+		parts = append(parts, "## Repository Agent Guide ("+config.AgentsMDFileName+")\n"+e.cfg.AgentsMD)
 	}
 
 	if e.cfg.ProjectInstructions != "" {

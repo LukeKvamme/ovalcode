@@ -25,7 +25,9 @@ Complete reference for:
 - `Load(globalDir, workspaceDir string) (*Resolved, error)` — merges global `~/.oval/` + repo `<workspace>/.oval/` enforcing trust boundaries; validates config; returns security warnings in `Resolved.Warnings`.
 - `LoadGlobalSettings(globalDir string) (Settings, error)` — reads global `settings.json` only (used before mutating & saving user preferences so repo overrides are never accidentally written back to `~/.oval/settings.json`).
 - `SaveGlobalSettings(globalDir string, s Settings) (string, error)` — writes `~/.oval/settings.json` (`0600`) and creates `~/.oval/agents.json` if missing.
-- `InitGlobal(globalDir string) ([]string, error)` / `InitProject(workspaceDir string) ([]string, error)` — idempotent scaffolders.
+- `InitGlobal(globalDir string) ([]string, error)` / `InitProject(workspaceDir string) ([]string, error)` — idempotent scaffolders (creates `SYSTEM_PROMPT.md` alongside JSON configs).
+- `LoadPromptFiles(globalDir, workspaceDir string)` — loads `~/.oval/SYSTEM_PROMPT.md`, `<workspace>/.oval/SYSTEM_PROMPT.md`, auto-detected `<workspace>/AGENTS.md`, and legacy `<workspace>/.oval/INSTRUCTIONS.md`.
+- `(*Resolved).EffectiveBaseSystemPrompt(agentName string) (prompt, source string)` / `(*Resolved).PromptSummary(agentName string) string` — resolves base system prompt precedence (`repo .oval/SYSTEM_PROMPT.md` > `global ~/.oval/SYSTEM_PROMPT.md` > `agents.json` > built-in; custom named personas continue using `agents.json`).
 - `LooksLikeEnvVar(s string) bool` — matches `^[A-Z][A-Z0-9_]*$` (len 2..64).
 - `NormalizeThinkingLevel(raw string) (string, error)` — normalizes aliases (`""`/`"default"` → `"auto"`, `"none"`/`"disabled"`/`"0"` → `"off"`, `"minimal"` → `"low"`, `"med"` → `"medium"`, `"xhigh"` → `"max"`).
 - `ParseAutoCompactPercent(raw string) (int, error)` / `FormatAutoCompactPercent(pct int) string` — parses `"off"`/`"0"` or `"10%".."95%"` (`MinAutoCompactPercent..MaxAutoCompactPercent`) into `sessions.auto_compact_percent`.
@@ -165,7 +167,7 @@ type Tool interface {
 - Agents: `SwitchAgent(agentName string) error`
 - Sessions & Stats: `SessionInfo() (id, path string, msgCount int)`, `ListSessions() ([]session.Summary, error)`, `SwitchSession(path string) error`, `WorkspaceStats() (*session.StatsReport, error)`, `GlobalStats() (*session.StatsReport, error)`
 - Sandbox: `ResetSandbox(ctx) error`, `StopSandbox(ctx) error`, `SandboxStatus(ctx) (SandboxStatusEvent, error)`
-- Settings Persistence: `SaveDefaultModel() (string, error)`, `SaveDefaultThinking() (string, error)`, `SaveDefaults() (string, error)`, `SetAutoResume(enabled bool) error`, `SetAutoCompactPercent(pct int) error`, `SetUIPrefs(showThinking, showTools bool) error`, `SetSandboxLifecycle(lifecycle string) error`
+- Settings Persistence: `SaveDefaultModel() (string, error)`, `SaveDefaultThinking() (string, error)`, `SaveDefaults() (string, error)`, `SetAutoResume(enabled bool) error`, `SetAutoCompactPercent(pct int) error`, `SetUIPrefs(showThinking, showTools bool) error`, `SetSandboxLifecycle(lifecycle string) error`, `ReloadPrompts() (string, error)`
 
 **Complete Outbound `core.Event` Catalog**:
 `SessionReadyEvent`, `SessionSwitchedEvent`, `SandboxStatusEvent`, `TurnStartedEvent`, `ThinkingDeltaEvent`, `TextDeltaEvent`, `ToolCallStartedEvent`, `ToolOutputChunkEvent`, `ToolCallFinishedEvent`, `UsageUpdatedEvent`, `ApprovalRequestedEvent`, `TurnFinishedEvent`, `ModelSwitchedEvent`, `ThinkingChangedEvent`, `AgentSwitchedEvent`, `CompactionEvent`, `InfoEvent`, `WarningEvent`, `ErrorEvent`.

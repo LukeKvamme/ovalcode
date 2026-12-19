@@ -2,6 +2,8 @@ package tui
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +34,7 @@ type stubEngine struct {
 	savedDefaultThink  int
 	savedDefaultBoth   int
 	thinking           string
+	reloadedPrompts    int
 	canceled           bool
 }
 
@@ -70,6 +73,18 @@ func (s *stubEngine) SetUIPrefs(showThinking, showTools bool) error {
 func (s *stubEngine) SetSandboxLifecycle(lifecycle string) error {
 	s.cfg.Settings.Sandbox.Lifecycle = lifecycle
 	return nil
+}
+func (s *stubEngine) ReloadPrompts() (string, error) {
+	s.reloadedPrompts++
+	gp, rp, am, pi, err := config.LoadPromptFiles(s.cfg.GlobalDir, s.cfg.WorkspaceDir)
+	if err != nil {
+		return "", err
+	}
+	s.cfg.GlobalSystemPrompt = gp
+	s.cfg.RepoSystemPrompt = rp
+	s.cfg.AgentsMD = am
+	s.cfg.ProjectInstructions = pi
+	return s.cfg.PromptSummary(s.cfg.Settings.DefaultAgent), nil
 }
 func (s *stubEngine) SetThinking(level string) error {
 	norm, err := config.NormalizeThinkingLevel(level)
@@ -713,5 +728,75 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 	app = m.(*App)
 	if app.composer.Value() != "/sessions" {
 		t.Errorf("expected Tab on '/sessio' to complete '/sessions', got %q", app.composer.Value())
+	}
+}
+
+func TestSettingsPromptEditorFlowAndCleanup(t *testing.T) {
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", "code --wait")
+
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &stubEngine{cfg: cfg, events: make(chan core.Event, 4), thinking: config.ThinkingAuto}
+	app := NewApp(eng)
+	m, _ := app.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	app = m.(*App)
+
+	// Open /settings and navigate to Row 9 (Repo system prompt).
+	app.handleSlashCommand("/settings")
+	app.settingsIdx = 9
+	setView := app.View().Content
+	if !strings.Contains(setView, "Global system prompt") || !strings.Contains(setView, "Repo system prompt") {
+		t.Errorf("expected prompt editor rows in /settings:\n%s", setView)
+	}
+
+	// Pressing Right on Row 9 must NOT accidentally launch the editor.
+	_, rightCmd := app.Update(tea.KeyPressMsg{Code: tea.KeyRight})
+	if rightCmd != nil {
+		t.Errorf("expected Right arrow on Repo system prompt row not to launch editor")
+	}
+
+	// Verify preparePromptEdit splits EDITOR flags and seeds repo SYSTEM_PROMPT.md.
+	cmd, meta, err := preparePromptEdit(cfg, "repo")
+	if err != nil {
+		t.Fatalf("preparePromptEdit(repo) error: %v", err)
+	}
+	if filepath.Base(cmd.Path) != "code" && !strings.HasSuffix(cmd.Args[0], "code") {
+		t.Errorf("expected code editor command, got %v", cmd.Args)
+	}
+	if len(cmd.Args) != 3 || cmd.Args[1] != "--wait" || cmd.Args[2] != cfg.RepoSystemPromptPath() {
+		t.Errorf("unexpected editor args: %v", cmd.Args)
+	}
+	if !meta.createdNew {
+		t.Errorf("expected createdNew=true for newly seeded repo prompt")
+	}
+
+	// If user exits editor without modifying the seeded repo file, it must clean up cleanly!
+	app.handlePromptEdited(meta)
+	if _, err := os.Stat(cfg.RepoSystemPromptPath()); !os.IsNotExist(err) {
+		t.Errorf("expected untouched seeded repo SYSTEM_PROMPT.md to be removed on exit")
+	}
+	if cfg.HasRepoSystemPrompt() {
+		t.Errorf("expected repo to keep inheriting global prompt when no edits were made")
+	}
+
+	// Now seed again, write custom repo prompt content, and verify ReloadPrompts picks it up!
+	_, meta2, err := preparePromptEdit(cfg, "repo")
+	if err != nil {
+		t.Fatalf("second preparePromptEdit(repo) error: %v", err)
+	}
+	if err := os.WriteFile(meta2.path, []byte("CUSTOM REPO PROMPT\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	app.handlePromptEdited(meta2)
+	if !cfg.HasRepoSystemPrompt() || cfg.RepoSystemPrompt != "CUSTOM REPO PROMPT" {
+		t.Errorf("expected modified repo SYSTEM_PROMPT.md to persist and reload, got %q", cfg.RepoSystemPrompt)
+	}
+	if !strings.Contains(app.settingsMsg, "Prompt reloaded") {
+		t.Errorf("expected reload confirmation in settingsMsg, got %q", app.settingsMsg)
 	}
 }

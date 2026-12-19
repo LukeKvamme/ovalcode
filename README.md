@@ -107,7 +107,7 @@ Typing **`/`** opens a live predictive command popup directly above the composer
 | `/model [name]` | Open the right-side multi-provider **Model Picker** (queries cloud APIs & local servers in parallel). `Enter` swaps for the current session; `Ctrl+D` swaps and saves as default. |
 | `/effort [lvl]` or `/thinking [lvl]` | Change thinking/effort level (`auto`, `off`, `low`, `medium`, `high`, `max`) with a live option popup. |
 | `/sessions [query]` or `/resume` | Open the right-side full-text searchable **Session Picker** and hot-switch sessions without restarting the sandbox. |
-| `/settings` (or `/set`) | Open the flat right-side **Settings** panel to toggle auto-resume, auto-compact threshold, Thinking/Tools side tiles, default effort, sandbox lifecycle, default model, and agent persona (persisted immediately to `~/.oval/settings.json`). |
+| `/settings` (or `/set`) | Open the flat right-side **Settings** panel to toggle auto-resume, auto-compact threshold, Thinking/Tools side tiles, default effort, sandbox lifecycle, default model, agent persona, and edit global/repo `SYSTEM_PROMPT.md` in `$EDITOR` (persisted & hot-reloaded immediately). |
 | `/stats` | View cumulative **This Session**, **This Project / Sandbox**, **All Projects (Global)**, and **By Model** token, cache %, and `$` cost totals. |
 | `/sandbox [status\|reset\|stop]` | Inspect, recreate, or stop the workspace microVM. |
 | `/compact [N%\|off]` | Summarize older turns now, or set an automatic post-turn compaction threshold (e.g. `/compact 70%`, `/compact off`). |
@@ -131,16 +131,19 @@ Typing **`/`** opens a live predictive command popup directly above the composer
 
 ```text
 ~/.oval/                                  # Global user config (override via OVAL_HOME)
+├── SYSTEM_PROMPT.md                      # Global default system prompt (plain Markdown; editable via /settings)
 ├── settings.json                         # Model profiles (`api_key`: env var name or key, 0600), sandbox, session & UI prefs
 ├── agents.json                           # Reusable global agent personas
 └── sessions/
     └── <workspace-slug>-<hash>/
         └── <timestamp>-<shortid>.jsonl   # Append-only human-readable session transcripts
 
-<project>/.oval/                          # Optional project-local config (`oval init --project`)
-├── settings.json                         # Safe project overrides only
-├── agents.json                           # Project-specific personas (e.g. Godot, Rust, Go)
-└── INSTRUCTIONS.md                       # Optional project instructions injected into system prompt
+<project>/
+├── AGENTS.md                             # Auto-detected if present and appended to system prompt
+└── .oval/                                # Optional project-local config (`oval init --project`)
+    ├── SYSTEM_PROMPT.md                  # Optional project override of ~/.oval/SYSTEM_PROMPT.md
+    ├── settings.json                     # Safe project overrides only
+    └── agents.json                       # Project-specific personas (e.g. Godot, Rust, Go)
 ```
 
 ### Security Trust Boundary
