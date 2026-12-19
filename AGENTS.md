@@ -6,7 +6,9 @@ Read this file first before making changes. Deeper engineering docs live in `doc
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System design, data flows, Architectural Decision Records (ADRs), and live `sbx` quirks.
 - [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) — Complete Go package APIs, external wire protocols (Docker SBX, OpenAI-compat/OpenRouter, Anthropic, Ollama), config/JSONL schemas, and tool schemas.
 - [`docs/GIT_DESIGN.md`](docs/GIT_DESIGN.md) — Local vs. remote Git security model, host SSH agent bridging, `~/.oval/worktrees/<repo>/<branch>`, bundle-synced Clone Mode microVMs, per-agent `approved_tools`, and `/git` TUI drawer.
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Step-by-step engineering blueprints for Phase 2 (Git, Clone Mode, Worktrees, Multi-Agent) and Phase 3 (headless CLI, web/WS daemon, tiered approvals, in-VM worker, MCP).
+- [`docs/SANDBOX_KITS.md`](docs/SANDBOX_KITS.md) — Pre-baked local sandbox kits (`oval-base`, `oval-go`, `oval-godot` 4.8 headless), build-time smoke tests, Direct Mode vs. export templates, and scoped registry egress.
+- [`docs/WEB_TOOLS.md`](docs/WEB_TOOLS.md) — Host-mediated `web_search` (LAN SearXNG + Tavily) and SSRF-protected `web_fetch` while keeping microVMs `deny-all`.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Step-by-step engineering blueprints for Phase 2 (Git, Clone Mode, Worktrees, Kits, Web Tools) and Phase 3 (headless CLI, web/WS daemon, in-VM worker, MCP).
 
 ---
 

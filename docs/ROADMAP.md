@@ -8,24 +8,9 @@ This guide gives future developers and AI agents concrete, file-level implementa
 
 > **Full Design Specification**: See [`docs/GIT_DESIGN.md`](GIT_DESIGN.md) for the complete architecture, host SSH agent model, `~/.oval/worktrees/<repo>/<branch>` layout, `git bundle` microVM sync protocol, and `approved_tools` trust-boundary rules.
 
-### Phase 2A — Host Git Service, `approved_tools`, & `/git` TUI Drawer (Works in Direct Mode Today)
-**Files**: `internal/git/` (`status.go`, `ops.go`, `worktree.go`, `merge.go`), `internal/config/config.go`, `internal/tools/git_tools.go`, `internal/core/engine.go`, `internal/tui/git_panel.go`, `internal/tui/approval.go`
-
-1. **Expand `internal/git`** (strictly host-side; inherits host `$SSH_AUTH_SOCK` & credential helpers with `GIT_TERMINAL_PROMPT=0` / `BatchMode=yes` to prevent silent hangs):
-   - `Status(ctx, dir)` — branch, upstream, ahead/behind counts, staged/unstaged/untracked/deleted file list, worktree flag.
-   - `Diff(ctx, dir, opts)` — unified diff for unstaged, staged, file-scoped, or ref-range inspection.
-   - Local writes: `Stage`, `Unstage`, `Discard`, `Remove`, `Commit`.
-   - Remote sync: `Fetch(ctx, dir, remote)` (`--prune`), `PullFF(ctx, dir)` (`--ff-only`), `Push(ctx, dir, remote, branch)` (refuses `--force` and arbitrary URLs).
-   - Worktrees (`~/.oval/worktrees/<repo-slug>-<hash>/<branch>`): `WorktreeList`, `WorktreeAdd`, `WorktreeRemove`.
-   - Merge helpers: `FetchBundle`, `CheckMerge` (`git merge-tree --write-tree`), `MergeRef`, `CheckoutBranch`, `DeleteRef`.
-2. **Per-Agent `approved_tools` + Approval Modal**:
-   - Add `ApprovedTools []string` (`json:"approved_tools,omitempty"`) to `config.AgentConfig`.
-   - **Trust Boundary**: Enforce in `internal/config.mergeAgents` / `Load` that repo-local `<workspace>/.oval/agents.json` CANNOT set `approved_tools` (strip + emit security warning). Only global `~/.oval/agents.json` is trusted.
-   - Wire `ApprovalRequestedEvent` + interactive TUI approval modal (`[y] Allow once • [a] Allow for session • [n] Deny`) in `internal/tui` and `ApprovalAllowSession` in `internal/core`.
-   - Register constrained host-mediated Git tools (`git_status`, `git_diff`, `git_stage`, `git_commit`, `git_fetch`, `git_pull`, `git_push`) gated by `approved_tools` / user approval.
-3. **Header Telemetry & `/git` Drawer**:
-   - Upgrade header badge to show `↑ahead ↓behind` and active worktree indicator, refreshed after turns and Git actions.
-   - Ship right-side tabbed `/git` drawer: **`Changes`** (stage/unstage/diff/discard/commit + AI commit message generator; or `[i] git init` in a non-Git folder), **`Sync`** (`fetch`/`pull --ff-only`/`push` with confirm + recent log), **`Worktrees`** (list/create/merge/remove under `~/.oval/worktrees/<repo>/<branch>`).
+### Phase 2A — Host Git Service, `approved_tools`, & `/git` TUI Drawer (**DONE**)
+**Files**: `internal/git/` (`git.go`, `ops.go`, `worktree.go`), `internal/config/config.go`, `internal/tools/git_tools.go`, `internal/core/git.go`, `internal/tui/git_panel.go`, `internal/tui/approval.go`
+- Shipped: host `internal/git` service (`Status`, `Diff`, `Stage`/`Unstage`/`Discard`/`Remove`/`Commit`, `Fetch`/`PullFF`/`PushPreview`/`Push`, managed `~/.oval/worktrees/<repo>/<branch>`, `CheckMerge`, `MergeBranch`), global-only `approved_tools` trust boundary, 7 host-mediated `git_*` tools, interactive approval banner (`[y]`/`[a]`/`[n]`), live header `↑↓`/`wt:` telemetry, tabbed `/git` drawer (with `Enter` live worktree switching + `Ctrl+G` AI commit drafting).
 
 ### Phase 2B — Bundle-Synced Clone Mode & `Review` Tab
 **Files**: `internal/sandbox/clone.go` (new), `internal/sandbox/sandbox.go`, `internal/core/engine.go`, `internal/tui/git_panel.go`
@@ -46,6 +31,17 @@ This guide gives future developers and AI agents concrete, file-level implementa
   - Enforces configurable `sandbox.max_concurrent` (default `3`) and stops/deletes completed task VMs promptly while keeping `~/.oval/worktrees/<repo>/<branch>` on disk until merged/removed.
   - Also supports `ov --worktree <branch>` for users who want a standalone terminal window attached to a worktree.
 
+### Phase 2D — Pre-Baked Sandbox Kits & Toolchains (`oval-base`, `oval-go`, `oval-godot`)
+> **Full Specification**: See [`docs/SANDBOX_KITS.md`](SANDBOX_KITS.md).
+- Add `kits/oval-base/` (`gcc`/`build-essential`, `ripgrep`, `fd-find`), `kits/oval-go/` (Go `1.27.x`), and `kits/oval-godot/` (Godot `4.8-stable` Linux headless binary, export templates opt-in only) with mandatory build-time smoke tests (`gcc --version`, `rg --version`, `go version`, `godot --headless --version`).
+- Verify local kit/template loading with `sbx v0.57.0` + `github.com/docker/sandbox-sdk/go`, add `oval kit ls` / `oval kit build <name>`, and support optional scoped per-sandbox registry egress (`sbx policy allow network --sandbox <name> <registry>`) while keeping `deny-all` default.
+
+### Phase 2E — Host-Mediated Web Search (LAN SearXNG + Tavily) & Web Fetch
+> **Full Specification**: See [`docs/WEB_TOOLS.md`](WEB_TOOLS.md).
+- Keep microVM egress strictly `deny-all` (zero LAN access, zero Tavily API keys in VM).
+- Add global-only `web` config block in `~/.oval/settings.json` (`provider`, `searxng_url`, `tavily_api_key`, `allow_private_fetch: false`; strictly ignored in repo `.oval/settings.json`).
+- Implement pure-Go `internal/web` (SearXNG JSON + Tavily Search API + SSRF-safe `web_fetch` blocking private/loopback/metadata IPs after DNS resolution and across redirects) and register `web_search` / `web_fetch` in `internal/tools/web_tools.go` gated by `ApprovalAwareTool` + global `approved_tools`.
+
 ---
 
 ## Phase 3: Multi-Frontend Expansion & Power Features
@@ -65,18 +61,16 @@ Because `internal/core.Engine` has zero UI dependencies, all Phase 3 frontends a
 - WebSocket `/api/events`: serializes `core.Event` stream as typed JSON frames and accepts inbound commands (`send_message`, `cancel`, `respond_approval`).
 - Web frontend (or mobile/desktop client) becomes a thin client over this exact protocol.
 
-### Phase 3C — Tiered & Strict Tool Approval UX
-**Files**: `internal/tui/approval.go` (new), `internal/tui/model.go`, `internal/core/engine.go`
-- `core.Engine.checkApproval` ALREADY supports `approval_policy: "tiered"` (auto-approves `tool.ReadOnly() == true`, prompts for writes/edits/bash) and `"strict"` (prompts for every tool) via `ApprovalRequestedEvent{Kind: "tool_call"}` + `RespondApproval`.
-- Add a session-scoped "allow tool for session" decision (`ApprovalAllowSession`) in `core.Engine`.
-- Render a compact modal/banner in `internal/tui` when `ApprovalRequestedEvent{Kind: "tool_call"}` arrives (`[y] Allow once  •  [a] Allow for session  •  [n] Deny`) and add `approval_policy` as a row inside `/settings`.
+### Phase 3C — Tiered & Strict Tool Approval Settings
+**Files**: `internal/tui/model.go`, `internal/core/engine.go`
+- Interactive approval banner (`[y]` Allow once • `[a]` Allow for session • `[n]` Deny), `ApprovalAllowSession`, and per-agent global `approved_tools` are already implemented (Phase 2A).
+- Remaining polish: expose `approval_policy` (`auto` / `tiered` / `strict`) as a row inside `/settings` and allow toggling per-agent `approved_tools` directly from `/settings`.
 
 ### Phase 3D — Optional Persistent In-VM Tool Worker (`ToolRunner`)
 **Files**: `internal/tools/runner.go` (new), `cmd/oval-worker/` (optional)
 - Right now each structured file tool (`read_file`, `write_file`, `edit_file`, `list_files`, `grep`) spawns one `box.Command(...)` call (~15–40ms overhead per call).
 - Introduce a `ToolRunner` interface in `internal/tools` keeping current `ExecToolRunner` as the zero-setup cross-platform default, with an optional persistent JSON-RPC worker running over a single `box.Command` stdin/stdout pipe inside the VM for sub-millisecond batched file operations and rich AST/ripgrep search.
 
-### Phase 3E — MCP Tools, Custom Kits, & Sub-Agent Delegation
-- **Custom Sandbox Kits / Images**: Already configurable via `sandbox.kit` in `~/.oval/settings.json` or `<repo>/.oval/settings.json`. Next step: add `/sandbox kit <ref>` and `oval kit` helpers for authoring project-specific dev/gamedev kits (Godot headless, Rust/Bevy, Python/uv).
+### Phase 3E — MCP Tools & Direct-API Pricing Fallback
 - **MCP Integration**: Carefully evaluate trust boundaries before wiring MCP servers — host-side stdio MCP servers run *outside* the microVM (see Docker Sandboxes isolation docs), so any host-side MCP tool MUST be gated by the explicit global `tools.host_allowlist` invariant!
 - **Per-Provider Pricing Fallback Table**: Currently OpenRouter reports exact `usage.cost` live. For direct Anthropic and OpenAI APIs (which return token counts without `cost`), optionally add an overridable pricing map in `~/.oval/settings.json` (or `internal/llm/pricing.go`) to compute estimated USD cost for direct API keys as well.

@@ -9,7 +9,9 @@ A personal, single-binary Go AI coding agent harness with a tiled Bubble Tea ter
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System topology, runtime data flows, Architectural Decision Records (ADRs), and live `sbx` quirks.
 - [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) — Internal Go package APIs, external wire protocols (Docker SBX, OpenAI-compat/OpenRouter, Anthropic, Ollama), and config/JSONL/tool schemas.
 - [`docs/GIT_DESIGN.md`](docs/GIT_DESIGN.md) — Local vs. remote Git architecture, host SSH agent bridging, `~/.oval/worktrees/<repo>/<branch>`, bundle-synced Clone Mode, `approved_tools`, and `/git` drawer spec.
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — File-level engineering blueprints for Phase 2 (Git, Clone Mode, Worktrees) and Phase 3 (headless CLI, web/WS daemon, tiered approvals, in-VM worker, MCP).
+- [`docs/SANDBOX_KITS.md`](docs/SANDBOX_KITS.md) — Pre-baked sandbox kits (`oval-base`, `oval-go`, `oval-godot` 4.8 headless), build-time smoke tests, and scoped registry egress.
+- [`docs/WEB_TOOLS.md`](docs/WEB_TOOLS.md) — Host-mediated `web_search` (LAN SearXNG + Tavily) and SSRF-safe `web_fetch` design.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — File-level engineering blueprints for Phase 2 (Git, Clone Mode, Worktrees, Kits, Web Tools) and Phase 3 (headless CLI, web/WS daemon, in-VM worker, MCP).
 
 ---
 
