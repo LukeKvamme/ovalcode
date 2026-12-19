@@ -802,3 +802,84 @@ turnDone:
 		t.Errorf("expected WorkspaceDir back to %s, got %s", ws, eng.Config().WorkspaceDir)
 	}
 }
+
+func TestEngineOvalDocsToolRunsWithoutApproval(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {Dialect: config.DialectOpenAICompat, BaseURL: "http://localhost:9999/v1", Model: "test-llm"},
+	}
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scripted := &scriptedProvider{
+		profile: cfg.Settings.Models["test-model"],
+		turns: [][]llm.StreamEvent{
+			{
+				{Type: llm.EventToolCall, ToolCall: &llm.ToolCall{ID: "d1", Name: "oval_docs", Arguments: json.RawMessage(`{"action":"read","doc":"git","offset":1,"limit":15}`)}},
+				{Type: llm.EventDone, StopReason: "tool_calls"},
+			},
+			{
+				{Type: llm.EventTextDelta, Text: "Git worktrees live in ~/.oval/worktrees/."},
+				{Type: llm.EventDone, StopReason: "stop"},
+			},
+		},
+	}
+
+	eng, err := NewEngine(Options{
+		Config:          cfg,
+		SandboxProvider: sandbox.NewMockProvider(),
+		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
+			return scripted, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(ctx) }()
+	<-eng.Events() // SessionReadyEvent
+
+	if err := eng.SendMessage("Where do git worktrees live?"); err != nil {
+		t.Fatal(err)
+	}
+
+	for ev := range eng.Events() {
+		switch e := ev.(type) {
+		case ApprovalRequestedEvent:
+			t.Fatalf("oval_docs should NOT trigger approval prompt: %+v", e)
+		case ToolCallFinishedEvent:
+			if e.Name == "oval_docs" && e.IsError {
+				t.Fatalf("oval_docs failed: %+v", e)
+			}
+		case TurnFinishedEvent:
+			goto done
+		}
+	}
+done:
+	if len(scripted.seen) != 2 || !strings.Contains(scripted.seen[0].SystemPrompt, "oval_docs") {
+		t.Fatalf("expected 2 LLM steps and concise oval_docs pointer in SystemPrompt")
+	}
+	// Verify second step received the real GIT_DESIGN.md tool result!
+	foundDocResult := false
+	for _, msg := range scripted.seen[1].Messages {
+		if msg.Role == llm.RoleTool && msg.ToolName == "oval_docs" && strings.Contains(msg.Content, "GIT_DESIGN.md") {
+			foundDocResult = true
+		}
+	}
+	if !foundDocResult {
+		t.Fatalf("expected real GIT_DESIGN.md content passed back to model")
+	}
+}

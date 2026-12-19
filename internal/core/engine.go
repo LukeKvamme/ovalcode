@@ -106,6 +106,9 @@ func NewEngine(opts Options) (*Engine, error) {
 	if err := tools.RegisterBuiltinGitTools(reg); err != nil {
 		return nil, fmt.Errorf("register built-in host git tools: %w", err)
 	}
+	if err := tools.RegisterBuiltinDocsTool(reg); err != nil {
+		return nil, fmt.Errorf("register built-in self-documentation tool: %w", err)
+	}
 
 	mode := sandbox.Mode(opts.Config.Settings.Sandbox.Mode)
 	if opts.ModeOverride != "" {
@@ -1644,6 +1647,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 			res, actualTarget := e.registry.Execute(ctx, tools.ExecEnv{
 				Sandbox:        inst,
 				WorkspaceDir:   e.cfg.WorkspaceDir,
+				GlobalDir:      e.cfg.GlobalDir,
 				MaxOutputBytes: e.cfg.Settings.Tools.MaxOutputBytes,
 				DefaultTimeout: time.Duration(e.cfg.Settings.Tools.DefaultCommandTimeoutSeconds) * time.Second,
 				OnOutput: func(stream string, chunk []byte) {
@@ -1865,6 +1869,7 @@ func (e *Engine) buildSystemPromptLocked() string {
 		fmt.Sprintf("- Workspace root inside sandbox: %s", workDir),
 		fmt.Sprintf("- Workspace mode: %s", e.sbxMode),
 		"- All file/shell tools execute inside the isolated microVM.",
+		"- ovalcode self-documentation: Use the read-only `oval_docs` tool (`list` / `read` / `search`) to look up ovalcode's own architecture, settings, Git/worktrees, kits, slash commands, or APIs when asked.",
 	}
 	if e.gitInfo != nil && e.gitInfo.IsWorktree {
 		envLines = append(envLines, "- Git worktree note: This workspace is a linked Git worktree. Always use the host git_* tools (git_status, git_diff, git_stage, git_commit, git_fetch, git_pull, git_push) for Git operations rather than running raw `git` inside bash.")

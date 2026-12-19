@@ -66,6 +66,7 @@ Do **not** violate these invariants when adding features or refactoring:
 |---|---|---|
 | `cmd/oval` | CLI flags, subcommands (`setup`, `doctor`, `init`, `sessions`, `stats`), auto-init, signal teardown | `main.go` |
 | `internal/config` | `~/.oval/` + `<repo>/.oval/` JSON config loading, trust-boundary merge, `api_key` resolution, thinking level normalization | `config.go` |
+| `internal/selfdocs` | Syncs embedded `README.md` / `AGENTS.md` / `docs/*.md` into `~/.oval/documentation/` and provides jailed list/read/search | `selfdocs.go` |
 | `internal/session` | Append-only JSONL store, crash-tolerant replay, full-text search summaries, cumulative project/sandbox/model stats | `session.go`, `stats.go` |
 | `internal/llm` | Unified streaming `Provider` & `ModelDiscoverer` across OpenAI-compat/OpenRouter, Anthropic Messages, Ollama Native | `types.go`, `http.go`, `openai_compat.go`, `anthropic.go`, `ollama.go` |
 | `internal/sandbox` | `Provider`, `Instance`, `WorkspaceStrategy` (`DirectStrategy`, Phase 2 `CloneStrategy` seam), Go SDK wrapper, host KVM/policy diagnostics, `MockProvider` | `sandbox.go`, `sdk.go`, `mock.go` |
@@ -83,3 +84,7 @@ Do **not** violate these invariants when adding features or refactoring:
 - **Lip Gloss v2 Sizing**: In Lip Gloss v2 (`charm.land/lipgloss/v2`), `Style.Width(w)` and `Style.Height(h)` specify **outer dimensions including border and padding** (unlike v1). Always wrap prose via Lip Gloss `.Width(innerW)` before inserting into `viewport.Model` (do not rely on `viewport.SoftWrap`, which hard-breaks mid-word).
 - **Zero TUI Flicker**: Keep header and footer locked to `MaxHeight(1)`, never rebuild `viewport.SetContent` on `spinner.TickMsg`, and never auto-expand/collapse tool cards mid-turn.
 - **No Raw Secrets in Logs/Output**: Never echo raw API keys to stdout, stderr, or JSONL transcripts; use `config.MaskSecret` or `ModelProfile.APIKeySource()`.
+- **Documentation Maintenance Rule (Single Source of Truth)**:
+  - `README.md`, `AGENTS.md`, and `docs/*.md` in this repository are embedded directly into the `oval` binary via `docsembed.go` (`//go:embed`) and automatically synced into `~/.oval/documentation/` whenever `oval` runs (powering the `oval_docs` self-documentation tool).
+  - Never manually edit `~/.oval/documentation/` to document code changes — always update `README.md`, `AGENTS.md`, and/or `docs/*.md` inside this repository in the same commit whenever you add or change CLI flags, slash commands, settings, tools, or architecture.
+  - `make test` enforces a doc-drift check verifying all registered built-in tools are documented in `docs/API_REFERENCE.md`.

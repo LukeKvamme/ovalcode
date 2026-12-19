@@ -30,6 +30,7 @@ var (
 type ExecEnv struct {
 	Sandbox        sandbox.Instance
 	WorkspaceDir   string // Host workspace directory (used only by audited host-mediated tools such as git_*)
+	GlobalDir      string // Host ~/.oval directory (used only by audited read-only tools such as oval_docs)
 	MaxOutputBytes int
 	DefaultTimeout time.Duration
 	OnOutput       func(stream string, chunk []byte)

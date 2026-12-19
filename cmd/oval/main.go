@@ -17,6 +17,7 @@ import (
 	"ovalcode/internal/config"
 	"ovalcode/internal/core"
 	"ovalcode/internal/sandbox"
+	"ovalcode/internal/selfdocs"
 	"ovalcode/internal/session"
 	"ovalcode/internal/setup"
 	"ovalcode/internal/tui"
@@ -105,6 +106,7 @@ func run(args []string) error {
 	} else if len(created) > 0 {
 		fmt.Fprintf(os.Stderr, "oval: initialized %s (edit settings.json to customize models)\n", globalDir)
 	}
+	_, _ = selfdocs.Sync(globalDir)
 
 	cfg, err := config.Load(globalDir, workspace)
 	if err != nil {
@@ -269,6 +271,9 @@ func runInit(args []string) error {
 	created, err := config.InitGlobal(globalDir)
 	if err != nil {
 		return err
+	}
+	if synced, serr := selfdocs.Sync(globalDir); serr == nil {
+		created = append(created, synced...)
 	}
 	if len(created) == 0 {
 		fmt.Printf("Global %s is already initialized.\n", globalDir)
@@ -473,6 +478,7 @@ func runDoctor(args []string) error {
 	if created, err := config.InitGlobal(globalDir); err == nil && len(created) > 0 {
 		fmt.Printf("✓ Initialized %s\n", globalDir)
 	}
+	_, _ = selfdocs.Sync(globalDir)
 
 	cfg, err := config.Load(globalDir, workspace)
 	if err != nil {
@@ -484,6 +490,9 @@ func runDoctor(args []string) error {
 	fmt.Printf("✓ Config:      %s (mode=%s, lifecycle=%s, auto_resume=%v, auto_compact=%s, host_allowlist=%v)\n",
 		cfg.GlobalDir, cfg.Settings.Sandbox.Mode, cfg.Settings.Sandbox.Lifecycle, cfg.Settings.Sessions.AutoResume, config.FormatAutoCompactPercent(cfg.Settings.Sessions.AutoCompactPercent), cfg.Settings.Tools.HostAllowlist)
 	fmt.Printf("✓ Prompt:      %s\n", cfg.PromptSummary(cfg.Settings.DefaultAgent))
+	if docs, derr := selfdocs.List(globalDir); derr == nil && len(docs) > 0 {
+		fmt.Printf("✓ Docs:        %s (%d files synced)\n", selfdocs.Dir(globalDir), len(docs))
+	}
 	for _, w := range cfg.Warnings {
 		fmt.Printf("! Config warn: %s\n", w)
 	}

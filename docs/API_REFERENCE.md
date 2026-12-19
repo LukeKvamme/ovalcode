@@ -148,6 +148,14 @@ type Tool interface {
 - `NewRegistry(hostAllowlist []string) *Registry` — enforces explicit allowlist on `Register(t)` (rejects unlisted `TargetHost` tools with `ErrHostToolNotAllowed`).
 - `RegisterBuiltins(reg *Registry) error` — registers 6 sandbox tools (`bash`, `read_file`, `write_file`, `edit_file`, `list_files`, `grep`).
 - `RegisterBuiltinGitTools(reg *Registry) error` — registers 7 audited host-mediated Git tools (`git_status`, `git_diff` read-only; `git_stage`, `git_commit`, `git_fetch`, `git_pull`, `git_push` implementing `ApprovalAwareTool` so they prompt unless listed in global `~/.oval/agents.json` `approved_tools`).
+- `RegisterBuiltinDocsTool(reg *Registry) error` — registers the strictly read-only `oval_docs` tool (`ReadOnly: true`, `NeedsApproval: false`), jailed exclusively to `~/.oval/documentation/*.md` (actions: `list`, `read`, `search`).
+
+### 1.5b `internal/selfdocs` & `docsembed.go`
+
+- `ovalcode.EmbeddedDocs` (`docsembed.go`) — `//go:embed README.md AGENTS.md docs/*.md` bundled inside the binary.
+- `Dir(globalDir)` → `<globalDir>/documentation`.
+- `Sync(globalDir) ([]string, error)` — mirrors embedded Markdown files into `~/.oval/documentation/`, pruning removed managed docs via `.manifest.json` while preserving user-added `.md` notes.
+- `List(globalDir)` / `Read(globalDir, doc, offset, limit)` / `Search(globalDir, query, limit)` — symlink-checked, jailed read-only access supporting aliases (`readme`, `agents`, `architecture`, `api`, `git`, `roadmap`, `kits`, `web`).
 - `(*Registry).Execute(ctx, env, name, rawArgs) (Result, ExecutionTarget)` — validates tool existence & JSON validity (returning structured `IsError: true` errors for model self-correction) and caps outputs via `TruncateOutput(s, maxBytes)` (60% head + 35% tail).
 
 ---
@@ -287,8 +295,9 @@ One JSON object per line (`v: 1`, `ts`: RFC3339 UTC, `type`: one of):
 
 ---
 
-## 4. Built-In Sandbox Tool Schemas (`internal/tools/builtins.go`)
+## 4. Built-In Tool Schemas (`internal/tools/`)
 
+### 4.1 Sandbox Tools (`internal/tools/builtins.go`)
 All 6 built-ins have `Target() == TargetSandbox`. File tools validate paths via `resolveSandboxPath(workDir, userPath)` to block `..` traversal outside the workspace.
 
 | Tool | ReadOnly | Parameters (required in **bold**) | Implementation Inside Sandbox |
@@ -299,3 +308,16 @@ All 6 built-ins have `Target() == TargetSandbox`. File tools validate paths via 
 | `edit_file` | `false` | **`path`**, **`old_text`**, **`new_text`** | Read via `cat`, verify unique exact match in Go, write via `Cmd.Stdin` |
 | `list_files` | `true` | `path`, `max_depth` (default 3), `limit` (default 200) | `find` pruning `.git` & `node_modules` (GNU `-printf` with POSIX fallback) |
 | `grep` | `true` | **`pattern`**, `path`, `glob`, `ignore_case`, `limit` (default 100) | Prefers `rg`, automatic fallback to `grep -rnE --exclude-dir=.git` |
+
+### 4.2 Audited Host-Mediated Tools (`git_tools.go`, `docs_tool.go`)
+
+| Tool | ReadOnly | NeedsApproval | Parameters (required in **bold**) | Scope / Safety |
+|---|---|---|---|---|
+| `git_status` | `true` | `false` | _(none)_ | Read-only host repo status, upstream, files, recent commits |
+| `git_diff` | `true` | `false` | `staged`, `path` | Read-only host unified diff (incl. untracked previews) |
+| `git_stage` | `false` | `true` | `paths`, `all`, `unstage` | Repo-relative path validation; auto-approvable via global `approved_tools` |
+| `git_commit` | `false` | `true` | **`message`** | Local host commit; auto-approvable via global `approved_tools` |
+| `git_fetch` | `false` | `true` | `remote` | Host `git fetch --prune` (configured named remotes only) |
+| `git_pull` | `false` | `true` | `remote` | Host `git pull --ff-only` |
+| `git_push` | `false` | `true` | `remote`, `branch` | Host `git push` (never `--force`; configured named remotes only; warns on `main`/`master`) |
+| `oval_docs` | `true` | `false` | **`action`** (`list`/`read`/`search`), `doc`, `query`, `offset`, `limit` | Strictly jailed to `~/.oval/documentation/*.md` (blocks traversal & escaping symlinks) |

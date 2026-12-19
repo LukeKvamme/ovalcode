@@ -15,6 +15,10 @@ import (
 )
 
 func TestSetupWizardOllamaFlowAndSave(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("OPENROUTER_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/tags" {
 			_, _ = w.Write([]byte(`{"models":[{"name":"qwen2.5-coder:32b"}]}`))

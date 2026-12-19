@@ -81,13 +81,9 @@ Because `internal/core.Engine` has zero UI dependencies, all Phase 3 frontends a
 
 *(Ordered by implementation priority — Rich Formatting is intentionally last.)*
 
-### 1. Embedded Self-Documentation (`~/.oval/documentation/`)
-**Goal**: Let `ovalcode` accurately explain its own architecture, config schemas, CLI flags, slash commands, and capabilities from **any** project directory without bloating every turn's prompt.
-**Files**: `internal/docs/` (new, `//go:embed`), `internal/config/config.go`, `internal/tools/docs_tool.go`, `internal/core/engine.go`
-- Embed `README.md`, `AGENTS.md`, and `docs/*.md` into the single Go binary via `//go:embed`, and automatically sync/refresh them into `~/.oval/documentation/` on `oval` startup / `oval init` / `make install` (single-binary portability, never goes stale after upgrades).
-- **Do NOT inject full docs into the system prompt** (would waste 6K–10K tokens/turn on local models). Instead:
-  - Add a 1-line index in `buildSystemPromptLocked()`'s Runtime Environment section noting self-docs are available via the read-only `oval_docs` tool.
-  - Register a strictly read-only host tool `oval_docs` (`ReadOnly: true`, `NeedsApproval: false`) scoped exclusively to `~/.oval/documentation/*.md` (zero access to `~/.oval/settings.json` or `~/.oval/sessions/`), supporting topic listing and reading/searching sections on demand.
+### 1. Embedded Self-Documentation (`~/.oval/documentation/`) — **DONE**
+**Files**: `docsembed.go`, `internal/selfdocs/selfdocs.go`, `internal/tools/docs_tool.go`, `internal/core/engine.go`, `cmd/oval/main.go`
+- Shipped: `README.md`, `AGENTS.md`, and `docs/*.md` are embedded via `//go:embed` (`docsembed.go`) and auto-synced to `~/.oval/documentation/` on launch/`oval init`/`oval doctor` (pruning stale managed docs via `.manifest.json` while preserving custom user `.md` notes). Exposed read-only jailed `oval_docs` (`list`/`read`/`search`) with a 1-line runtime pointer in `buildSystemPromptLocked()`, plus a doc-drift unit test and maintenance rule in `AGENTS.md`.
 
 ### 2. Clipboard Copying (`/copy` + Terminal Mouse Highlight-to-Copy)
 **Goal**: Make copying agent answers or code snippets effortless in a pure terminal TUI (zero Electron).

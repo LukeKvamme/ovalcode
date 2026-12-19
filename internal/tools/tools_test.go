@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"ovalcode/internal/sandbox"
+	"ovalcode/internal/selfdocs"
 )
 
 type fakeHostTool struct {
@@ -208,5 +209,63 @@ func TestBuiltinGitToolsAndApprovalFlags(t *testing.T) {
 	res, _ = reg.Execute(ctx, env, "git_commit", json.RawMessage(`{"message":"feat: add app.go"}`))
 	if res.IsError || !strings.Contains(res.Content, "Committed") {
 		t.Fatalf("git_commit unexpected: %+v", res)
+	}
+}
+
+func TestOvalDocsToolAndDocDriftGuard(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry(nil)
+	if err := RegisterBuiltins(reg); err != nil {
+		t.Fatal(err)
+	}
+	if err := RegisterBuiltinGitTools(reg); err != nil {
+		t.Fatal(err)
+	}
+	if err := RegisterBuiltinDocsTool(reg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify oval_docs metadata: read-only, no approval needed.
+	dt, ok := reg.Get("oval_docs")
+	if !ok || !dt.ReadOnly() {
+		t.Fatalf("expected oval_docs registered and ReadOnly")
+	}
+	if aa, ok := dt.(ApprovalAwareTool); !ok || aa.NeedsApproval() {
+		t.Fatalf("expected oval_docs NeedsApproval()==false")
+	}
+
+	globalDir := t.TempDir()
+	env := ExecEnv{GlobalDir: globalDir, MaxOutputBytes: 8192}
+
+	// list auto-syncs and returns docs.
+	res, target := reg.Execute(ctx, env, "oval_docs", json.RawMessage(`{"action":"list"}`))
+	if res.IsError || target != TargetHost || !strings.Contains(res.Content, "API_REFERENCE.md") {
+		t.Fatalf("oval_docs list unexpected: target=%q res=%+v", target, res)
+	}
+
+	// search locates known keywords.
+	res, _ = reg.Execute(ctx, env, "oval_docs", json.RawMessage(`{"action":"search","query":"git bundle"}`))
+	if res.IsError || !strings.Contains(res.Content, "GIT_DESIGN.md:") {
+		t.Fatalf("oval_docs search unexpected: %+v", res)
+	}
+
+	// read blocks path escape to settings.json.
+	if err := os.WriteFile(filepath.Join(globalDir, "settings.json"), []byte(`{"secret":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, _ = reg.Execute(ctx, env, "oval_docs", json.RawMessage(`{"action":"read","doc":"../settings.json"}`))
+	if !res.IsError {
+		t.Fatalf("SECURITY FAILURE: oval_docs read allowed ../settings.json: %+v", res)
+	}
+
+	// Doc-drift guard: every registered built-in tool name MUST be documented in embedded API_REFERENCE.md!
+	apiRefText, err := selfdocs.Read(globalDir, "api", 1, 1000)
+	if err != nil {
+		t.Fatalf("failed reading API_REFERENCE.md: %v", err)
+	}
+	for _, def := range reg.Definitions() {
+		if !strings.Contains(apiRefText, "`"+def.Name+"`") {
+			t.Errorf("DOC DRIFT: built-in tool %q is not documented in docs/API_REFERENCE.md — update docs/API_REFERENCE.md!", def.Name)
+		}
 	}
 }
