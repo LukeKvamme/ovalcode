@@ -1860,7 +1860,16 @@ func (e *Engine) buildSystemPromptLocked() string {
 	if e.sbx != nil {
 		workDir = e.sbx.WorkDir()
 	}
-	parts = append(parts, fmt.Sprintf("## Runtime Environment\n- Workspace root inside sandbox: %s\n- Workspace mode: %s\n- All tools execute inside the isolated microVM.", workDir, e.sbxMode))
+	envLines := []string{
+		"## Runtime Environment",
+		fmt.Sprintf("- Workspace root inside sandbox: %s", workDir),
+		fmt.Sprintf("- Workspace mode: %s", e.sbxMode),
+		"- All file/shell tools execute inside the isolated microVM.",
+	}
+	if e.gitInfo != nil && e.gitInfo.IsWorktree {
+		envLines = append(envLines, "- Git worktree note: This workspace is a linked Git worktree. Always use the host git_* tools (git_status, git_diff, git_stage, git_commit, git_fetch, git_pull, git_push) for Git operations rather than running raw `git` inside bash.")
+	}
+	parts = append(parts, strings.Join(envLines, "\n"))
 	return strings.Join(parts, "\n\n")
 }
 

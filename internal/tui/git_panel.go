@@ -20,8 +20,9 @@ type gitStatusLoadedMsg struct {
 }
 
 type gitActionResultMsg struct {
-	msg string
-	err error
+	msg        string
+	closePanel bool
+	err        error
 }
 
 type gitDiffLoadedMsg struct {
@@ -183,7 +184,7 @@ func (a *App) updateGitPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				if err != nil {
 					return gitActionResultMsg{err: err}
 				}
-				return gitActionResultMsg{msg: fmt.Sprintf("✓ Created worktree %s (%s)", wt.Branch, wt.Path)}
+				return gitActionResultMsg{msg: fmt.Sprintf("✓ Created worktree %s — press Enter to switch into it", wt.Branch)}
 			}
 		}
 		var cmd tea.Cmd
@@ -513,6 +514,30 @@ func (a *App) updateGitWorktreesKey(key string) (tea.Model, tea.Cmd) {
 		if len(a.gitWorktrees) > 0 {
 			a.gitWTIdx = (a.gitWTIdx + 1) % len(a.gitWorktrees)
 		}
+	case "enter":
+		if len(a.gitWorktrees) == 0 {
+			return a, nil
+		}
+		wt := a.gitWorktrees[a.gitWTIdx]
+		if filepath.Clean(wt.Path) == filepath.Clean(a.workspace) {
+			a.gitMsg = "Already active in " + wt.Branch
+			return a, nil
+		}
+		targetPath := wt.Path
+		targetBranch := wt.Branch
+		if targetBranch == "" {
+			targetBranch = filepath.Base(wt.Path)
+		}
+		a.gitLoading = true
+		a.gitMsg = fmt.Sprintf("Switching to %s (starting sandbox)...", targetBranch)
+		return a, func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+			if err := a.eng.SwitchWorkspace(ctx, targetPath); err != nil {
+				return gitActionResultMsg{err: err}
+			}
+			return gitActionResultMsg{msg: "✓ Switched to " + targetBranch, closePanel: true}
+		}
 	case "n":
 		a.gitMode = "wt_add"
 		a.gitInput.Placeholder = "new branch name (e.g. feat/enemy-ai)"
@@ -544,6 +569,10 @@ func (a *App) updateGitWorktreesKey(key string) (tea.Model, tea.Cmd) {
 		wt := a.gitWorktrees[a.gitWTIdx]
 		if wt.IsMain {
 			a.gitMsg = "✖ Cannot remove the main repository worktree"
+			return a, nil
+		}
+		if filepath.Clean(wt.Path) == filepath.Clean(a.workspace) {
+			a.gitMsg = "✖ Switch back to main (Enter) before removing the active worktree"
 			return a, nil
 		}
 		a.gitRemoveWT = &wt
@@ -742,6 +771,7 @@ func (a *App) renderGitWorktreesTab(innerW, availH int) string {
 				br = "(detached " + wt.HeadSHA + ")"
 			}
 			var tags []string
+			isActive := a.workspace != "" && filepath.Clean(wt.Path) == filepath.Clean(a.workspace)
 			if wt.IsMain {
 				tags = append(tags, "main")
 			}
@@ -755,13 +785,17 @@ func (a *App) renderGitWorktreesTab(innerW, availH int) string {
 			if len(tags) > 0 {
 				tagStr = " [" + strings.Join(tags, ",") + "]"
 			}
+			activeBadge := ""
+			if isActive {
+				activeBadge = " " + a.theme.statusRunning.Render("● active")
+			}
 			title := br + tagStr
 			if i == a.gitWTIdx {
 				title = a.theme.suggestSel.Render(title)
 			} else {
 				title = a.theme.suggestItem.Render(title)
 			}
-			lines = append(lines, cursor+title)
+			lines = append(lines, cursor+title+activeBadge)
 			shortPath := wt.Path
 			if home, err := filepath.Abs(wt.Path); err == nil {
 				shortPath = home
@@ -791,7 +825,7 @@ func (a *App) renderGitWorktreesTab(innerW, availH int) string {
 			lines = append(lines, "", a.theme.errBanner.Width(innerW).Render(fmt.Sprintf("Remove worktree %s? [y] Yes / [n] Cancel", a.gitRemoveWT.Branch)))
 		}
 	default:
-		lines = append(lines, "", a.theme.metaMuted.Width(innerW).Render("n new worktree • m check & merge • D remove"))
+		lines = append(lines, "", a.theme.metaMuted.Width(innerW).Render("Enter switch • n new • m check & merge • D remove"))
 	}
 	return strings.Join(lines, "\n")
 }

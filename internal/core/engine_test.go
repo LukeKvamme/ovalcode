@@ -765,4 +765,40 @@ turnDone:
 	if err != nil || msg != "feat: update c.txt" {
 		t.Fatalf("GitGenerateCommitMessage() = (%q, %v), want 'feat: update c.txt'", msg, err)
 	}
+
+	// Verify SwitchWorkspace into a created worktree and back to main!
+	wt, err := eng.GitWorktreeAdd(ctx, "feat/wt-switch", "")
+	if err != nil {
+		t.Fatalf("GitWorktreeAdd() error: %v", err)
+	}
+	if err := eng.SwitchWorkspace(ctx, wt.Path); err != nil {
+		t.Fatalf("SwitchWorkspace(wt) error: %v", err)
+	}
+	// Drain events and confirm WorkspaceSwitchedEvent marks IsWorktree=true.
+	var sawSwitch *WorkspaceSwitchedEvent
+	for len(eng.Events()) > 0 {
+		ev := <-eng.Events()
+		if wse, ok := ev.(WorkspaceSwitchedEvent); ok {
+			cp := wse
+			sawSwitch = &cp
+		}
+	}
+	if sawSwitch == nil || !sawSwitch.IsWorktree || sawSwitch.Branch != "feat/wt-switch" || sawSwitch.Workspace != wt.Path {
+		t.Fatalf("unexpected WorkspaceSwitchedEvent: %+v", sawSwitch)
+	}
+	// Verify system prompt includes the linked worktree host-git guidance.
+	eng.mu.Lock()
+	sp := eng.buildSystemPromptLocked()
+	eng.mu.Unlock()
+	if !strings.Contains(sp, "linked Git worktree") {
+		t.Errorf("expected worktree guidance in system prompt:\n%s", sp)
+	}
+
+	// Switch back to main repo cleanly.
+	if err := eng.SwitchWorkspace(ctx, ws); err != nil {
+		t.Fatalf("SwitchWorkspace(main) error: %v", err)
+	}
+	if filepath.Clean(eng.Config().WorkspaceDir) != filepath.Clean(ws) {
+		t.Errorf("expected WorkspaceDir back to %s, got %s", ws, eng.Config().WorkspaceDir)
+	}
 }

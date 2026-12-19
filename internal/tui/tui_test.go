@@ -46,6 +46,7 @@ type stubEngine struct {
 	gitCommittedMsg    string
 	gitPushed          string
 	gitCreatedWT       string
+	switchedWorkspace  string
 }
 
 func (s *stubEngine) Events() <-chan core.Event  { return s.events }
@@ -201,6 +202,10 @@ func (s *stubEngine) GitCheckMerge(context.Context, string) (bool, []string, str
 	return true, nil, " enemy.gd | 10 ++++++++++", nil
 }
 func (s *stubEngine) GitMergeBranch(context.Context, string) (string, error) { return "Merged", nil }
+func (s *stubEngine) SwitchWorkspace(_ context.Context, targetDir string) error {
+	s.switchedWorkspace = targetDir
+	return nil
+}
 
 func TestTUIRenderingEventsAndCommands(t *testing.T) {
 	cfg, err := config.Load(t.TempDir(), t.TempDir())
@@ -1035,15 +1040,41 @@ func TestGitPanelHeaderTelemetryAndApprovalBanner(t *testing.T) {
 		t.Fatalf("expected confirmed push to origin/main, got %q", eng.gitPushed)
 	}
 
-	// Tab to Worktrees tab -> lists managed worktree -> `n` creates new worktree -> Esc closes /git.
+	// Tab to Worktrees tab -> lists managed worktree -> Down selects enemy-ai -> Enter switches into it!
+	app.workspace = "/tmp/my-game"
 	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyTab})
 	app = m.(*App)
-	if app.gitTab != 2 || !strings.Contains(app.View().Content, "enemy-ai") {
-		t.Fatalf("expected Worktrees tab (2) listing enemy-ai, tab=%d", app.gitTab)
+	if app.gitTab != 2 || !strings.Contains(app.View().Content, "enemy-ai") || !strings.Contains(app.View().Content, "active") {
+		t.Fatalf("expected Worktrees tab (2) listing enemy-ai and active badge, tab=%d:\n%s", app.gitTab, app.View().Content)
 	}
-	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	// Move cursor to enemy-ai (index 1) and press Enter -> switches workspace & closes /git panel!
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	app = m.(*App)
-	if app.gitOpen {
-		t.Errorf("expected Esc to close /git drawer")
+	m, switchCmd := app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	app = m.(*App)
+	if switchCmd == nil {
+		t.Fatal("expected Enter on non-active worktree to trigger SwitchWorkspace cmd")
+	}
+	m, _ = app.Update(switchCmd())
+	app = m.(*App)
+	if eng.switchedWorkspace != "/home/oval/.oval/worktrees/my-game/enemy-ai" || app.gitOpen {
+		t.Fatalf("expected Enter to switch to enemy-ai and close /git, switched=%q gitOpen=%v", eng.switchedWorkspace, app.gitOpen)
+	}
+
+	// Feeding WorkspaceSwitchedEvent updates header to git:wt:enemy-ai!
+	m, _ = app.Update(coreEventMsg{
+		ev: core.WorkspaceSwitchedEvent{
+			Workspace:     "/home/oval/.oval/worktrees/my-game/enemy-ai",
+			Branch:        "enemy-ai",
+			IsWorktree:    true,
+			SandboxName:   "ovalcode-enemy-ai-direct-1234",
+			SandboxStatus: "running",
+			SessionID:     "sess-wt-1",
+		},
+		ok: true,
+	})
+	app = m.(*App)
+	if !strings.Contains(app.View().Content, "git:wt:enemy-ai") {
+		t.Fatalf("expected header to update to git:wt:enemy-ai after switch:\n%s", app.View().Content)
 	}
 }

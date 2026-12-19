@@ -78,6 +78,7 @@ type EngineClient interface {
 	GitWorktreeRemove(ctx context.Context, wtPath string, force bool) error
 	GitCheckMerge(ctx context.Context, branch string) (clean bool, conflicts []string, diffStat string, err error)
 	GitMergeBranch(ctx context.Context, branch string) (string, error)
+	SwitchWorkspace(ctx context.Context, targetDir string) error
 }
 
 type coreEventMsg struct {
@@ -424,6 +425,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.gitLoading = false
 		if m.err != nil {
 			a.gitMsg = "✖ " + m.err.Error()
+			return a, nil
+		}
+		if m.closePanel {
+			a.closeGitPanel()
+			a.refreshViewport()
 			return a, nil
 		}
 		a.gitMsg = m.msg
@@ -1388,6 +1394,68 @@ func (a *App) handleCoreEvent(ev core.Event) {
 
 	case core.GitStatusEvent:
 		a.applyGitRepoInfo(e.Info)
+
+	case core.WorkspaceSwitchedEvent:
+		a.workspace = e.Workspace
+		a.branch = e.Branch
+		a.upstream = e.Upstream
+		a.ahead = e.Ahead
+		a.behind = e.Behind
+		a.isWorktree = e.IsWorktree
+		a.dirtyTree = e.DirtyTree
+		a.sandboxStatus = e.SandboxStatus
+		a.networkMode = e.NetworkMode
+		a.entries = nil
+		a.toolIdxByID = make(map[string]int)
+		a.totalInput = e.Totals.InputTokens
+		a.totalOutput = e.Totals.OutputTokens
+		a.totalCacheRead = e.Totals.CacheReadTokens
+		a.totalCacheWrite = e.Totals.CacheWriteTokens
+		a.totalCostUSD = e.Totals.CostUSD
+		a.contextUsed = e.ContextUsed
+		if e.ContextLimit > 0 {
+			a.contextLimit = e.ContextLimit
+		}
+		a.lastTTFT = 0
+		a.lastGenTPS = 0
+		a.lastPromptTPS = 0
+		a.followBottom = true
+		a.followThinking = true
+		a.followTools = true
+		label := e.Branch
+		if label == "" {
+			label = filepath.Base(e.Workspace)
+		}
+		kindLabel := "workspace"
+		if e.IsWorktree {
+			kindLabel = "worktree"
+		}
+		a.entries = append(a.entries, viewEntry{
+			kind: entryInfo,
+			text: fmt.Sprintf("Switched to %s %s (%s) — sandbox %s, session %s", kindLabel, label, e.Workspace, e.SandboxName, e.SessionID),
+		})
+		for _, item := range e.Messages {
+			switch item.Kind {
+			case "user":
+				a.entries = append(a.entries, viewEntry{kind: entryUser, text: item.Text})
+			case "thinking":
+				a.entries = append(a.entries, viewEntry{kind: entryThinking, text: item.Text})
+			case "assistant":
+				a.entries = append(a.entries, viewEntry{kind: entryAssistant, text: item.Text})
+			case "compaction":
+				a.entries = append(a.entries, viewEntry{kind: entryCompaction, text: item.Text})
+			case "tool":
+				a.entries = append(a.entries, viewEntry{
+					kind:      entryTool,
+					toolName:  item.ToolName,
+					target:    item.Target,
+					text:      item.Text,
+					isError:   item.IsError,
+					duration:  item.Duration,
+					truncated: item.Truncated,
+				})
+			}
+		}
 
 	case core.ApprovalRequestedEvent:
 		cp := e

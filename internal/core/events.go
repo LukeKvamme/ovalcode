@@ -209,6 +209,26 @@ type SessionSwitchedEvent struct {
 	ContextLimit int
 }
 
+type WorkspaceSwitchedEvent struct {
+	Workspace     string
+	Branch        string
+	Upstream      string
+	Ahead         int
+	Behind        int
+	IsWorktree    bool
+	DirtyTree     bool
+	SandboxID     string
+	SandboxName   string
+	SandboxStatus string
+	NetworkMode   string
+	SessionID     string
+	SessionPath   string
+	Messages      []HistoryItem
+	Totals        session.Totals
+	ContextUsed   int
+	ContextLimit  int
+}
+
 type InfoEvent struct {
 	Message string
 }
@@ -240,6 +260,7 @@ func (ThinkingChangedEvent) isCoreEvent()   {}
 func (AgentSwitchedEvent) isCoreEvent()     {}
 func (CompactionEvent) isCoreEvent()        {}
 func (SessionSwitchedEvent) isCoreEvent()   {}
+func (WorkspaceSwitchedEvent) isCoreEvent() {}
 func (InfoEvent) isCoreEvent()              {}
 func (WarningEvent) isCoreEvent()           {}
 func (ErrorEvent) isCoreEvent()             {}

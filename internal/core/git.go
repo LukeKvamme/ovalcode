@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
+	"ovalcode/internal/config"
 	"ovalcode/internal/git"
 	"ovalcode/internal/llm"
+	"ovalcode/internal/sandbox"
+	"ovalcode/internal/session"
 )
 
 func (e *Engine) refreshGitStatus(ctx context.Context) {
@@ -15,6 +20,9 @@ func (e *Engine) refreshGitStatus(ctx context.Context) {
 	if err != nil || info == nil {
 		return
 	}
+	e.mu.Lock()
+	e.gitInfo = info
+	e.mu.Unlock()
 	e.emit(GitStatusEvent{Info: *info})
 }
 
@@ -24,8 +32,171 @@ func (e *Engine) GitStatus(ctx context.Context) (*git.StatusReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	info := rep.Repo
+	e.mu.Lock()
+	e.gitInfo = &info
+	e.mu.Unlock()
 	e.emit(GitStatusEvent{Info: rep.Repo})
 	return rep, nil
+}
+
+// SwitchWorkspace swaps the active workspace (such as switching into a Git worktree under
+// ~/.oval/worktrees/<repo>/<branch> or back to main), attaching/starting its dedicated microVM
+// and opening or resuming its workspace JSONL session.
+func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
+	absTarget, err := filepath.Abs(strings.TrimSpace(targetDir))
+	if err != nil {
+		return fmt.Errorf("resolve workspace path: %w", err)
+	}
+	st, err := os.Stat(absTarget)
+	if err != nil || !st.IsDir() {
+		return fmt.Errorf("workspace directory does not exist: %s", absTarget)
+	}
+
+	e.mu.Lock()
+	if !e.started {
+		e.mu.Unlock()
+		return ErrNotStarted
+	}
+	if e.turnActive {
+		e.mu.Unlock()
+		return ErrTurnInProgress
+	}
+	if filepath.Clean(e.cfg.WorkspaceDir) == filepath.Clean(absTarget) {
+		e.mu.Unlock()
+		e.emit(InfoEvent{Message: "Already in workspace " + absTarget})
+		return nil
+	}
+	globalDir := e.cfg.GlobalDir
+	activeModel := e.activeModel
+	activeAgent := e.activeAgent
+	sbxMode := e.sbxMode
+	ephemeral := e.ephemeral
+	ctxLimit := e.contextLimit
+	oldSbx := e.sbx
+	oldStore := e.store
+	e.mu.Unlock()
+
+	newCfg, err := config.Load(globalDir, absTarget)
+	if err != nil {
+		return fmt.Errorf("load workspace config: %w", err)
+	}
+	gitInfo, _ := git.Inspect(ctx, absTarget)
+	if gitInfo == nil {
+		gitInfo = &git.RepoInfo{}
+	}
+
+	// Ensure the new workspace sandbox BEFORE tearing down the current one so any failure leaves state intact.
+	newSpec := sandbox.Spec{
+		WorkspaceDir: newCfg.WorkspaceDir,
+		Mode:         sbxMode,
+		Kit:          newCfg.Settings.Sandbox.Kit,
+		CPUs:         newCfg.Settings.Sandbox.CPUs,
+		MemoryMiB:    newCfg.Settings.Sandbox.MemoryMiB,
+		Network: sandbox.NetworkSpec{
+			DefaultPolicy: newCfg.Settings.Sandbox.Network.DefaultPolicy,
+			AllowHosts:    newCfg.Settings.Sandbox.Network.AllowHosts,
+		},
+	}
+	newInst, err := e.sbxProv.Ensure(ctx, newSpec)
+	if err != nil {
+		return fmt.Errorf("ensure sandbox for %s: %w", absTarget, err)
+	}
+	netSum, _ := newInst.NetworkPolicy(ctx)
+	netMode := netSum.Mode
+	if netMode == "" {
+		netMode = newCfg.Settings.Sandbox.Network.DefaultPolicy
+	}
+
+	// Open latest session for target workspace if auto_resume is enabled, else start fresh.
+	var (
+		newStore      *session.Store
+		replayedMsgs  []llm.Message
+		resumedItems  []HistoryItem
+		resumedTotals session.Totals
+	)
+	if newCfg.Settings.Sessions.AutoResume {
+		if latestPath, ferr := session.FindLatest(globalDir, absTarget); ferr == nil && latestPath != "" {
+			if s, recs, oerr := session.Open(latestPath); oerr == nil {
+				newStore = s
+				replayedMsgs, resumedItems = replayRecords(recs)
+				resumedTotals = session.ReplayTotals(recs)
+			}
+		}
+	}
+	if newStore == nil {
+		newStore, err = session.New(globalDir, absTarget, session.Meta{
+			Workspace:   absTarget,
+			Mode:        string(sbxMode),
+			Model:       activeModel,
+			Agent:       activeAgent,
+			SandboxName: newInst.DisplayName(),
+		})
+		if err != nil {
+			_ = e.cleanupSandboxOnError(ctx, newInst)
+			return fmt.Errorf("create session for %s: %w", absTarget, err)
+		}
+	}
+
+	_ = newStore.Append(session.Record{
+		Type:        session.TypeSandboxEvent,
+		SandboxName: newInst.DisplayName(),
+		State:       newInst.Status(),
+		Detail:      fmt.Sprintf("switch mode=%s network=%s", sbxMode, netMode),
+	})
+
+	// Stop (or delete if ephemeral) the previous sandbox & close the previous session store cleanly.
+	if oldSbx != nil {
+		if ephemeral {
+			_ = oldSbx.Delete(ctx)
+		} else {
+			_ = oldSbx.Stop(ctx)
+		}
+	}
+	if oldStore != nil {
+		_ = oldStore.Close()
+	}
+
+	ctxUsed := estimateHistoryTokens(replayedMsgs)
+
+	e.mu.Lock()
+	e.cfg = newCfg
+	e.sbx = newInst
+	e.store = newStore
+	e.gitInfo = gitInfo
+	e.messages = replayedMsgs
+	e.contextUsed = ctxUsed
+	e.totalInput = resumedTotals.InputTokens
+	e.totalOutput = resumedTotals.OutputTokens
+	e.totalCacheRead = resumedTotals.CacheReadTokens
+	e.totalCacheWr = resumedTotals.CacheWriteTokens
+	e.totalCostUSD = resumedTotals.CostUSD
+	e.mu.Unlock()
+
+	for _, w := range newCfg.Warnings {
+		e.emit(WarningEvent{Code: "config_trust", Message: w})
+	}
+	e.emit(WorkspaceSwitchedEvent{
+		Workspace:     absTarget,
+		Branch:        gitInfo.Branch,
+		Upstream:      gitInfo.Upstream,
+		Ahead:         gitInfo.Ahead,
+		Behind:        gitInfo.Behind,
+		IsWorktree:    gitInfo.IsWorktree,
+		DirtyTree:     gitInfo.Dirty,
+		SandboxID:     newInst.ID(),
+		SandboxName:   newInst.DisplayName(),
+		SandboxStatus: newInst.Status(),
+		NetworkMode:   netMode,
+		SessionID:     newStore.ID(),
+		SessionPath:   newStore.Path(),
+		Messages:      resumedItems,
+		Totals:        resumedTotals,
+		ContextUsed:   ctxUsed,
+		ContextLimit:  ctxLimit,
+	})
+	e.emit(GitStatusEvent{Info: *gitInfo})
+	return nil
 }
 
 // GitInit runs `git init` in the active workspace directory.
