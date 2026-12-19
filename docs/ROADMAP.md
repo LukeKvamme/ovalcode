@@ -4,58 +4,44 @@ This guide gives future developers and AI agents concrete, file-level implementa
 
 ---
 
-## Phase 2: Clone Mode + Automated Git Diff & Merge Review
+## Phase 2: Git Integration, Bundle-Synced Clone Mode & Worktrees
 
-**Goal**: Allow running agents with zero write access to the host working tree or host `.git/` directory. Edits and headless tests run in an isolated sandbox-local Git clone; committed changes are fetched back to the host for explicit user review and merge.
+> **Full Design Specification**: See [`docs/GIT_DESIGN.md`](GIT_DESIGN.md) for the complete architecture, host SSH agent model, `~/.oval/worktrees/<repo>/<branch>` layout, `git bundle` microVM sync protocol, and `approved_tools` trust-boundary rules.
 
-### Step 1 — Implement `CloneStrategy` in `internal/sandbox`
-**Files**: `internal/sandbox/sandbox.go`, `internal/sandbox/clone.go` (new), `internal/sandbox/sdk.go`
+### Phase 2A — Host Git Service, `approved_tools`, & `/git` TUI Drawer (Works in Direct Mode Today)
+**Files**: `internal/git/` (`status.go`, `ops.go`, `worktree.go`, `merge.go`), `internal/config/config.go`, `internal/tools/git_tools.go`, `internal/core/engine.go`, `internal/tui/git_panel.go`, `internal/tui/approval.go`
 
-1. **Check upstream SDK first**: Inspect whether `github.com/docker/sandbox-sdk/go` has added native clone-mode creation (`--clone` + daemon-socket Git remote).
-   - **If native clone exists in SDK**: Wire it directly in `CloneStrategy.CreateOptions`.
-   - **If using SDK v0 (works today)**:
-     1. In `CloneStrategy.CreateOptions(spec)`:
-        - Create an empty host scratch directory `~/.oval/scratch/<display-name>` (`0700`) and pass it as `StorageMount{Role: StorageRoleWorkspace, HostPath: scratchDir}` (satisfies SDK v0's requirement of exactly one writable workspace mount).
-        - Pass the real host repository as `StorageMount{Role: StorageRoleAttachment, HostPath: absRepoDir, ReadOnly: true}`.
-        - Note: remember `StorageRoleAttachment` mount path inside the VM must be discovered in `CloneStrategy.Prepare` (inspect `/run/sandbox/source` or `mount` output inside the VM via `inst.Exec`).
-     2. In `CloneStrategy.Prepare(ctx, inst, spec)`:
-        - Verify `inst.WorkDir()` is not already cloned (`[ -d .git ]`).
-        - Run `git clone <ro-mount-path> .` inside `inst.WorkDir()`.
-        - Configure sandbox-local agent Git identity:
-          `git config user.name "ovalcode"` and `git config user.email "agent@ovalcode.local"`.
-        - Create an ephemeral task branch `git checkout -b oval/task-<shortid>` from the current host `HEAD` commit (record `baseSHA` for diff/bundle export).
-     3. Clean up `~/.oval/scratch/<display-name>` on `Reset` and `Delete`.
-2. **Add `ExportBundle` / `WorkspaceDiff` helper on `sandbox.Instance` (or `CloneBridge`)**:
-   - Inside the VM: run `git status --porcelain` (warn or auto-commit uncommitted clone edits onto the task branch if requested), then run `git bundle create - <baseSHA>..HEAD` piping raw binary bundle bytes directly via `Cmd.Stdout` (`io.Writer`) into a temp `.bundle` file on the host!
-   - Why `git bundle` over `Cmd.Stdout`? Zero open localhost TCP ports (unlike legacy port 9418), 100% authenticated via the local `sandboxd` Unix socket/pipe, and transfers full commit history + binary assets cleanly.
-3. **Security Note**: Document/warn clearly in UI that Clone Mode protects the host repo from **writes**, not **reads** (the RO mount still exposes untracked `.env` files inside the repo directory).
+1. **Expand `internal/git`** (strictly host-side; inherits host `$SSH_AUTH_SOCK` & credential helpers with `GIT_TERMINAL_PROMPT=0` / `BatchMode=yes` to prevent silent hangs):
+   - `Status(ctx, dir)` — branch, upstream, ahead/behind counts, staged/unstaged/untracked/deleted file list, worktree flag.
+   - `Diff(ctx, dir, opts)` — unified diff for unstaged, staged, file-scoped, or ref-range inspection.
+   - Local writes: `Stage`, `Unstage`, `Discard`, `Remove`, `Commit`.
+   - Remote sync: `Fetch(ctx, dir, remote)` (`--prune`), `PullFF(ctx, dir)` (`--ff-only`), `Push(ctx, dir, remote, branch)` (refuses `--force` and arbitrary URLs).
+   - Worktrees (`~/.oval/worktrees/<repo-slug>-<hash>/<branch>`): `WorktreeList`, `WorktreeAdd`, `WorktreeRemove`.
+   - Merge helpers: `FetchBundle`, `CheckMerge` (`git merge-tree --write-tree`), `MergeRef`, `CheckoutBranch`, `DeleteRef`.
+2. **Per-Agent `approved_tools` + Approval Modal**:
+   - Add `ApprovedTools []string` (`json:"approved_tools,omitempty"`) to `config.AgentConfig`.
+   - **Trust Boundary**: Enforce in `internal/config.mergeAgents` / `Load` that repo-local `<workspace>/.oval/agents.json` CANNOT set `approved_tools` (strip + emit security warning). Only global `~/.oval/agents.json` is trusted.
+   - Wire `ApprovalRequestedEvent` + interactive TUI approval modal (`[y] Allow once • [a] Allow for session • [n] Deny`) in `internal/tui` and `ApprovalAllowSession` in `internal/core`.
+   - Register constrained host-mediated Git tools (`git_status`, `git_diff`, `git_stage`, `git_commit`, `git_fetch`, `git_pull`, `git_push`) gated by `approved_tools` / user approval.
+3. **Header Telemetry & `/git` Drawer**:
+   - Upgrade header badge to show `↑ahead ↓behind` and active worktree indicator, refreshed after turns and Git actions.
+   - Ship right-side tabbed `/git` drawer: **`Changes`** (stage/unstage/diff/discard/commit + AI commit message generator), **`Sync`** (`fetch`/`pull --ff-only`/`push` with confirm + recent log), **`Worktrees`** (list/create/switch/merge/remove).
 
-### Step 2 — Expand `internal/git` with Host Fetch, Dry-Run Merge & Apply
-**Files**: `internal/git/merge.go` (new), `internal/git/merge_test.go` (new)
+### Phase 2B — Bundle-Synced Clone Mode & `Review` Tab
+**Files**: `internal/sandbox/clone.go` (new), `internal/sandbox/sandbox.go`, `internal/core/engine.go`, `internal/tui/git_panel.go`
 
-Add host-only harness functions (NEVER register these as agent-callable tools in `internal/tools`!):
-- `FetchBundle(ctx, repoDir, bundlePath, targetRef string) (*FetchSummary, error)` — runs `git fetch <bundlePath> HEAD:<targetRef>` (e.g. `refs/ovalcode/task-<id>`), returning commit list (`git log --oneline <base>..<targetRef>`) and unified diff (`git diff --stat` + `git diff <base>..<targetRef>`).
-- `CheckMerge(ctx, repoDir, baseRef, incomingRef string) (clean bool, conflicts []string, err error)` — runs `git merge-tree --write-tree <baseRef> <incomingRef>` (non-destructive dry-run conflict check; never touches host index or working tree!).
-- `MergeRef(ctx, repoDir, incomingRef string, ffOnly bool) error` — applies fast-forward or standard merge ONLY after explicit user approval.
-- `CheckoutBranch(ctx, repoDir, branchName, incomingRef string) error` — alternative approval option that creates a host branch (`git branch <branchName> <incomingRef>`) without modifying the user's currently checked-out working tree.
-- `DeleteRef(ctx, repoDir, ref string) error` — cleanup on Reject.
+1. **Implement `CloneStrategy` in `internal/sandbox/clone.go`** (avoids broken worktree `.git` pointers, prevents host `.git/hooks` RCE, and prevents leaking untracked `.env` files into the microVM):
+   - Host creates landing worktree `~/.oval/worktrees/<repo>/<branch>` (recording `baseSHA`) and empty scratch dir `~/.oval/scratch/<sandbox-name>` (`0700`) as `StorageRoleWorkspace`.
+   - In `CloneStrategy.Prepare`: host runs `git bundle create - <branch>` (with optional shallow depth for huge repos) streamed over `Cmd.Stdin` into the microVM → `git clone /tmp/seed.bundle . && git checkout -b <branch> && rm /tmp/seed.bundle`, plus sandbox-local `user.name`/`user.email`.
+   - Add `ExportBundle(ctx, baseSHA)` helper: inside VM runs `git bundle create - <baseSHA>..HEAD` piping ONLY new commits via `Cmd.Stdout` to a temp host `.bundle` file.
+   - Clean up `~/.oval/scratch/<sandbox-name>` on `Reset` / `Delete`.
+2. **Wire Clone Review Lifecycle**:
+   - Add `ReviewChanges(ctx)` on `core.Engine`: exports bundle → `git.FetchBundle` → fast-forwards host worktree → `git.CheckMerge` (`git merge-tree`) → emits `ApprovalRequestedEvent{Kind: "clone_merge", Summary, Diff}` → applies `[m] Merge`, `[b] Keep Branch/Worktree`, `[r] Revise`, or `[x] Reject`.
+   - Add **`Review`** tab in `/git` drawer and expose **Direct vs. Clone Mode** in `oval setup` Step 3.
 
-### Step 3 — Wire Clone Review Lifecycle in `internal/core`
-**Files**: `internal/core/engine.go`, `internal/core/events.go`
-
-- Add `ReviewChanges(ctx) error` command on `Engine` (callable via `/review` in TUI or automatically offered at end of Clone Mode turn when commits exist in sandbox):
-  1. Exports bundle from sandbox -> `git.FetchBundle` -> `git.CheckMerge`.
-  2. Emits `ApprovalRequestedEvent{ID, Kind: "clone_merge", Summary, Diff}` and blocks on `e.approvals[id]` (already scaffolded in `Engine.RespondApproval`!).
-  3. On `ApprovalApprove` → `git.MergeRef`; on `ApprovalBranch` (add decision value) → `git.CheckoutBranch`; on `ApprovalReject` → `git.DeleteRef`; on `ApprovalRevise` → keeps sandbox alive and returns control to composer so user can prompt revisions!
-- Update `internal/setup/setup.go` Step 3 to expose the **Direct Mode vs. Clone Mode** toggle once `CloneStrategy` is verified end-to-end.
-
-### Step 4 — Build Interactive Diff & Merge Review Modal in `internal/tui`
-**Files**: `internal/tui/review.go` (new), `internal/tui/model.go`
-
-- Handle `core.ApprovalRequestedEvent` (`Kind == "clone_merge"`) by opening a full-height scrollable diff viewer (colored `+`/`-`/`@@` hunks via Lip Gloss + `viewport.Model`) with clear action footer:
-  `[m] Merge into current branch  •  [b] Save as branch  •  [r] Revise  •  [x] Reject & discard`
-- Invoke `eng.RespondApproval(id, decision)` on keypress.
-- Add `/review` slash command (visible in Clone Mode) and update header badge (`CLONE RO`, already styled in `styles.go`!).
+### Phase 2C — Multi-Agent Worktree Orchestration
+- Add configurable `sandbox.max_concurrent` (default `3`) so parallel microVMs stay within host RAM limits and auto-stop/delete finished task VMs while preserving `~/.oval/worktrees/<repo>/<branch>` until merged/removed.
+- Allow spawning parallel isolated sub-agents targeting distinct worktree branches, reporting live progress into `/git` **`Worktrees`** and **`Review`** tabs.
 
 ---
 

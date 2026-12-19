@@ -8,7 +8,8 @@ A personal, single-binary Go AI coding agent harness with a tiled Bubble Tea ter
 - [`AGENTS.md`](AGENTS.md) — Fast onboarding, build/test commands, non-negotiable security invariants, and package map.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System topology, runtime data flows, Architectural Decision Records (ADRs), and live `sbx` quirks.
 - [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) — Internal Go package APIs, external wire protocols (Docker SBX, OpenAI-compat/OpenRouter, Anthropic, Ollama), and config/JSONL/tool schemas.
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — File-level engineering blueprints for Phase 2 (Clone Mode) and Phase 3 (headless CLI, web/WS daemon, tiered approvals, in-VM worker, MCP).
+- [`docs/GIT_DESIGN.md`](docs/GIT_DESIGN.md) — Local vs. remote Git architecture, host SSH agent bridging, `~/.oval/worktrees/<repo>/<branch>`, bundle-synced Clone Mode, `approved_tools`, and `/git` drawer spec.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — File-level engineering blueprints for Phase 2 (Git, Clone Mode, Worktrees) and Phase 3 (headless CLI, web/WS daemon, tiered approvals, in-VM worker, MCP).
 
 ---
 

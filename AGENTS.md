@@ -5,7 +5,8 @@ Welcome to **`ovalcode`** (installed CLI: `oval` and alias `ov`) — a single-bi
 Read this file first before making changes. Deeper engineering docs live in `docs/`:
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System design, data flows, Architectural Decision Records (ADRs), and live `sbx` quirks.
 - [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) — Complete Go package APIs, external wire protocols (Docker SBX, OpenAI-compat/OpenRouter, Anthropic, Ollama), config/JSONL schemas, and tool schemas.
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Step-by-step engineering blueprints for Phase 2 (Clone Mode + Git review/merge) and Phase 3 (headless CLI, web/WS daemon, tiered approvals, in-VM worker, MCP).
+- [`docs/GIT_DESIGN.md`](docs/GIT_DESIGN.md) — Local vs. remote Git security model, host SSH agent bridging, `~/.oval/worktrees/<repo>/<branch>`, bundle-synced Clone Mode microVMs, per-agent `approved_tools`, and `/git` TUI drawer.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Step-by-step engineering blueprints for Phase 2 (Git, Clone Mode, Worktrees, Multi-Agent) and Phase 3 (headless CLI, web/WS daemon, tiered approvals, in-VM worker, MCP).
 
 ---
 
