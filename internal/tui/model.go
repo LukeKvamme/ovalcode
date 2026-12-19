@@ -1,0 +1,2301 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/textarea"
+	"charm.land/bubbles/v2/textinput"
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+
+	"ovalcode/internal/config"
+	"ovalcode/internal/core"
+	"ovalcode/internal/llm"
+	"ovalcode/internal/sandbox"
+	"ovalcode/internal/session"
+)
+
+// EngineClient is the narrow frontend contract implemented by *core.Engine.
+type EngineClient interface {
+	Events() <-chan core.Event
+	Config() *config.Resolved
+	SendMessage(text string) error
+	CancelTurn()
+	SwitchModel(name string) error
+	SelectModel(profileName, modelID string) error
+	DiscoverAllModels(ctx context.Context) (*core.ModelCatalog, error)
+	SaveDefaultModel() (string, error)
+	SaveDefaultThinking() (string, error)
+	SaveDefaults() (string, error)
+	SetThinking(level string) error
+	Thinking() string
+	SwitchAgent(name string) error
+	ListModels(ctx context.Context) ([]string, []llm.ModelInfo, error)
+	CompactHistory(ctx context.Context) error
+	ResetSandbox(ctx context.Context) error
+	StopSandbox(ctx context.Context) error
+	SandboxStatus(ctx context.Context) (core.SandboxStatusEvent, error)
+	ClearHistory() error
+	SessionInfo() (id, path string, messageCount int)
+	WorkspaceStats() (*session.StatsReport, error)
+	GlobalStats() (*session.StatsReport, error)
+}
+
+type coreEventMsg struct {
+	ev core.Event
+	ok bool
+}
+
+type slashResultMsg struct {
+	output string
+	err    error
+}
+
+type modelCatalogMsg struct {
+	catalog *core.ModelCatalog
+	err     error
+}
+
+type entryKind string
+
+const (
+	entryUser       entryKind = "user"
+	entryThinking   entryKind = "thinking"
+	entryAssistant  entryKind = "assistant"
+	entryTool       entryKind = "tool"
+	entryInfo       entryKind = "info"
+	entryWarning    entryKind = "warning"
+	entryError      entryKind = "error"
+	entryCompaction entryKind = "compaction"
+)
+
+type viewEntry struct {
+	kind      entryKind
+	text      string
+	callID    string
+	toolName  string
+	target    string
+	args      string
+	running   bool
+	isError   bool
+	exitCode  int
+	duration  time.Duration
+	truncated bool
+}
+
+type suggestion struct {
+	label       string
+	description string
+	insertText  string
+	active      bool
+}
+
+var thinkingOptionDescs = map[string]string{
+	config.ThinkingAuto:   "model default",
+	config.ThinkingOff:    "disable reasoning / thinking",
+	config.ThinkingLow:    "light reasoning",
+	config.ThinkingMedium: "balanced reasoning",
+	config.ThinkingHigh:   "deep reasoning",
+	config.ThinkingMax:    "maximum reasoning effort",
+}
+
+var helpTabNames = []string{"Commands", "Keys", "Status", "Stats"}
+
+// App is the Bubble Tea v2 model for oval.
+type App struct {
+	eng   EngineClient
+	theme theme
+
+	width  int
+	height int
+	ready  bool
+
+	viewport   viewport.Model
+	thinkingVP viewport.Model
+	toolsVP    viewport.Model
+	helpVP     viewport.Model
+	composer   textarea.Model
+	spin       spinner.Model
+
+	// Live telemetry mirrored from core events.
+	workspace     string
+	mode          sandbox.Mode
+	branch        string
+	dirtyTree     bool
+	modelProfile  string
+	modelName     string
+	thinkingLevel string
+	agentName     string
+	sandboxStatus   string
+	networkMode     string
+	contextUsed     int
+	contextLimit    int
+	totalInput      int
+	totalOutput     int
+	totalCacheRead  int
+	totalCacheWrite int
+	totalCostUSD    float64
+	lastTTFT        time.Duration
+	lastGenTPS      float64
+	lastPromptTPS   float64
+	usageEst        bool
+
+	turnActive       bool
+	expandTools      bool
+	followBottom     bool
+	followThinking   bool
+	followTools      bool
+	helpOpen         bool
+	helpTab          int
+	showThinkingTile bool
+	showToolsTile    bool
+	focusedTile      string // "", "thinking", "tools"
+	lastCtrlC        time.Time
+
+	modelPickerOpen bool
+	modelLoading    bool
+	modelCatalog    *core.ModelCatalog
+	modelFilter     textinput.Model
+	modelPickerIdx  int
+	modelScrollTop  int
+
+	suggestions      []suggestion
+	suggestIdx       int
+	suggestPicked    bool
+	suggestDismissed bool
+	lastPopupHeight  int
+
+	entries       []viewEntry
+	toolIdxByID   map[string]int
+	inputHistory  []string
+	historyCursor int
+}
+
+// NewApp creates a new Bubble Tea model bound to eng.
+func NewApp(eng EngineClient) *App {
+	ta := textarea.New()
+	ta.Placeholder = "Ask oval anything, or type /help..."
+	ta.ShowLineNumbers = false
+	ta.CharLimit = 0
+	ta.SetHeight(3)
+	ta.Focus()
+
+	vp := viewport.New()
+	vp.SoftWrap = true
+	vp.MouseWheelEnabled = true
+
+	thinkVP := viewport.New()
+	thinkVP.SoftWrap = true
+	thinkVP.MouseWheelEnabled = true
+
+	toolVP := viewport.New()
+	toolVP.SoftWrap = true
+	toolVP.MouseWheelEnabled = true
+
+	helpVP := viewport.New()
+	helpVP.SoftWrap = true
+	helpVP.MouseWheelEnabled = true
+
+	mf := textinput.New()
+	mf.Placeholder = "Filter provider or model..."
+	mf.SetWidth(36)
+
+	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
+	sp.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("#7aa2f7"))
+
+	return &App{
+		eng:           eng,
+		theme:         defaultTheme(),
+		viewport:      vp,
+		thinkingVP:    thinkVP,
+		toolsVP:       toolVP,
+		helpVP:        helpVP,
+		modelFilter:   mf,
+		composer:      ta,
+		spin:          sp,
+		mode:          sandbox.ModeDirect,
+		thinkingLevel: config.ThinkingAuto,
+		sandboxStatus: "starting",
+		networkMode:   "deny_all",
+		expandTools:    false,
+		followBottom:   true,
+		followThinking: true,
+		followTools:    true,
+		toolIdxByID:    make(map[string]int),
+	}
+}
+
+// Run starts the Bubble Tea program and blocks until the user exits.
+func Run(eng EngineClient) error {
+	app := NewApp(eng)
+	prog := tea.NewProgram(app)
+	_, err := prog.Run()
+	return err
+}
+
+func (a *App) Init() tea.Cmd {
+	return tea.Batch(
+		waitForCoreEvent(a.eng.Events()),
+		a.spin.Tick,
+	)
+}
+
+func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmds []tea.Cmd
+
+	switch m := msg.(type) {
+	case tea.WindowSizeMsg:
+		a.width = m.Width
+		a.height = m.Height
+		a.ready = true
+		a.layout()
+		a.refreshViewport()
+		return a, nil
+
+	case spinner.TickMsg:
+		// Only animate the spinner in the 1-line footer; never rebuild viewport content on ticks.
+		var cmd tea.Cmd
+		a.spin, cmd = a.spin.Update(m)
+		return a, cmd
+
+	case coreEventMsg:
+		if !m.ok {
+			return a, nil
+		}
+		a.handleCoreEvent(m.ev)
+		a.refreshViewport()
+		return a, waitForCoreEvent(a.eng.Events())
+
+	case slashResultMsg:
+		if m.err != nil {
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: m.err.Error()})
+		} else if m.output != "" {
+			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: m.output})
+		}
+		a.refreshViewport()
+		return a, nil
+
+	case modelCatalogMsg:
+		a.modelLoading = false
+		if m.err != nil {
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Model discovery error: " + m.err.Error()})
+			a.refreshViewport()
+			return a, nil
+		}
+		if m.catalog != nil {
+			a.modelCatalog = m.catalog
+			a.clampModelPickerCursor()
+		}
+		return a, nil
+
+	case tea.MouseWheelMsg:
+		return a.handleMouseWheel(m)
+
+	case tea.MouseClickMsg:
+		a.handleMouseClick(m)
+		return a, nil
+
+	case tea.KeyPressMsg:
+		key := m.String()
+
+		// When the right-side interactive Model Picker is open, route keys directly to it.
+		if a.modelPickerOpen {
+			return a.updateModelPickerKey(m)
+		}
+
+		// F2 cycles keyboard scroll focus between Composer -> Thinking -> Tools -> Composer.
+		if key == "f2" {
+			a.cycleTileFocus()
+			return a, nil
+		}
+
+		// Alt+Up / Alt+Down / Alt+PgUp / Alt+PgDn scroll the active side tile without leaving the composer.
+		if a.rightRailWidth() > 0 && !a.helpOpen && (a.showThinkingTile || a.showToolsTile) {
+			switch key {
+			case "alt+up", "alt+down", "alt+pgup", "alt+pgdown":
+				target := a.focusedTile
+				if target == "" {
+					if a.showThinkingTile {
+						target = "thinking"
+					} else {
+						target = "tools"
+					}
+				}
+				a.scrollSideTile(target, strings.TrimPrefix(key, "alt+"))
+				return a, nil
+			}
+		}
+
+		// When a side tile (Thinking or Tools) has keyboard focus, route navigation keys directly to it.
+		if a.focusedTile != "" {
+			if a.handleFocusedTileKey(key) {
+				return a, nil
+			}
+		}
+
+		// When the inline slash-command picker is open, handle Esc, Tab, Up/Down, and Enter cleanly.
+		if len(a.suggestions) > 0 {
+			switch key {
+			case "esc":
+				a.suggestDismissed = true
+				a.syncSuggestions()
+				return a, nil
+			case "down", "ctrl+n":
+				if !a.suggestPicked {
+					a.suggestPicked = true
+					a.suggestIdx = 0
+				} else {
+					a.suggestIdx = (a.suggestIdx + 1) % len(a.suggestions)
+				}
+				return a, nil
+			case "up", "ctrl+p":
+				if !a.suggestPicked {
+					a.suggestPicked = true
+					a.suggestIdx = len(a.suggestions) - 1
+				} else {
+					a.suggestIdx = (a.suggestIdx - 1 + len(a.suggestions)) % len(a.suggestions)
+				}
+				return a, nil
+			case "tab":
+				idx := a.suggestIdx
+				if idx < 0 || idx >= len(a.suggestions) {
+					idx = 0
+				}
+				a.composer.SetValue(a.suggestions[idx].insertText)
+				a.composer.MoveToEnd()
+				a.suggestPicked = false
+				a.suggestDismissed = false
+				a.syncSuggestions()
+				return a, nil
+			case "enter":
+				if a.suggestPicked && a.suggestIdx >= 0 && a.suggestIdx < len(a.suggestions) {
+					chosen := strings.TrimSpace(a.suggestions[a.suggestIdx].insertText)
+					a.composer.Reset()
+					a.inputHistory = append(a.inputHistory, chosen)
+					a.historyCursor = len(a.inputHistory)
+					a.suggestPicked = false
+					a.suggestDismissed = false
+					a.syncSuggestions()
+					cmd := a.handleSlashCommand(chosen)
+					a.refreshViewport()
+					return a, cmd
+				}
+			}
+		}
+
+		// When the right-side help drawer is open, Tab/Shift+Tab/←/→ switch tabs and Esc closes it.
+		if a.helpOpen {
+			switch key {
+			case "esc":
+				a.helpOpen = false
+				a.layout()
+				a.refreshViewport()
+				return a, nil
+			case "tab", "right":
+				if key == "tab" || strings.TrimSpace(a.composer.Value()) == "" {
+					a.helpTab = (a.helpTab + 1) % len(helpTabNames)
+					a.helpVP.GotoTop()
+					a.refreshHelpContent()
+					return a, nil
+				}
+			case "shift+tab", "left":
+				if key == "shift+tab" || strings.TrimSpace(a.composer.Value()) == "" {
+					a.helpTab = (a.helpTab - 1 + len(helpTabNames)) % len(helpTabNames)
+					a.helpVP.GotoTop()
+					a.refreshHelpContent()
+					return a, nil
+				}
+			case "down":
+				if strings.TrimSpace(a.composer.Value()) == "" && len(a.inputHistory) == 0 {
+					a.helpVP.ScrollDown(1)
+					return a, nil
+				}
+			case "up":
+				if strings.TrimSpace(a.composer.Value()) == "" && len(a.inputHistory) == 0 {
+					a.helpVP.ScrollUp(1)
+					return a, nil
+				}
+			}
+		}
+
+		switch key {
+		case "ctrl+c":
+			if a.turnActive {
+				a.eng.CancelTurn()
+				a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Cancelling active turn..."})
+				a.refreshViewport()
+				return a, nil
+			}
+			if strings.TrimSpace(a.composer.Value()) != "" {
+				a.composer.Reset()
+				return a, nil
+			}
+			now := time.Now()
+			if now.Sub(a.lastCtrlC) < 2*time.Second {
+				return a, tea.Quit
+			}
+			a.lastCtrlC = now
+			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Press Ctrl+C again (or /quit) to exit."})
+			a.refreshViewport()
+			return a, nil
+
+		case "ctrl+o":
+			a.expandTools = !a.expandTools
+			a.refreshViewport()
+			return a, nil
+
+		case "pgup":
+			a.viewport.PageUp()
+			a.followBottom = a.viewport.AtBottom()
+			return a, nil
+
+		case "pgdown":
+			a.viewport.PageDown()
+			a.followBottom = a.viewport.AtBottom()
+			return a, nil
+
+		case "shift+enter", "alt+enter", "ctrl+j":
+			a.composer.InsertRune('\n')
+			return a, nil
+
+		case "enter":
+			text := strings.TrimSpace(a.composer.Value())
+			if text == "" {
+				return a, nil
+			}
+			a.composer.Reset()
+			a.suggestPicked = false
+			a.suggestDismissed = false
+			a.syncSuggestions()
+			a.inputHistory = append(a.inputHistory, text)
+			a.historyCursor = len(a.inputHistory)
+
+			if strings.HasPrefix(text, "/") {
+				cmd := a.handleSlashCommand(text)
+				a.refreshViewport()
+				return a, cmd
+			}
+
+			a.followBottom = true
+			a.entries = append(a.entries, viewEntry{kind: entryUser, text: text})
+			if err := a.eng.SendMessage(text); err != nil {
+				a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			}
+			a.refreshViewport()
+			return a, nil
+
+		case "up":
+			if a.composer.Line() == 0 && len(a.inputHistory) > 0 && a.historyCursor > 0 {
+				a.historyCursor--
+				a.composer.SetValue(a.inputHistory[a.historyCursor])
+				a.composer.MoveToEnd()
+				return a, nil
+			}
+
+		case "down":
+			if a.composer.Line() == a.composer.LineCount()-1 && len(a.inputHistory) > 0 && a.historyCursor < len(a.inputHistory) {
+				a.historyCursor++
+				if a.historyCursor == len(a.inputHistory) {
+					a.composer.Reset()
+				} else {
+					a.composer.SetValue(a.inputHistory[a.historyCursor])
+					a.composer.MoveToEnd()
+				}
+				return a, nil
+			}
+		}
+	}
+
+	if a.modelPickerOpen {
+		var mfCmd tea.Cmd
+		a.modelFilter, mfCmd = a.modelFilter.Update(msg)
+		return a, mfCmd
+	}
+
+	var taCmd tea.Cmd
+	prevInput := a.composer.Value()
+	a.composer, taCmd = a.composer.Update(msg)
+	if a.composer.Value() != prevInput {
+		a.suggestDismissed = false
+		a.suggestPicked = false
+		a.syncSuggestions()
+	}
+	if taCmd != nil {
+		cmds = append(cmds, taCmd)
+	}
+	return a, tea.Batch(cmds...)
+}
+
+func (a *App) View() tea.View {
+	var content string
+	if !a.ready {
+		content = "Initializing oval..."
+	} else {
+		header := a.renderHeader()
+		body := a.viewport.View()
+		if railW := a.rightRailWidth(); railW >= 26 {
+			rail := a.renderRightRail(railW, a.viewport.Height())
+			body = lipgloss.JoinHorizontal(lipgloss.Top, body, rail)
+		}
+		composerStyle := a.theme.composerFocus
+		if a.focusedTile != "" || a.modelPickerOpen {
+			composerStyle = a.theme.composerBox
+		}
+		composer := composerStyle.Width(max(10, a.width-2)).Render(a.composer.View())
+		footer := a.renderFooter()
+		parts := []string{header, body}
+		if len(a.suggestions) > 0 {
+			parts = append(parts, a.renderSuggestionsPopup())
+		}
+		parts = append(parts, composer, footer)
+		content = lipgloss.JoinVertical(lipgloss.Left, parts...)
+	}
+
+	v := tea.NewView(content)
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
+	v.WindowTitle = "oval"
+	return v
+}
+
+func (a *App) rightRailWidth() int {
+	if (!a.helpOpen && !a.modelPickerOpen && !a.showThinkingTile && !a.showToolsTile) || a.width < 68 {
+		return 0
+	}
+	// Give the right rail generous width (~44%, up to 72 cols) so Thinking prose & tool logs read cleanly.
+	w := min(72, max(40, a.width*44/100))
+	minMain := 36
+	if a.width < 84 {
+		minMain = 30
+	}
+	if a.width-w < minMain {
+		w = a.width - minMain
+	}
+	if w < 26 {
+		return 0
+	}
+	return w
+}
+
+func (a *App) popupHeight() int {
+	if len(a.suggestions) == 0 {
+		return 0
+	}
+	// Border top+bottom (2) + header hint line (1) + up to 6 option rows.
+	return 3 + min(len(a.suggestions), 6)
+}
+
+func (a *App) layout() {
+	if a.width <= 0 || a.height <= 0 {
+		return
+	}
+	headerH := 1
+	popupH := a.popupHeight()
+	composerH := 5 // 3 inner rows + top/bottom border
+	footerH := 1
+	vpHeight := max(4, a.height-headerH-popupH-composerH-footerH)
+
+	railW := a.rightRailWidth()
+	mainW := max(20, a.width-railW)
+
+	a.viewport.SetWidth(mainW)
+	a.viewport.SetHeight(vpHeight)
+
+	if railW > 0 {
+		innerW := max(12, railW-4)
+		a.helpVP.SetWidth(innerW)
+		a.helpVP.SetHeight(max(1, vpHeight-5))
+		a.modelFilter.SetWidth(max(12, innerW-10))
+		if a.showThinkingTile && a.showToolsTile {
+			topH := vpHeight / 2
+			botH := vpHeight - topH
+			a.thinkingVP.SetWidth(innerW)
+			a.thinkingVP.SetHeight(max(1, topH-3))
+			a.toolsVP.SetWidth(innerW)
+			a.toolsVP.SetHeight(max(1, botH-3))
+		} else {
+			a.thinkingVP.SetWidth(innerW)
+			a.thinkingVP.SetHeight(max(1, vpHeight-3))
+			a.toolsVP.SetWidth(innerW)
+			a.toolsVP.SetHeight(max(1, vpHeight-3))
+		}
+	}
+
+	a.composer.SetWidth(max(10, a.width-6))
+	a.composer.SetHeight(3)
+	a.lastPopupHeight = popupH
+}
+
+func (a *App) syncSuggestions() {
+	a.suggestions = a.computeSuggestions()
+	if a.suggestIdx >= len(a.suggestions) {
+		a.suggestIdx = 0
+	}
+	if a.popupHeight() != a.lastPopupHeight {
+		a.layout()
+		a.refreshViewport()
+	}
+}
+
+func (a *App) computeSuggestions() []suggestion {
+	if a.suggestDismissed {
+		return nil
+	}
+	val := a.composer.Value()
+	if !strings.HasPrefix(val, "/") || strings.Contains(val, "\n") {
+		return nil
+	}
+
+	lower := strings.ToLower(val)
+
+	// /thinking or /effort -> show thinking/effort levels immediately!
+	for _, prefix := range []string{"/thinking", "/effort"} {
+		if lower == prefix || strings.HasPrefix(lower, prefix+" ") {
+			argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, prefix))
+			var out []suggestion
+			for _, lvl := range config.ThinkingLevels {
+				if argPrefix == "" || strings.HasPrefix(lvl, argPrefix) {
+					out = append(out, suggestion{
+						label:       lvl,
+						description: thinkingOptionDescs[lvl],
+						insertText:  prefix + " " + lvl,
+						active:      lvl == a.thinkingLevel,
+					})
+				}
+			}
+			return out
+		}
+	}
+
+	// /show-thinking and /show-tools -> show on / off toggles
+	for _, item := range []struct {
+		prefix string
+		active bool
+		onDesc string
+		offDesc string
+	}{
+		{"/show-thinking", a.showThinkingTile, "stream live reasoning in right-side tile", "hide right-side thinking tile"},
+		{"/show-tools", a.showToolsTile, "stream live tool output in right-side tile", "hide right-side tools tile"},
+	} {
+		if lower == item.prefix || strings.HasPrefix(lower, item.prefix+" ") {
+			argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, item.prefix))
+			opts := []struct {
+				val  string
+				desc string
+				on   bool
+			}{
+				{"on", item.onDesc, item.active},
+				{"off", item.offDesc, !item.active},
+			}
+			var out []suggestion
+			for _, o := range opts {
+				if argPrefix == "" || strings.HasPrefix(o.val, argPrefix) {
+					out = append(out, suggestion{
+						label:       o.val,
+						description: o.desc,
+						insertText:  item.prefix + " " + o.val,
+						active:      o.on,
+					})
+				}
+			}
+			return out
+		}
+	}
+
+	// /default -> show what can be saved as default
+	if lower == "/default" || strings.HasPrefix(lower, "/default ") {
+		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/default"))
+		subs := []struct{ name, desc string }{
+			{"all", "save both active model & effort as default"},
+			{"model", "save active model as default in settings.json"},
+			{"effort", "save active thinking/effort as default"},
+			{"thinking", "alias for effort"},
+		}
+		var out []suggestion
+		for _, s := range subs {
+			if argPrefix == "" || strings.HasPrefix(s.name, argPrefix) {
+				out = append(out, suggestion{
+					label:       s.name,
+					description: s.desc,
+					insertText:  "/default " + s.name,
+				})
+			}
+		}
+		return out
+	}
+
+	// /sandbox -> show subcommands
+	if lower == "/sandbox" || strings.HasPrefix(lower, "/sandbox ") {
+		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/sandbox"))
+		subs := []struct{ name, desc string }{
+			{"status", "inspect running workspace microVM"},
+			{"reset", "delete & recreate clean sandbox"},
+			{"stop", "stop microVM (keeps files & caches)"},
+		}
+		var out []suggestion
+		for _, s := range subs {
+			if argPrefix == "" || strings.HasPrefix(s.name, argPrefix) {
+				out = append(out, suggestion{
+					label:       s.name,
+					description: s.desc,
+					insertText:  "/sandbox " + s.name,
+				})
+			}
+		}
+		return out
+	}
+
+	// /model -> show configured model profiles
+	if lower == "/model" || strings.HasPrefix(lower, "/model ") {
+		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/model"))
+		if cfg := a.eng.Config(); cfg != nil {
+			var out []suggestion
+			for _, name := range cfg.ModelNames() {
+				if argPrefix == "" || strings.Contains(strings.ToLower(name), argPrefix) {
+					prof, _ := cfg.Model(name)
+					out = append(out, suggestion{
+						label:       name,
+						description: prof.Model + " (" + prof.Dialect + ")",
+						insertText:  "/model " + name,
+						active:      name == a.modelProfile,
+					})
+				}
+			}
+			return out
+		}
+	}
+
+	// /agent -> show configured agent personas
+	if lower == "/agent" || strings.HasPrefix(lower, "/agent ") {
+		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/agent"))
+		if cfg := a.eng.Config(); cfg != nil {
+			var out []suggestion
+			for _, name := range cfg.AgentNames() {
+				if argPrefix == "" || strings.Contains(strings.ToLower(name), argPrefix) {
+					ag, _ := cfg.Agent(name)
+					out = append(out, suggestion{
+						label:       name,
+						description: ag.Description,
+						insertText:  "/agent " + name,
+						active:      name == a.agentName,
+					})
+				}
+			}
+			return out
+		}
+	}
+
+	return nil
+}
+
+func (a *App) renderSuggestionsPopup() string {
+	var lines []string
+	lines = append(lines, a.theme.metaMuted.Render("Options  (↑/↓ pick • Tab fill • Enter apply • Esc close)"))
+	shown := min(len(a.suggestions), 6)
+	for i := 0; i < shown; i++ {
+		s := a.suggestions[i]
+		marker := "  "
+		if s.active {
+			marker = a.theme.suggestActive.Render("● ")
+		}
+		cursor := "  "
+		lbl := a.theme.suggestItem.Render(fmt.Sprintf("%-12s", s.label))
+		if a.suggestPicked && i == a.suggestIdx {
+			cursor = a.theme.suggestSel.Render("▸ ")
+			lbl = a.theme.suggestSel.Render(fmt.Sprintf("%-12s", s.label))
+		}
+		lines = append(lines, cursor+marker+lbl+" "+a.theme.metaMuted.Render(s.description))
+	}
+	w := max(10, a.width-2)
+	return a.theme.suggestBox.Width(w).Render(strings.Join(lines, "\n"))
+}
+
+func (a *App) handleCoreEvent(ev core.Event) {
+	switch e := ev.(type) {
+	case core.SessionReadyEvent:
+		a.workspace = e.Workspace
+		a.mode = e.Mode
+		a.branch = e.Branch
+		a.dirtyTree = e.DirtyTree
+		a.modelProfile = e.ModelProfile
+		a.modelName = e.ModelName
+		if e.Thinking != "" {
+			a.thinkingLevel = e.Thinking
+		}
+		a.agentName = e.AgentName
+		a.sandboxStatus = e.SandboxStatus
+		a.networkMode = e.NetworkMode
+		a.contextLimit = e.ContextLimit
+		if len(e.ResumedMessages) > 0 {
+			a.entries = append(a.entries, viewEntry{
+				kind: entryInfo,
+				text: fmt.Sprintf("Resumed session %s (%d restored entries)", e.SessionID, len(e.ResumedMessages)),
+			})
+			for _, item := range e.ResumedMessages {
+				switch item.Kind {
+				case "user":
+					a.entries = append(a.entries, viewEntry{kind: entryUser, text: item.Text})
+				case "thinking":
+					a.entries = append(a.entries, viewEntry{kind: entryThinking, text: item.Text})
+				case "assistant":
+					a.entries = append(a.entries, viewEntry{kind: entryAssistant, text: item.Text})
+				case "compaction":
+					a.entries = append(a.entries, viewEntry{kind: entryCompaction, text: item.Text})
+				case "tool":
+					a.entries = append(a.entries, viewEntry{
+						kind:      entryTool,
+						toolName:  item.ToolName,
+						target:    item.Target,
+						text:      item.Text,
+						isError:   item.IsError,
+						duration:  item.Duration,
+						truncated: item.Truncated,
+					})
+				}
+			}
+		} else {
+			a.entries = append(a.entries, viewEntry{
+				kind: entryInfo,
+				text: fmt.Sprintf("Session %s ready in %s (%s). Type /help for the side guide.", e.SessionID, filepath.Base(e.Workspace), e.Mode),
+			})
+		}
+
+	case core.SandboxStatusEvent:
+		if e.State != "" {
+			a.sandboxStatus = e.State
+		}
+		if e.NetworkMode != "" {
+			a.networkMode = e.NetworkMode
+		}
+		if e.Message != "" {
+			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: e.Message})
+		}
+
+	case core.TurnStartedEvent:
+		a.turnActive = true
+
+	case core.ThinkingDeltaEvent:
+		if len(a.entries) > 0 && a.entries[len(a.entries)-1].kind == entryThinking {
+			a.entries[len(a.entries)-1].text += e.Text
+		} else {
+			a.entries = append(a.entries, viewEntry{kind: entryThinking, text: e.Text})
+		}
+
+	case core.TextDeltaEvent:
+		if len(a.entries) > 0 && a.entries[len(a.entries)-1].kind == entryAssistant {
+			a.entries[len(a.entries)-1].text += e.Text
+		} else {
+			a.entries = append(a.entries, viewEntry{kind: entryAssistant, text: e.Text})
+		}
+
+	case core.ToolCallStartedEvent:
+		idx := len(a.entries)
+		a.entries = append(a.entries, viewEntry{
+			kind:     entryTool,
+			callID:   e.CallID,
+			toolName: e.Name,
+			target:   string(e.Target),
+			args:     e.ArgsPreview,
+			running:  true,
+		})
+		a.toolIdxByID[e.CallID] = idx
+
+	case core.ToolOutputChunkEvent:
+		if idx, ok := a.toolIdxByID[e.CallID]; ok && idx < len(a.entries) {
+			a.entries[idx].text += e.Data
+		}
+
+	case core.ToolCallFinishedEvent:
+		if idx, ok := a.toolIdxByID[e.CallID]; ok && idx < len(a.entries) {
+			ent := &a.entries[idx]
+			ent.running = false
+			ent.isError = e.IsError
+			ent.exitCode = e.ExitCode
+			ent.duration = e.Duration
+			ent.truncated = e.Truncated
+			if strings.TrimSpace(ent.text) == "" && e.Summary != "" {
+				ent.text = e.Summary
+			}
+		}
+
+	case core.UsageUpdatedEvent:
+		a.contextUsed = e.ContextUsed
+		if e.ContextLimit > 0 {
+			a.contextLimit = e.ContextLimit
+		}
+		if e.TotalInputTokens > 0 || e.TotalOutputTokens > 0 || (e.ContextUsed == 0 && e.PromptTokens == 0) {
+			a.totalInput = e.TotalInputTokens
+			a.totalOutput = e.TotalOutputTokens
+			a.totalCacheRead = e.TotalCacheRead
+			a.totalCacheWrite = e.TotalCacheWrite
+			a.totalCostUSD = e.TotalCostUSD
+		}
+		if e.TTFT > 0 {
+			a.lastTTFT = e.TTFT
+		}
+		if e.GenTPS > 0 {
+			a.lastGenTPS = e.GenTPS
+		}
+		if e.PromptTPS > 0 {
+			a.lastPromptTPS = e.PromptTPS
+		}
+		a.usageEst = e.Estimated
+
+	case core.ModelSwitchedEvent:
+		a.modelProfile = e.ProfileName
+		a.modelName = e.ModelName
+		if e.Thinking != "" {
+			a.thinkingLevel = e.Thinking
+		}
+		a.contextLimit = e.ContextLimit
+		a.entries = append(a.entries, viewEntry{
+			kind: entryInfo,
+			text: fmt.Sprintf("Switched model to %s (%s / %s, effort: %s)", e.ProfileName, e.Dialect, e.ModelName, a.thinkingLevel),
+		})
+
+	case core.ThinkingChangedEvent:
+		a.thinkingLevel = e.Level
+		a.entries = append(a.entries, viewEntry{
+			kind: entryInfo,
+			text: fmt.Sprintf("Thinking / effort set to %s", e.Level),
+		})
+
+	case core.AgentSwitchedEvent:
+		a.agentName = e.AgentName
+		msg := fmt.Sprintf("Switched agent to %s", e.AgentName)
+		if e.Description != "" {
+			msg += " — " + e.Description
+		}
+		a.entries = append(a.entries, viewEntry{kind: entryInfo, text: msg})
+
+	case core.CompactionEvent:
+		a.entries = append(a.entries, viewEntry{
+			kind: entryCompaction,
+			text: fmt.Sprintf("Compacted %d earlier messages:\n%s", e.DroppedCount, e.Summary),
+		})
+
+	case core.InfoEvent:
+		a.entries = append(a.entries, viewEntry{kind: entryInfo, text: e.Message})
+
+	case core.WarningEvent:
+		a.entries = append(a.entries, viewEntry{kind: entryWarning, text: e.Message})
+
+	case core.ErrorEvent:
+		a.entries = append(a.entries, viewEntry{kind: entryError, text: e.Message})
+
+	case core.TurnFinishedEvent:
+		a.turnActive = false
+	}
+}
+
+func (a *App) handleSlashCommand(raw string) tea.Cmd {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return nil
+	}
+	cmd := strings.ToLower(fields[0])
+	arg := strings.TrimSpace(strings.TrimPrefix(raw, fields[0]))
+
+	switch cmd {
+	case "/quit", "/exit":
+		return tea.Quit
+
+	case "/help":
+		if a.helpOpen && a.helpTab == 0 {
+			a.helpOpen = false
+		} else {
+			a.helpOpen = true
+			a.helpTab = 0
+			a.closeModelPicker()
+		}
+		a.layout()
+		if a.helpOpen {
+			a.helpVP.GotoTop()
+			a.refreshHelpContent()
+		}
+		return nil
+
+	case "/stats":
+		if a.helpOpen && a.helpTab == 3 {
+			a.helpOpen = false
+		} else {
+			a.helpOpen = true
+			a.helpTab = 3
+			a.closeModelPicker()
+		}
+		a.layout()
+		if a.helpOpen {
+			a.helpVP.GotoTop()
+			a.refreshHelpContent()
+		}
+		return nil
+
+	case "/show-thinking":
+		next, err := parseToggleArg(arg, a.showThinkingTile)
+		if err != nil {
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Usage: /show-thinking [on|off]"})
+			return nil
+		}
+		a.showThinkingTile = next
+		if next {
+			a.helpOpen = false
+			a.closeModelPicker()
+			a.followThinking = true
+		} else if a.focusedTile == "thinking" {
+			a.setTileFocus("")
+		}
+		a.layout()
+		return nil
+
+	case "/show-tools":
+		next, err := parseToggleArg(arg, a.showToolsTile)
+		if err != nil {
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Usage: /show-tools [on|off]"})
+			return nil
+		}
+		a.showToolsTile = next
+		if next {
+			a.helpOpen = false
+			a.closeModelPicker()
+			a.followTools = true
+		} else if a.focusedTile == "tools" {
+			a.setTileFocus("")
+		}
+		a.layout()
+		return nil
+
+	case "/thinking", "/effort":
+		if arg == "" {
+			a.entries = append(a.entries, viewEntry{
+				kind: entryInfo,
+				text: fmt.Sprintf("Current thinking/effort: %s\nUsage: /thinking <level> or /effort <level>\nLevels: %s\n(Use /default effort to save as default)",
+					a.thinkingLevel, strings.Join(config.ThinkingLevels, ", ")),
+			})
+			return nil
+		}
+		if err := a.eng.SetThinking(arg); err != nil {
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+		}
+		return nil
+
+	case "/default":
+		sub := strings.ToLower(strings.TrimSpace(arg))
+		switch sub {
+		case "", "all":
+			if _, err := a.eng.SaveDefaults(); err != nil {
+				a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			}
+		case "model":
+			if _, err := a.eng.SaveDefaultModel(); err != nil {
+				a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			}
+		case "thinking", "effort":
+			if _, err := a.eng.SaveDefaultThinking(); err != nil {
+				a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			}
+		default:
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Usage: /default [all|model|effort|thinking]"})
+		}
+		return nil
+
+	case "/model":
+		if arg == "" {
+			return a.openModelPicker()
+		}
+		if strings.EqualFold(arg, "default") || strings.EqualFold(arg, "set-default") {
+			if _, err := a.eng.SaveDefaultModel(); err != nil {
+				a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			}
+			return nil
+		}
+		if err := a.eng.SwitchModel(arg); err != nil {
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+		}
+		return nil
+
+	case "/agent":
+		if arg == "" {
+			cfg := a.eng.Config()
+			names := cfg.AgentNames()
+			var lines []string
+			lines = append(lines, fmt.Sprintf("Active agent: %s", a.agentName))
+			for _, n := range names {
+				ag, _ := cfg.Agent(n)
+				line := "  - " + n
+				if ag.Description != "" {
+					line += ": " + ag.Description
+				}
+				lines = append(lines, line)
+			}
+			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: strings.Join(lines, "\n")})
+			return nil
+		}
+		if err := a.eng.SwitchAgent(arg); err != nil {
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+		}
+		return nil
+
+	case "/sandbox":
+		sub := strings.ToLower(strings.TrimSpace(arg))
+		switch sub {
+		case "", "status":
+			return func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				st, err := a.eng.SandboxStatus(ctx)
+				if err != nil {
+					return slashResultMsg{err: err}
+				}
+				return slashResultMsg{
+					output: fmt.Sprintf("Sandbox: %s (id=%s, state=%s, mode=%s, network=%s)",
+						st.DisplayName, st.SandboxID, st.State, a.mode, st.NetworkMode),
+				}
+			}
+		case "reset":
+			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Resetting workspace sandbox..."})
+			return func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancel()
+				if err := a.eng.ResetSandbox(ctx); err != nil {
+					return slashResultMsg{err: err}
+				}
+				return slashResultMsg{}
+			}
+		case "stop":
+			return func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				if err := a.eng.StopSandbox(ctx); err != nil {
+					return slashResultMsg{err: err}
+				}
+				return slashResultMsg{}
+			}
+		default:
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Usage: /sandbox [status|reset|stop]"})
+			return nil
+		}
+
+	case "/compact":
+		a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Compacting conversation history..."})
+		return func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			if err := a.eng.CompactHistory(ctx); err != nil {
+				return slashResultMsg{err: err}
+			}
+			return slashResultMsg{}
+		}
+
+	case "/session":
+		id, path, count := a.eng.SessionInfo()
+		a.entries = append(a.entries, viewEntry{
+			kind: entryInfo,
+			text: fmt.Sprintf("Session ID: %s\nTranscript: %s\nActive messages: %d", id, path, count),
+		})
+		return nil
+
+	case "/clear":
+		if err := a.eng.ClearHistory(); err != nil {
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			return nil
+		}
+		a.entries = nil
+		a.toolIdxByID = make(map[string]int)
+		return nil
+
+	default:
+		a.entries = append(a.entries, viewEntry{
+			kind: entryError,
+			text: fmt.Sprintf("Unknown command %q. Type /help for the side guide.", cmd),
+		})
+		return nil
+	}
+}
+
+func (a *App) renderHeader() string {
+	brand := a.theme.brand.Render("oval")
+
+	var modeBadge string
+	if a.mode == sandbox.ModeClone {
+		modeBadge = a.theme.modeCloneBadge.Render("CLONE RO")
+	} else {
+		modeBadge = a.theme.modeDirectBadge.Render("DIRECT RW")
+	}
+
+	branchText := "no-git"
+	if a.branch != "" {
+		branchText = a.branch
+		if a.dirtyTree {
+			branchText += "*"
+		}
+	}
+	branchPart := a.theme.metaMuted.Render("git:" + truncatePlain(branchText, 16))
+
+	sbxStyle := a.theme.statusRunning
+	dot := "●"
+	if a.sandboxStatus != "running" {
+		sbxStyle = a.theme.statusStopped
+		dot = "○"
+	}
+	sbxPart := sbxStyle.Render(fmt.Sprintf("SBX:%s %s", dot, a.sandboxStatus))
+
+	modelDisplay := a.modelName
+	if modelDisplay == "" {
+		modelDisplay = a.modelProfile
+	}
+	modelPart := a.theme.modelPill.Render(truncatePlain(modelDisplay, 32))
+
+	effortVal := a.thinkingLevel
+	if effortVal == "" {
+		effortVal = config.ThinkingAuto
+	}
+	effortPart := a.theme.effortPill.Render("effort:" + effortVal)
+
+	sep := a.theme.metaMuted.Render(" │ ")
+	parts := []string{brand, modeBadge, branchPart, sbxPart, modelPart + " " + effortPart}
+	line := strings.Join(parts, sep)
+	return a.theme.headerBar.Width(a.width).MaxWidth(a.width).MaxHeight(1).Render(line)
+}
+
+func (a *App) renderFooter() string {
+	var segs []string
+
+	// 1. Cumulative session tokens + cache hit % + API cost ($)
+	prefix := ""
+	if a.usageEst {
+		prefix = "~"
+	}
+	inOut := fmt.Sprintf("↑%s%s ↓%s", prefix, formatK(a.totalInput), formatK(a.totalOutput))
+	if a.totalCacheRead > 0 && a.totalInput > 0 {
+		cachePct := (a.totalCacheRead * 100) / a.totalInput
+		inOut += fmt.Sprintf(" R%d%%", cachePct)
+	}
+	if a.totalCostUSD > 0 {
+		inOut += " " + formatCostUSD(a.totalCostUSD)
+	}
+	segs = append(segs, inOut)
+
+	// 2. Context window usage (% / limit)
+	if a.contextLimit > 0 {
+		pct := (a.contextUsed * 100) / a.contextLimit
+		segs = append(segs, fmt.Sprintf("%s/%s (%d%%)", formatK(a.contextUsed), formatCtxBadge(a.contextLimit), pct))
+	} else if a.contextUsed > 0 {
+		segs = append(segs, fmt.Sprintf("ctx:%s", formatK(a.contextUsed)))
+	}
+
+	// 3. Speed telemetry (TTFT & generation tok/s)
+	var speedParts []string
+	if a.lastTTFT > 0 {
+		speedParts = append(speedParts, formatDurationShort(a.lastTTFT))
+	}
+	if a.lastGenTPS > 0 {
+		speedParts = append(speedParts, fmt.Sprintf("%.0ft/s", a.lastGenTPS))
+	}
+	if len(speedParts) > 0 {
+		segs = append(segs, strings.Join(speedParts, " "))
+	}
+
+	// 4. Activity state
+	state := "Idle"
+	if a.turnActive {
+		state = a.spin.View() + " Working"
+	}
+	segs = append(segs, state)
+
+	// 5. Contextual key hint
+	hint := "Ctrl+O tools • /help"
+	switch {
+	case a.modelPickerOpen:
+		hint = "Enter swap • Ctrl+D default • Esc close"
+	case a.helpOpen:
+		hint = "Tab tab • Esc close help"
+	case a.focusedTile != "":
+		hint = fmt.Sprintf("[%s scroll] ↑/↓ PgUp/PgDn • Esc back", a.focusedTile)
+	case a.showThinkingTile || a.showToolsTile:
+		hint = "F2/Alt+↑↓ scroll tile • /help"
+	}
+	segs = append(segs, hint)
+
+	line := strings.Join(segs, " │ ")
+	return a.theme.footerBar.Width(a.width).MaxWidth(a.width).MaxHeight(1).Render(line)
+}
+
+func (a *App) renderHelpDrawer(width, height int) string {
+	var tabs []string
+	for i, name := range helpTabNames {
+		if i == a.helpTab {
+			tabs = append(tabs, a.theme.helpTabActive.Render(name))
+		} else {
+			tabs = append(tabs, a.theme.helpTabIdle.Render(name))
+		}
+	}
+
+	content := lipgloss.JoinVertical(
+		lipgloss.Left,
+		a.theme.helpTitle.Render("Help")+"  "+a.theme.metaMuted.Render("Tab switch • Esc close"),
+		strings.Join(tabs, " "),
+		"",
+		a.helpVP.View(),
+	)
+
+	return a.theme.helpBox.Width(width).Height(height).MaxHeight(height).Render(content)
+}
+
+func (a *App) refreshHelpContent() {
+	if !a.helpOpen {
+		return
+	}
+	innerW := max(18, a.helpVP.Width())
+	row := func(k, desc string) string {
+		return a.theme.helpKey.Width(innerW).Render(k) + "\n" +
+			lipgloss.NewStyle().PaddingLeft(2).Width(innerW).Foreground(lipgloss.Color("#a9b1d6")).Render(desc)
+	}
+
+	var body string
+	switch a.helpTab {
+	case 0: // Commands (each command on its own dedicated entry; /thinking & /effort combined as requested)
+		body = strings.Join([]string{
+			row("/model [name]", "Open multi-provider model picker or switch model (session-only)"),
+			row("/thinking [lvl] or /effort [lvl]", "Set thinking/effort level (auto, off, low, medium, high, max)"),
+			row("/default [all|model|effort]", "Save active model and/or effort as new default in settings.json"),
+			row("/show-thinking [on|off]", "Toggle right-side live Thinking tile"),
+			row("/show-tools [on|off]", "Toggle right-side live Tools tile"),
+			row("/agent [name]", "List or switch .oval/agents.json persona"),
+			row("/sandbox [status|reset|stop]", "Inspect, recreate, or stop workspace microVM"),
+			row("/compact", "Summarize older turns to save context"),
+			row("/stats", "Open cumulative Session / Project / Sandbox / Global cost & token stats"),
+			row("/session", "Show JSONL session ID & file path"),
+			row("/clear", "Start a fresh session (keeps sandbox)"),
+			row("/help", "Toggle this side guide"),
+			row("/quit", "Stop sandbox & exit oval"),
+		}, "\n")
+	case 1: // Keys
+		body = strings.Join([]string{
+			row("Enter", "Send message or run /command"),
+			row("Shift+Enter  (or Ctrl+J)", "Insert newline"),
+			row("Ctrl+O", "Expand / collapse inline tool & thinking logs"),
+			row("Mouse Wheel", "Scroll Chat, Thinking, Tools, or Help pane under cursor"),
+			row("F2  (or click tile)", "Cycle keyboard scroll focus (Chat ↔ Thinking ↔ Tools)"),
+			row("Alt+↑/↓ / Alt+PgUp/PgDn", "Scroll Thinking/Tools tile without leaving composer"),
+			row("PgUp / PgDn", "Scroll focused pane"),
+			row("Up / Down", "Input history, option picker, or focused tile scroll"),
+			row("Tab / Shift+Tab", "Switch Help tabs or fill option"),
+			row("Esc", "Close Help/Picker, exit tile scroll, or close popup"),
+			row("Ctrl+C", "Cancel active turn (twice when idle quits)"),
+		}, "\n")
+	case 2: // Status
+		sessID, sessPath, msgCount := a.eng.SessionInfo()
+		modelDisp := a.modelName
+		if modelDisp == "" {
+			modelDisp = a.modelProfile
+		}
+		kv := func(k, v string) string {
+			return lipgloss.NewStyle().Width(innerW).Render(
+				a.theme.helpKey.Render(fmt.Sprintf("%-10s", k+":")) + " " + a.theme.helpDesc.Render(v),
+			)
+		}
+		tokensLine := fmt.Sprintf("in %s  out %s", formatK(a.totalInput), formatK(a.totalOutput))
+		if a.totalCacheRead > 0 && a.totalInput > 0 {
+			tokensLine += fmt.Sprintf("  cache %d%% (%s)", (a.totalCacheRead*100)/a.totalInput, formatK(a.totalCacheRead))
+		}
+		ctxLine := formatK(a.contextUsed)
+		if a.contextLimit > 0 {
+			ctxLine = fmt.Sprintf("%s / %s (%d%%)", formatK(a.contextUsed), formatCtxBadge(a.contextLimit), (a.contextUsed*100)/a.contextLimit)
+		}
+		var perfParts []string
+		if a.lastTTFT > 0 {
+			perfParts = append(perfParts, "TTFT "+formatDurationShort(a.lastTTFT))
+		}
+		if a.lastGenTPS > 0 {
+			perfParts = append(perfParts, fmt.Sprintf("gen %.1f t/s", a.lastGenTPS))
+		}
+		if a.lastPromptTPS > 0 {
+			perfParts = append(perfParts, fmt.Sprintf("pp %.1f t/s", a.lastPromptTPS))
+		}
+		perfLine := "—"
+		if len(perfParts) > 0 {
+			perfLine = strings.Join(perfParts, "  •  ")
+		}
+		rows := []string{
+			kv("Model", modelDisp),
+			kv("Profile", a.modelProfile),
+			kv("Effort", a.thinkingLevel),
+			kv("Agent", a.agentName),
+			kv("Tokens", tokensLine),
+			kv("Context", ctxLine),
+			kv("Speed", perfLine),
+		}
+		if a.totalCostUSD > 0 {
+			rows = append(rows, kv("Cost", formatCostUSD(a.totalCostUSD)))
+		}
+		rows = append(rows,
+			kv("Workspace", a.workspace),
+			kv("Sandbox", fmt.Sprintf("%s (%s, %s)", a.mode, a.sandboxStatus, a.networkMode)),
+			kv("Tiles", fmt.Sprintf("thinking:%s  tools:%s", onOff(a.showThinkingTile), onOff(a.showToolsTile))),
+			kv("Session", fmt.Sprintf("%s (%d msgs)", sessID, msgCount)),
+			kv("File", sessPath),
+		)
+		body = strings.Join(rows, "\n")
+
+	case 3: // Stats (Session, Project/Sandbox, Global, Top Models)
+		body = a.renderStatsTab(innerW)
+	}
+
+	a.helpVP.SetContent(body)
+}
+
+func (a *App) renderStatsTab(innerW int) string {
+	section := func(title string) string {
+		return a.theme.helpTitle.Render(title)
+	}
+	fmtTotals := func(t session.Totals) string {
+		line := fmt.Sprintf("↑%s  ↓%s", formatK(t.InputTokens), formatK(t.OutputTokens))
+		if pct := t.CacheHitPercent(); pct > 0 {
+			line += fmt.Sprintf("  R%d%%", pct)
+		}
+		if t.CostUSD > 0 {
+			line += "  " + formatCostUSD(t.CostUSD)
+		}
+		if t.Sessions > 0 || t.Turns > 0 {
+			line += fmt.Sprintf("  (%ds / %dt)", t.Sessions, t.Turns)
+		}
+		return line
+	}
+
+	var parts []string
+
+	// 1. Current Session
+	sessTotals := session.Totals{
+		Sessions:         1,
+		InputTokens:      a.totalInput,
+		OutputTokens:     a.totalOutput,
+		CacheReadTokens:  a.totalCacheRead,
+		CacheWriteTokens: a.totalCacheWrite,
+		CostUSD:          a.totalCostUSD,
+	}
+	parts = append(parts, section("This Session"), "  "+a.theme.helpDesc.Render(fmtTotals(sessTotals)))
+
+	// 2. This Project / Sandbox
+	if wsRep, err := a.eng.WorkspaceStats(); err == nil && wsRep != nil {
+		parts = append(parts, "", section("This Project ("+filepath.Base(a.workspace)+")"))
+		parts = append(parts, "  "+a.theme.helpDesc.Render(fmtTotals(wsRep.Totals)))
+		if len(wsRep.Sandboxes) > 0 {
+			for _, sb := range wsRep.Sandboxes {
+				parts = append(parts, "  "+a.theme.metaMuted.Render("sbx: "+truncatePlain(sb.Key, max(12, innerW-8))))
+				parts = append(parts, "    "+a.theme.helpDesc.Render(fmtTotals(sb.Totals)))
+			}
+		}
+	}
+
+	// 3. All-Time Global + Top Projects + Top Models
+	if glRep, err := a.eng.GlobalStats(); err == nil && glRep != nil {
+		parts = append(parts, "", section("All Projects (Global)"))
+		parts = append(parts, "  "+a.theme.helpDesc.Render(fmtTotals(glRep.Totals)))
+
+		if len(glRep.Projects) > 0 {
+			parts = append(parts, "", section("By Project"))
+			for i, p := range glRep.Projects {
+				if i >= 6 {
+					parts = append(parts, "  "+a.theme.metaMuted.Render(fmt.Sprintf("… +%d more (run `oval stats --all`)", len(glRep.Projects)-6)))
+					break
+				}
+				name := filepath.Base(p.Key)
+				parts = append(parts, "  "+a.theme.helpKey.Render(truncatePlain(name, max(12, innerW-4))))
+				parts = append(parts, "    "+a.theme.helpDesc.Render(fmtTotals(p.Totals)))
+			}
+		}
+
+		if len(glRep.Models) > 0 {
+			parts = append(parts, "", section("By Model"))
+			for i, m := range glRep.Models {
+				if i >= 6 {
+					break
+				}
+				parts = append(parts, "  "+a.theme.helpKey.Render(truncatePlain(m.Key, max(12, innerW-4))))
+				parts = append(parts, "    "+a.theme.helpDesc.Render(fmtTotals(m.Totals)))
+			}
+		}
+	}
+
+	parts = append(parts, "", a.theme.metaMuted.Width(innerW).Render("CLI: `oval stats` (project) or `oval stats --all` (global)"))
+	return lipgloss.NewStyle().Width(innerW).Render(strings.Join(parts, "\n"))
+}
+
+func (a *App) renderRightRail(width, height int) string {
+	if a.modelPickerOpen {
+		return a.renderModelPicker(width, height)
+	}
+	if a.helpOpen {
+		return a.renderHelpDrawer(width, height)
+	}
+	if a.showThinkingTile && a.showToolsTile {
+		topH := height / 2
+		botH := height - topH
+		return lipgloss.JoinVertical(
+			lipgloss.Left,
+			a.renderThinkingTile(width, topH),
+			a.renderToolsTile(width, botH),
+		)
+	}
+	if a.showThinkingTile {
+		return a.renderThinkingTile(width, height)
+	}
+	if a.showToolsTile {
+		return a.renderToolsTile(width, height)
+	}
+	return ""
+}
+
+func (a *App) renderThinkingTile(width, height int) string {
+	status := a.theme.metaMuted.Render("effort:" + a.thinkingLevel)
+	if !a.followThinking && a.thinkingVP.TotalLineCount() > a.thinkingVP.VisibleLineCount() {
+		pct := int(a.thinkingVP.ScrollPercent() * 100)
+		status = a.theme.warnBanner.Render(fmt.Sprintf("%d%% ↑", pct))
+	} else if a.turnActive && len(a.entries) > 0 && a.entries[len(a.entries)-1].kind == entryThinking {
+		status = a.theme.statusRunning.Render("streaming…")
+	}
+	focusTag := ""
+	boxStyle := a.theme.tileBox
+	if a.focusedTile == "thinking" {
+		boxStyle = a.theme.tileBoxFocus
+		focusTag = "  " + a.theme.helpTitle.Render("[SCROLL]")
+	}
+	hdr := a.theme.tileTitleThink.Render("Thinking") + "  " + status + focusTag
+	content := lipgloss.JoinVertical(lipgloss.Left, hdr, a.thinkingVP.View())
+	return boxStyle.Width(width).Height(height).MaxHeight(height).Render(content)
+}
+
+func (a *App) renderToolsTile(width, height int) string {
+	count := 0
+	running := false
+	for _, ent := range a.entries {
+		if ent.kind == entryTool {
+			count++
+			if ent.running {
+				running = true
+			}
+		}
+	}
+	status := a.theme.metaMuted.Render(fmt.Sprintf("%d calls", count))
+	if !a.followTools && a.toolsVP.TotalLineCount() > a.toolsVP.VisibleLineCount() {
+		pct := int(a.toolsVP.ScrollPercent() * 100)
+		status = a.theme.warnBanner.Render(fmt.Sprintf("%d%% ↑", pct))
+	} else if running {
+		status = a.theme.toolHeader.Render("⋯ running")
+	}
+	focusTag := ""
+	boxStyle := a.theme.tileBox
+	if a.focusedTile == "tools" {
+		boxStyle = a.theme.tileBoxFocus
+		focusTag = "  " + a.theme.helpTitle.Render("[SCROLL]")
+	}
+	hdr := a.theme.tileTitleTools.Render("Tools") + "  " + status + focusTag
+	content := lipgloss.JoinVertical(lipgloss.Left, hdr, a.toolsVP.View())
+	return boxStyle.Width(width).Height(height).MaxHeight(height).Render(content)
+}
+
+func (a *App) refreshViewport() {
+	if !a.ready {
+		return
+	}
+	hideInlineThinking := a.showThinkingTile && a.rightRailWidth() > 0
+
+	var blocks []string
+	for _, ent := range a.entries {
+		if ent.kind == entryThinking && hideInlineThinking {
+			continue
+		}
+		blocks = append(blocks, a.renderEntry(ent))
+	}
+	a.viewport.SetContent(strings.Join(blocks, "\n\n"))
+	if a.followBottom {
+		a.viewport.GotoBottom()
+	}
+
+	a.refreshSideTiles()
+	a.refreshHelpContent()
+}
+
+func (a *App) refreshSideTiles() {
+	if a.showThinkingTile {
+		innerW := max(12, a.thinkingVP.Width())
+		// Word-wrap prose via Lip Gloss Width so words are never split mid-word (e.g. "Minecr\naft").
+		proseStyle := lipgloss.NewStyle().
+			Italic(true).
+			Foreground(lipgloss.Color("#a9b1d6")).
+			Width(innerW)
+
+		var blocks []string
+		step := 0
+		for _, ent := range a.entries {
+			if ent.kind != entryThinking || strings.TrimSpace(ent.text) == "" {
+				continue
+			}
+			step++
+			if step > 1 {
+				blocks = append(blocks, a.theme.tileDivider.Render(strings.Repeat("─", min(innerW, 24))))
+			}
+			blocks = append(blocks, proseStyle.Render(strings.TrimSpace(ent.text)))
+		}
+		if len(blocks) == 0 {
+			a.thinkingVP.SetContent(a.theme.metaMuted.Width(innerW).Render("Live model reasoning streams here.\n\nUse /effort high (or /thinking high) to increase reasoning."))
+		} else {
+			a.thinkingVP.SetContent(strings.Join(blocks, "\n"))
+			if a.followThinking {
+				a.thinkingVP.GotoBottom()
+			}
+		}
+	}
+
+	if a.showToolsTile {
+		innerW := max(12, a.toolsVP.Width())
+		var blocks []string
+		for _, ent := range a.entries {
+			if ent.kind != entryTool {
+				continue
+			}
+			blocks = append(blocks, a.renderToolTileCard(ent, innerW))
+		}
+		if len(blocks) == 0 {
+			a.toolsVP.SetContent(a.theme.metaMuted.Width(innerW).Render("Live sandbox tool calls and command output stream here."))
+		} else {
+			a.toolsVP.SetContent(strings.Join(blocks, "\n\n"))
+			if a.followTools {
+				a.toolsVP.GotoBottom()
+			}
+		}
+	}
+}
+
+func (a *App) renderToolTileCard(ent viewEntry, innerW int) string {
+	status := fmt.Sprintf("✓ %s", ent.duration.Round(time.Millisecond))
+	hdrStyle := a.theme.toolHeader
+	if ent.running {
+		status = "⋯ running"
+	} else if ent.isError {
+		status = fmt.Sprintf("✖ exit %d (%s)", ent.exitCode, ent.duration.Round(time.Millisecond))
+		hdrStyle = a.theme.toolHeaderErr
+	}
+
+	args := ""
+	if ent.args != "" {
+		args = "(" + truncatePlain(ent.args, max(20, innerW-20)) + ")"
+	}
+	header := hdrStyle.Width(innerW).Render(fmt.Sprintf("%s%s  %s", ent.toolName, args, status))
+	if strings.TrimSpace(ent.text) == "" {
+		return header
+	}
+	lines := strings.Split(strings.TrimRight(ent.text, "\n"), "\n")
+	maxLines := 40
+	if len(lines) > maxLines {
+		lines = append([]string{fmt.Sprintf("… (%d earlier lines)", len(lines)-maxLines)}, lines[len(lines)-maxLines:]...)
+	}
+	return header + "\n" + a.theme.toolOutput.Width(innerW).Render(strings.Join(lines, "\n"))
+}
+
+func (a *App) renderEntry(ent viewEntry) string {
+	w := max(20, a.viewport.Width()-1)
+	wrapText := func(s string) string {
+		return lipgloss.NewStyle().Width(w).Render(s)
+	}
+	switch ent.kind {
+	case entryUser:
+		return a.theme.userLabel.Render("You:") + "\n" + wrapText(ent.text)
+	case entryThinking:
+		// Keep a constant 1-line height in compact mode (both while streaming and after) to prevent viewport jumping.
+		if !a.expandTools {
+			return a.theme.metaMuted.Render(fmt.Sprintf("▸ [thinking: %d chars — Ctrl+O to expand]", len(ent.text)))
+		}
+		return a.theme.thinkingBlock.Width(w).Render("thinking: " + strings.TrimSpace(ent.text))
+	case entryAssistant:
+		return a.theme.assistantLabel.Render("oval:") + "\n" + wrapText(ent.text)
+	case entryTool:
+		return a.renderToolEntry(ent)
+	case entryCompaction:
+		return a.theme.infoBanner.Width(w).Render("── Compaction Summary ──\n" + ent.text)
+	case entryInfo:
+		return a.theme.infoBanner.Width(w).Render("ℹ " + ent.text)
+	case entryWarning:
+		return a.theme.warnBanner.Width(w).Render("⚠ " + ent.text)
+	case entryError:
+		return a.theme.errBanner.Width(w).Render("✖ " + ent.text)
+	default:
+		return wrapText(ent.text)
+	}
+}
+
+func (a *App) renderToolEntry(ent viewEntry) string {
+	// Only expand when user toggled Ctrl+O so tools never jump up while running and snap back down on completion.
+	expanded := a.expandTools
+	arrow := "▸"
+	if expanded {
+		arrow = "▾"
+	}
+
+	status := ""
+	if ent.running {
+		status = "⋯ running"
+	} else if ent.isError {
+		status = fmt.Sprintf("✖ err (exit %d, %s)", ent.exitCode, ent.duration.Round(time.Millisecond))
+	} else {
+		status = fmt.Sprintf("✓ %s", ent.duration.Round(time.Millisecond))
+	}
+
+	args := ""
+	if ent.args != "" {
+		args = "(" + ent.args + ")"
+	}
+	hdrText := fmt.Sprintf("%s tool[%s]: %s%s  %s", arrow, ent.target, ent.toolName, args, status)
+	hdrStyle := a.theme.toolHeader
+	if ent.isError {
+		hdrStyle = a.theme.toolHeaderErr
+	}
+	header := hdrStyle.Render(hdrText)
+
+	if !expanded || strings.TrimSpace(ent.text) == "" {
+		return header
+	}
+	body := strings.TrimRight(ent.text, "\n")
+	lines := strings.Split(body, "\n")
+	if len(lines) > 20 && ent.running {
+		lines = append([]string{fmt.Sprintf("... (%d earlier lines) ...", len(lines)-20)}, lines[len(lines)-20:]...)
+		body = strings.Join(lines, "\n")
+	}
+	return header + "\n" + a.theme.toolOutput.Render(body)
+}
+
+func waitForCoreEvent(ch <-chan core.Event) tea.Cmd {
+	return func() tea.Msg {
+		ev, ok := <-ch
+		return coreEventMsg{ev: ev, ok: ok}
+	}
+}
+
+func formatK(n int) string {
+	if n >= 1000 {
+		return fmt.Sprintf("%.1fk", float64(n)/1000.0)
+	}
+	return fmt.Sprintf("%d", n)
+}
+
+func truncatePlain(s string, maxLen int) string {
+	if maxLen <= 3 || len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen-1] + "…"
+}
+
+func parseToggleArg(arg string, current bool) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(arg)) {
+	case "":
+		return !current, nil
+	case "on", "true", "1", "yes", "show":
+		return true, nil
+	case "off", "false", "0", "no", "hide":
+		return false, nil
+	default:
+		return current, fmt.Errorf("invalid toggle value %q", arg)
+	}
+}
+
+func onOff(b bool) string {
+	if b {
+		return "on"
+	}
+	return "off"
+}
+
+func (a *App) openModelPicker() tea.Cmd {
+	a.helpOpen = false
+	a.modelPickerOpen = true
+	a.modelLoading = true
+	a.modelPickerIdx = 0
+	a.modelScrollTop = 0
+	a.modelFilter.Reset()
+	a.composer.Blur()
+	a.modelFilter.Focus()
+
+	// Populate immediately from configured profiles so the picker is responsive before probes finish.
+	if cfg := a.eng.Config(); cfg != nil {
+		cat := &core.ModelCatalog{}
+		for _, name := range cfg.ModelNames() {
+			p, _ := cfg.Model(name)
+			cat.Entries = append(cat.Entries, core.ModelCatalogEntry{
+				ProfileName:   name,
+				Dialect:       p.Dialect,
+				ModelID:       p.Model,
+				ContextWindow: p.EffectiveContextWindow(),
+				IsConfigured:  true,
+				IsActive:      name == a.modelProfile && p.Model == a.modelName,
+				IsDefault:     name == cfg.Settings.DefaultModel,
+			})
+		}
+		a.modelCatalog = cat
+	}
+
+	a.layout()
+	return a.discoverModelsCmd()
+}
+
+func (a *App) closeModelPicker() {
+	if !a.modelPickerOpen {
+		return
+	}
+	a.modelPickerOpen = false
+	a.modelLoading = false
+	a.modelFilter.Blur()
+	a.composer.Focus()
+	a.layout()
+}
+
+func (a *App) discoverModelsCmd() tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		cat, err := a.eng.DiscoverAllModels(ctx)
+		return modelCatalogMsg{catalog: cat, err: err}
+	}
+}
+
+func (a *App) filteredCatalogEntries() []core.ModelCatalogEntry {
+	if a.modelCatalog == nil {
+		return nil
+	}
+	query := strings.ToLower(strings.TrimSpace(a.modelFilter.Value()))
+	if query == "" {
+		return a.modelCatalog.Entries
+	}
+	tokens := strings.Fields(query)
+	var out []core.ModelCatalogEntry
+	for _, entry := range a.modelCatalog.Entries {
+		haystack := strings.ToLower(entry.ProfileName + " " + entry.ModelID + " " + entry.Dialect)
+		matched := true
+		for _, tok := range tokens {
+			if !strings.Contains(haystack, tok) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func (a *App) modelPickerVisibleRows(height int) int {
+	// Border (2) + title (1) + providers line (1) + filter (1) + blank (1) + footer hint (1) = 7 overhead rows.
+	return max(3, height-7)
+}
+
+func (a *App) clampModelPickerCursor() {
+	entries := a.filteredCatalogEntries()
+	if len(entries) == 0 {
+		a.modelPickerIdx = 0
+		a.modelScrollTop = 0
+		return
+	}
+	if a.modelPickerIdx >= len(entries) {
+		a.modelPickerIdx = len(entries) - 1
+	}
+	if a.modelPickerIdx < 0 {
+		a.modelPickerIdx = 0
+	}
+	vis := a.modelPickerVisibleRows(a.viewport.Height())
+	if a.modelPickerIdx < a.modelScrollTop {
+		a.modelScrollTop = a.modelPickerIdx
+	}
+	if a.modelPickerIdx >= a.modelScrollTop+vis {
+		a.modelScrollTop = a.modelPickerIdx - vis + 1
+	}
+	if a.modelScrollTop < 0 {
+		a.modelScrollTop = 0
+	}
+}
+
+func (a *App) updateModelPickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	entries := a.filteredCatalogEntries()
+	vis := a.modelPickerVisibleRows(a.viewport.Height())
+
+	switch msg.String() {
+	case "esc":
+		a.closeModelPicker()
+		a.refreshViewport()
+		return a, nil
+
+	case "ctrl+c":
+		a.closeModelPicker()
+		a.refreshViewport()
+		return a, nil
+
+	case "ctrl+r":
+		a.modelLoading = true
+		return a, a.discoverModelsCmd()
+
+	case "down", "ctrl+n":
+		if len(entries) > 0 && a.modelPickerIdx < len(entries)-1 {
+			a.modelPickerIdx++
+			a.clampModelPickerCursor()
+		}
+		return a, nil
+
+	case "up", "ctrl+p":
+		if len(entries) > 0 && a.modelPickerIdx > 0 {
+			a.modelPickerIdx--
+			a.clampModelPickerCursor()
+		}
+		return a, nil
+
+	case "pgdown":
+		if len(entries) > 0 {
+			a.modelPickerIdx = min(len(entries)-1, a.modelPickerIdx+vis)
+			a.clampModelPickerCursor()
+		}
+		return a, nil
+
+	case "pgup":
+		if len(entries) > 0 {
+			a.modelPickerIdx = max(0, a.modelPickerIdx-vis)
+			a.clampModelPickerCursor()
+		}
+		return a, nil
+
+	case "enter":
+		if len(entries) == 0 {
+			return a, nil
+		}
+		chosen := entries[a.modelPickerIdx]
+		a.closeModelPicker()
+		if err := a.eng.SelectModel(chosen.ProfileName, chosen.ModelID); err != nil {
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+		}
+		a.refreshViewport()
+		return a, nil
+
+	case "ctrl+d":
+		if len(entries) == 0 {
+			return a, nil
+		}
+		chosen := entries[a.modelPickerIdx]
+		a.closeModelPicker()
+		if err := a.eng.SelectModel(chosen.ProfileName, chosen.ModelID); err != nil {
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			a.refreshViewport()
+			return a, nil
+		}
+		if _, err := a.eng.SaveDefaultModel(); err != nil {
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+		}
+		a.refreshViewport()
+		return a, nil
+	}
+
+	prev := a.modelFilter.Value()
+	var cmd tea.Cmd
+	a.modelFilter, cmd = a.modelFilter.Update(msg)
+	if a.modelFilter.Value() != prev {
+		a.modelPickerIdx = 0
+		a.modelScrollTop = 0
+		a.clampModelPickerCursor()
+	}
+	return a, cmd
+}
+
+func (a *App) renderModelPicker(width, height int) string {
+	innerW := max(20, width-4)
+	titleStatus := a.theme.metaMuted.Render(fmt.Sprintf("%d models", len(a.filteredCatalogEntries())))
+	if a.modelLoading {
+		titleStatus = a.theme.statusRunning.Render("discovering…")
+	}
+	title := a.theme.helpTitle.Render("Models") + "  " + titleStatus
+
+	// Provider health summary line (e.g. "openrouter:340 • local-omlx:4 • local-ollama:offline")
+	var provParts []string
+	if a.modelCatalog != nil {
+		for _, p := range a.modelCatalog.Providers {
+			if p.Reachable {
+				provParts = append(provParts, a.theme.statusRunning.Render(fmt.Sprintf("%s:%d", p.ProfileName, p.ModelCount)))
+			} else if p.Err != "" {
+				provParts = append(provParts, a.theme.metaMuted.Render(fmt.Sprintf("%s:%s", p.ProfileName, p.Err)))
+			} else {
+				provParts = append(provParts, a.theme.metaMuted.Render(p.ProfileName))
+			}
+		}
+	}
+	provLine := a.theme.metaMuted.Render("Configured profiles")
+	if len(provParts) > 0 {
+		provLine = lipgloss.NewStyle().MaxWidth(innerW).MaxHeight(1).Render(strings.Join(provParts, a.theme.metaMuted.Render(" • ")))
+	}
+
+	filterLine := a.theme.metaMuted.Render("Filter: ") + a.modelFilter.View()
+
+	entries := a.filteredCatalogEntries()
+	vis := a.modelPickerVisibleRows(height)
+	a.clampModelPickerCursor()
+
+	var rows []string
+	if len(entries) == 0 {
+		rows = append(rows, a.theme.metaMuted.Render("No matching models. Try clearing the filter or press Ctrl+R."))
+	} else {
+		end := min(len(entries), a.modelScrollTop+vis)
+		for i := a.modelScrollTop; i < end; i++ {
+			ent := entries[i]
+			cursor := "  "
+			if i == a.modelPickerIdx {
+				cursor = a.theme.suggestSel.Render("▸ ")
+			}
+
+			marker := "  "
+			switch {
+			case ent.IsActive && ent.IsDefault:
+				marker = a.theme.suggestActive.Render("★ ")
+			case ent.IsActive:
+				marker = a.theme.suggestActive.Render("● ")
+			case ent.IsDefault:
+				marker = a.theme.helpKey.Render("★ ")
+			}
+
+			tag := "[" + ent.ProfileName + "] "
+			ctxBadge := ""
+			if ent.ContextWindow > 0 {
+				ctxBadge = " " + formatCtxBadge(ent.ContextWindow)
+			}
+			availModelW := max(12, innerW-4-len(tag)-len(ctxBadge))
+			modelStr := truncatePlain(ent.ModelID, availModelW)
+
+			if i == a.modelPickerIdx {
+				rowStr := cursor + marker + a.theme.suggestSel.Render(tag+modelStr) + a.theme.metaMuted.Render(ctxBadge)
+				rows = append(rows, lipgloss.NewStyle().MaxWidth(innerW).MaxHeight(1).Render(rowStr))
+			} else {
+				rowStr := cursor + marker + a.theme.metaMuted.Render(tag) + a.theme.suggestItem.Render(modelStr) + a.theme.metaMuted.Render(ctxBadge)
+				rows = append(rows, lipgloss.NewStyle().MaxWidth(innerW).MaxHeight(1).Render(rowStr))
+			}
+		}
+	}
+
+	footerHint := a.theme.metaMuted.MaxWidth(innerW).MaxHeight(1).Render("Enter swap (session) • Ctrl+D set default • Ctrl+R refresh • Esc close")
+
+	// Pad empty rows so footer hint sits cleanly at the bottom of the drawer.
+	for len(rows) < vis {
+		rows = append(rows, "")
+	}
+
+	content := lipgloss.JoinVertical(
+		lipgloss.Left,
+		title,
+		provLine,
+		filterLine,
+		"",
+		strings.Join(rows, "\n"),
+		footerHint,
+	)
+
+	return a.theme.helpBox.Width(width).Height(height).MaxHeight(height).Render(content)
+}
+
+func formatCtxBadge(n int) string {
+	if n >= 1_000_000 {
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000.0)
+	}
+	if n >= 1000 {
+		return fmt.Sprintf("%dk", n/1000)
+	}
+	return fmt.Sprintf("%d", n)
+}
+
+func formatDurationShort(d time.Duration) string {
+	if d < time.Second {
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	}
+	return fmt.Sprintf("%.1fs", d.Seconds())
+}
+
+func formatCostUSD(cost float64) string {
+	if cost < 0.01 {
+		return fmt.Sprintf("$%.4f", cost)
+	}
+	if cost < 1.0 {
+		return fmt.Sprintf("$%.3f", cost)
+	}
+	return fmt.Sprintf("$%.2f", cost)
+}
+
+func (a *App) hitTestRightRail(x, y int) string {
+	railW := a.rightRailWidth()
+	if railW <= 0 || x < a.viewport.Width() {
+		return ""
+	}
+	// Header occupies row 0; middle workspace spans rows [1 .. 1+viewport.Height()-1].
+	relY := y - 1
+	if relY < 0 || relY >= a.viewport.Height() {
+		return ""
+	}
+	if a.modelPickerOpen {
+		return "models"
+	}
+	if a.helpOpen {
+		return "help"
+	}
+	if a.showThinkingTile && a.showToolsTile {
+		if relY < a.viewport.Height()/2 {
+			return "thinking"
+		}
+		return "tools"
+	}
+	if a.showThinkingTile {
+		return "thinking"
+	}
+	if a.showToolsTile {
+		return "tools"
+	}
+	return ""
+}
+
+func (a *App) handleMouseWheel(m tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
+	pos := m.Mouse()
+	target := a.hitTestRightRail(pos.X, pos.Y)
+	var cmd tea.Cmd
+	switch target {
+	case "thinking":
+		a.thinkingVP, cmd = a.thinkingVP.Update(m)
+		a.followThinking = a.thinkingVP.AtBottom()
+		return a, cmd
+	case "tools":
+		a.toolsVP, cmd = a.toolsVP.Update(m)
+		a.followTools = a.toolsVP.AtBottom()
+		return a, cmd
+	case "help":
+		a.helpVP, cmd = a.helpVP.Update(m)
+		return a, cmd
+	case "models":
+		entries := a.filteredCatalogEntries()
+		if len(entries) > 0 {
+			switch pos.Button {
+			case tea.MouseWheelUp:
+				a.modelPickerIdx = max(0, a.modelPickerIdx-3)
+			case tea.MouseWheelDown:
+				a.modelPickerIdx = min(len(entries)-1, a.modelPickerIdx+3)
+			}
+			a.clampModelPickerCursor()
+		}
+		return a, nil
+	default:
+		a.viewport, cmd = a.viewport.Update(m)
+		a.followBottom = a.viewport.AtBottom()
+		return a, cmd
+	}
+}
+
+func (a *App) handleMouseClick(m tea.MouseClickMsg) {
+	if a.modelPickerOpen {
+		return
+	}
+	pos := m.Mouse()
+	target := a.hitTestRightRail(pos.X, pos.Y)
+	switch target {
+	case "thinking", "tools":
+		a.setTileFocus(target)
+	default:
+		if a.focusedTile != "" {
+			a.setTileFocus("")
+		}
+	}
+}
+
+func (a *App) setTileFocus(target string) {
+	a.focusedTile = target
+	if target == "" {
+		a.composer.Focus()
+	} else {
+		a.composer.Blur()
+	}
+}
+
+func (a *App) cycleTileFocus() {
+	if a.helpOpen || a.modelPickerOpen || a.rightRailWidth() == 0 {
+		return
+	}
+	var order []string
+	order = append(order, "")
+	if a.showThinkingTile {
+		order = append(order, "thinking")
+	}
+	if a.showToolsTile {
+		order = append(order, "tools")
+	}
+	if len(order) <= 1 {
+		return
+	}
+	idx := 0
+	for i, name := range order {
+		if name == a.focusedTile {
+			idx = i
+			break
+		}
+	}
+	a.setTileFocus(order[(idx+1)%len(order)])
+}
+
+func (a *App) handleFocusedTileKey(key string) bool {
+	switch key {
+	case "esc":
+		a.setTileFocus("")
+		return true
+	case "up", "k":
+		a.scrollSideTile(a.focusedTile, "up")
+		return true
+	case "down", "j":
+		a.scrollSideTile(a.focusedTile, "down")
+		return true
+	case "pgup", "ctrl+u":
+		a.scrollSideTile(a.focusedTile, "pgup")
+		return true
+	case "pgdown", "ctrl+d":
+		a.scrollSideTile(a.focusedTile, "pgdown")
+		return true
+	case "home", "g":
+		a.scrollSideTile(a.focusedTile, "home")
+		return true
+	case "end", "G":
+		a.scrollSideTile(a.focusedTile, "end")
+		return true
+	}
+	return false
+}
+
+func (a *App) scrollSideTile(target, action string) {
+	var vp *viewport.Model
+	var follow *bool
+	switch target {
+	case "thinking":
+		vp = &a.thinkingVP
+		follow = &a.followThinking
+	case "tools":
+		vp = &a.toolsVP
+		follow = &a.followTools
+	default:
+		return
+	}
+
+	switch action {
+	case "up":
+		vp.ScrollUp(3)
+	case "down":
+		vp.ScrollDown(3)
+	case "pgup":
+		vp.PageUp()
+	case "pgdown":
+		vp.PageDown()
+	case "home":
+		vp.GotoTop()
+	case "end":
+		vp.GotoBottom()
+	}
+	*follow = vp.AtBottom()
+}

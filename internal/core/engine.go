@@ -1,0 +1,1675 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"ovalcode/internal/config"
+	"ovalcode/internal/git"
+	"ovalcode/internal/llm"
+	"ovalcode/internal/sandbox"
+	"ovalcode/internal/session"
+	"ovalcode/internal/tools"
+)
+
+const defaultMaxStepsPerTurn = 32
+
+var (
+	ErrTurnInProgress = errors.New("a turn is already in progress")
+	ErrNotStarted     = errors.New("engine has not been started")
+)
+
+// LLMFactory creates an llm.Provider from a configured model profile.
+type LLMFactory func(profileName string, profile config.ModelProfile) (llm.Provider, error)
+
+// Options configures a core.Engine instance.
+type Options struct {
+	Config            *config.Resolved
+	SandboxProvider   sandbox.Provider
+	LLMFactory        LLMFactory
+	ResumeSessionPath string
+	ModelOverride     string
+	AgentOverride     string
+	ModeOverride      sandbox.Mode
+	EphemeralSandbox  bool
+	ResetSandbox      bool
+	MaxStepsPerTurn   int
+}
+
+// Engine owns agent orchestration, sandbox lifecycle, session persistence, and tool dispatch.
+// It has zero TUI or terminal dependencies.
+type Engine struct {
+	opts       Options
+	cfg        *config.Resolved
+	sbxProv    sandbox.Provider
+	llmFactory LLMFactory
+	registry   *tools.Registry
+
+	events   chan Event
+	closeEvt sync.Once
+
+	mu            sync.Mutex
+	started       bool
+	shuttingDown  bool
+	sbx           sandbox.Instance
+	sbxMode       sandbox.Mode
+	ephemeral     bool
+	store          *session.Store
+	provider       llm.Provider
+	activeModel    string
+	activeThinking string
+	activeAgent    string
+	gitInfo        *git.RepoInfo
+	messages       []llm.Message
+	contextUsed    int
+	contextLimit   int // discovered or configured context window for the active model
+	totalInput     int
+	totalOutput    int
+	totalCacheRead int
+	totalCacheWr   int
+	totalCostUSD   float64
+	modelCtxCache  map[string]int // "profile:model" -> discovered context window
+	turnSeq        int
+	turnActive    bool
+	cancelTurn    context.CancelFunc
+	turnDone      chan struct{}
+	approvals     map[string]chan ApprovalDecision
+}
+
+// NewEngine constructs an Engine from Options. Call Start(ctx) before sending messages.
+func NewEngine(opts Options) (*Engine, error) {
+	if opts.Config == nil {
+		return nil, errors.New("core: Options.Config is required")
+	}
+	if opts.SandboxProvider == nil {
+		return nil, errors.New("core: Options.SandboxProvider is required")
+	}
+	factory := opts.LLMFactory
+	if factory == nil {
+		factory = llm.NewProvider
+	}
+	if opts.MaxStepsPerTurn <= 0 {
+		opts.MaxStepsPerTurn = defaultMaxStepsPerTurn
+	}
+
+	reg := tools.NewRegistry(opts.Config.Settings.Tools.HostAllowlist)
+	if err := tools.RegisterBuiltins(reg); err != nil {
+		return nil, fmt.Errorf("register built-in sandbox tools: %w", err)
+	}
+
+	mode := sandbox.Mode(opts.Config.Settings.Sandbox.Mode)
+	if opts.ModeOverride != "" {
+		mode = opts.ModeOverride
+	}
+	if mode == "" {
+		mode = sandbox.ModeDirect
+	}
+
+	ephemeral := opts.EphemeralSandbox || opts.Config.Settings.Sandbox.Lifecycle == config.LifecycleEphemeral
+
+	modelProfileName := opts.Config.Settings.DefaultModel
+	if opts.ModelOverride != "" {
+		modelProfileName = opts.ModelOverride
+	}
+	agentName := opts.Config.Settings.DefaultAgent
+	if opts.AgentOverride != "" {
+		agentName = opts.AgentOverride
+	}
+	if agentCfg, ok := opts.Config.Agent(agentName); ok && opts.ModelOverride == "" && agentCfg.Model != "" {
+		if _, exists := opts.Config.Model(agentCfg.Model); exists {
+			modelProfileName = agentCfg.Model
+		}
+	}
+
+	profile, ok := opts.Config.Model(modelProfileName)
+	if !ok {
+		return nil, fmt.Errorf("model profile %q not found in settings.json", modelProfileName)
+	}
+	if _, ok := opts.Config.Agent(agentName); !ok {
+		return nil, fmt.Errorf("agent %q not found in agents.json", agentName)
+	}
+
+	provider, err := factory(modelProfileName, profile)
+	if err != nil {
+		return nil, err
+	}
+
+	thinkingLevel, err := config.NormalizeThinkingLevel(profile.Thinking)
+	if err != nil {
+		thinkingLevel = config.ThinkingAuto
+	}
+
+	return &Engine{
+		opts:           opts,
+		cfg:            opts.Config,
+		sbxProv:        opts.SandboxProvider,
+		llmFactory:     factory,
+		registry:       reg,
+		events:         make(chan Event, 256),
+		sbxMode:        mode,
+		ephemeral:      ephemeral,
+		provider:       provider,
+		activeModel:    modelProfileName,
+		activeThinking: thinkingLevel,
+		activeAgent:    agentName,
+		contextLimit:   profile.EffectiveContextWindow(),
+		modelCtxCache:  make(map[string]int),
+		approvals:      make(map[string]chan ApprovalDecision),
+	}, nil
+}
+
+// Events returns the read-only outbound event stream for frontends.
+func (e *Engine) Events() <-chan Event { return e.events }
+
+// Config returns the resolved configuration.
+func (e *Engine) Config() *config.Resolved { return e.cfg }
+
+// Start runs preflight checks, provisions/reattaches the workspace sandbox, opens the JSONL
+// session store, and emits SessionReadyEvent.
+func (e *Engine) Start(ctx context.Context) error {
+	e.mu.Lock()
+	if e.started {
+		e.mu.Unlock()
+		return nil
+	}
+	e.mu.Unlock()
+
+	for _, w := range e.cfg.Warnings {
+		e.emit(WarningEvent{Code: "config_trust", Message: w})
+	}
+
+	gitInfo, _ := git.Inspect(ctx, e.cfg.WorkspaceDir)
+	if gitInfo == nil {
+		gitInfo = &git.RepoInfo{}
+	}
+
+	if _, err := e.sbxProv.Preflight(ctx); err != nil {
+		return fmt.Errorf("sandbox preflight failed: %w", err)
+	}
+
+	spec := e.sandboxSpec()
+	var (
+		inst sandbox.Instance
+		err  error
+	)
+	if e.opts.ResetSandbox {
+		inst, err = e.sbxProv.Reset(ctx, spec)
+	} else {
+		inst, err = e.sbxProv.Ensure(ctx, spec)
+	}
+	if err != nil {
+		return fmt.Errorf("start workspace sandbox: %w", err)
+	}
+
+	netSum, _ := inst.NetworkPolicy(ctx)
+	netMode := netSum.Mode
+	if netMode == "" {
+		netMode = e.cfg.Settings.Sandbox.Network.DefaultPolicy
+	}
+
+	var (
+		store         *session.Store
+		resumedItems  []HistoryItem
+		replayedMsgs  []llm.Message
+		resumedTotals session.Totals
+	)
+	if e.opts.ResumeSessionPath != "" {
+		var records []session.Record
+		store, records, err = session.Open(e.opts.ResumeSessionPath)
+		if err != nil {
+			_ = e.cleanupSandboxOnError(ctx, inst)
+			return fmt.Errorf("resume session: %w", err)
+		}
+		replayedMsgs, resumedItems = replayRecords(records)
+		resumedTotals = session.ReplayTotals(records)
+	} else {
+		store, err = session.New(e.cfg.GlobalDir, e.cfg.WorkspaceDir, session.Meta{
+			Workspace:   e.cfg.WorkspaceDir,
+			Mode:        string(e.sbxMode),
+			Model:       e.activeModel,
+			Agent:       e.activeAgent,
+			SandboxName: inst.DisplayName(),
+		})
+		if err != nil {
+			_ = e.cleanupSandboxOnError(ctx, inst)
+			return fmt.Errorf("create session store: %w", err)
+		}
+	}
+
+	_ = store.Append(session.Record{
+		Type:        session.TypeSandboxEvent,
+		SandboxName: inst.DisplayName(),
+		State:       inst.Status(),
+		Detail:      fmt.Sprintf("mode=%s network=%s", e.sbxMode, netMode),
+	})
+
+	e.mu.Lock()
+	e.sbx = inst
+	e.store = store
+	e.gitInfo = gitInfo
+	e.messages = replayedMsgs
+	e.contextUsed = estimateHistoryTokens(replayedMsgs)
+	e.totalInput = resumedTotals.InputTokens
+	e.totalOutput = resumedTotals.OutputTokens
+	e.totalCacheRead = resumedTotals.CacheReadTokens
+	e.totalCacheWr = resumedTotals.CacheWriteTokens
+	e.totalCostUSD = resumedTotals.CostUSD
+	e.started = true
+	prof := e.provider.Profile()
+	activeModel := e.activeModel
+	activeThinking := e.activeThinking
+	activeAgent := e.activeAgent
+	ctxLimit := e.contextLimit
+	e.mu.Unlock()
+
+	e.emit(SessionReadyEvent{
+		SessionID:       store.ID(),
+		SessionPath:     store.Path(),
+		Workspace:       e.cfg.WorkspaceDir,
+		Mode:            e.sbxMode,
+		Branch:          gitInfo.Branch,
+		DirtyTree:       gitInfo.Dirty,
+		DirtyCount:      gitInfo.ChangedCount,
+		ModelProfile:    activeModel,
+		ModelName:       prof.Model,
+		Dialect:         prof.Dialect,
+		Thinking:        activeThinking,
+		AgentName:       activeAgent,
+		SandboxID:       inst.ID(),
+		SandboxName:     inst.DisplayName(),
+		SandboxStatus:   inst.Status(),
+		NetworkMode:     netMode,
+		ContextLimit:    ctxLimit,
+		ResumedMessages: resumedItems,
+	})
+
+	if resumedTotals.InputTokens > 0 || resumedTotals.OutputTokens > 0 || resumedTotals.CostUSD > 0 {
+		e.emit(UsageUpdatedEvent{
+			TotalInputTokens:  resumedTotals.InputTokens,
+			TotalOutputTokens: resumedTotals.OutputTokens,
+			TotalCacheRead:    resumedTotals.CacheReadTokens,
+			TotalCacheWrite:   resumedTotals.CacheWriteTokens,
+			TotalCostUSD:      resumedTotals.CostUSD,
+			ContextUsed:       estimateHistoryTokens(replayedMsgs),
+			ContextLimit:      ctxLimit,
+		})
+	}
+
+	// If context window is provider-managed (e.g. OpenRouter), lazily fetch model metadata in background
+	// so % / Context renders accurately without requiring context_window in settings.json.
+	if ctxLimit == 0 && shouldProbeProfile(prof) {
+		go e.resolveActiveContextWindow(activeModel, prof)
+	}
+
+	if e.sbxMode == sandbox.ModeDirect && gitInfo.IsGitRepo && gitInfo.Dirty {
+		e.emit(WarningEvent{
+			Code:    "dirty_direct_workspace",
+			Message: fmt.Sprintf("Direct Mode (RW): host repo has %d uncommitted change(s) on branch %q. Agent edits modify host files immediately.", gitInfo.ChangedCount, gitInfo.Branch),
+		})
+	}
+
+	return nil
+}
+
+// SendMessage submits a user prompt and starts an asynchronous agent turn.
+func (e *Engine) SendMessage(text string) error {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+
+	e.mu.Lock()
+	if !e.started || e.shuttingDown {
+		e.mu.Unlock()
+		return ErrNotStarted
+	}
+	if e.turnActive {
+		e.mu.Unlock()
+		return ErrTurnInProgress
+	}
+	e.turnSeq++
+	turnID := e.turnSeq
+	turnCtx, cancel := context.WithCancel(context.Background())
+	turnDone := make(chan struct{})
+	e.turnActive = true
+	e.cancelTurn = cancel
+	e.turnDone = turnDone
+	e.mu.Unlock()
+
+	go e.runTurn(turnCtx, turnID, text, turnDone)
+	return nil
+}
+
+// CancelTurn cancels an in-flight LLM stream or sandbox tool execution.
+func (e *Engine) CancelTurn() {
+	e.mu.Lock()
+	cancel := e.cancelTurn
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// RespondApproval resolves a pending ApprovalRequestedEvent.
+func (e *Engine) RespondApproval(id string, decision ApprovalDecision) {
+	e.mu.Lock()
+	ch, ok := e.approvals[id]
+	if ok {
+		delete(e.approvals, id)
+	}
+	e.mu.Unlock()
+	if ok {
+		select {
+		case ch <- decision:
+		default:
+		}
+	}
+}
+
+// SwitchModel switches the active session model (without changing ~/.oval/settings.json default).
+// Accepts a profile name ("openrouter"), "profile:model-id", or a bare model ID on the active provider.
+func (e *Engine) SwitchModel(nameOrModelID string) error {
+	nameOrModelID = strings.TrimSpace(nameOrModelID)
+	if nameOrModelID == "" {
+		return errors.New("model name must not be empty")
+	}
+
+	// Exact profile match
+	if prof, ok := e.cfg.Model(nameOrModelID); ok {
+		return e.SelectModel(nameOrModelID, prof.Model)
+	}
+
+	// Explicit "profile:model-id" form when prefix matches a configured profile
+	if profName, modelID, found := strings.Cut(nameOrModelID, ":"); found {
+		if _, ok := e.cfg.Model(profName); ok && strings.TrimSpace(modelID) != "" {
+			return e.SelectModel(profName, strings.TrimSpace(modelID))
+		}
+	}
+
+	// Bare model ID on the currently active profile (great for OpenRouter, Ollama, oMLX, llama.cpp).
+	e.mu.Lock()
+	activeProfName := e.activeModel
+	currentProf := e.provider.Profile()
+	e.mu.Unlock()
+
+	if currentProf.Dialect == config.DialectOllama || currentProf.Dialect == config.DialectOpenAICompat || currentProf.Dialect == config.DialectAnthropic {
+		return e.SelectModel(activeProfName, nameOrModelID)
+	}
+	return fmt.Errorf("unknown model profile %q (configured: %s)", nameOrModelID, strings.Join(e.cfg.ModelNames(), ", "))
+}
+
+// SelectModel activates a specific (profileName, modelID) for the current session without
+// altering saved defaults in ~/.oval/settings.json.
+func (e *Engine) SelectModel(profileName, modelID string) error {
+	profileName = strings.TrimSpace(profileName)
+	modelID = strings.TrimSpace(modelID)
+	if profileName == "" {
+		return errors.New("profile name must not be empty")
+	}
+
+	e.mu.Lock()
+	if e.turnActive {
+		e.mu.Unlock()
+		return ErrTurnInProgress
+	}
+	e.mu.Unlock()
+
+	profile, ok := e.cfg.Model(profileName)
+	if !ok {
+		return fmt.Errorf("unknown model profile %q (configured: %s)", profileName, strings.Join(e.cfg.ModelNames(), ", "))
+	}
+	if modelID != "" {
+		profile.Model = modelID
+	}
+
+	prov, err := e.llmFactory(profileName, profile)
+	if err != nil {
+		return err
+	}
+
+	e.mu.Lock()
+	e.provider = prov
+	e.activeModel = profileName
+	if profile.Thinking != "" {
+		if norm, nerr := config.NormalizeThinkingLevel(profile.Thinking); nerr == nil {
+			e.activeThinking = norm
+		}
+	}
+	ctxLimit := profile.EffectiveContextWindow()
+	if ctxLimit == 0 {
+		if cached, ok := e.modelCtxCache[profileName+":"+profile.Model]; ok && cached > 0 {
+			ctxLimit = cached
+		}
+	}
+	e.contextLimit = ctxLimit
+	thinking := e.activeThinking
+	e.mu.Unlock()
+
+	e.emit(ModelSwitchedEvent{
+		ProfileName:  profileName,
+		ModelName:    profile.Model,
+		Dialect:      profile.Dialect,
+		Thinking:     thinking,
+		ContextLimit: ctxLimit,
+	})
+	if ctxLimit == 0 && shouldProbeProfile(profile) {
+		go e.resolveActiveContextWindow(profileName, profile)
+	}
+	return nil
+}
+
+func (e *Engine) resolveActiveContextWindow(profileName string, prof config.ModelProfile) {
+	prov, err := e.llmFactory(profileName, prof)
+	if err != nil {
+		return
+	}
+	disc, ok := prov.(llm.ModelDiscoverer)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	models, err := disc.ListModels(ctx)
+	if err != nil {
+		return
+	}
+	e.mu.Lock()
+	matchedLimit := 0
+	for _, m := range models {
+		if m.ContextWindow > 0 {
+			e.modelCtxCache[profileName+":"+m.ID] = m.ContextWindow
+			if m.ID == prof.Model {
+				matchedLimit = m.ContextWindow
+			}
+		}
+	}
+	stillSame := e.activeModel == profileName && e.provider != nil && e.provider.Profile().Model == prof.Model
+	if stillSame && matchedLimit > 0 && e.contextLimit == 0 {
+		e.contextLimit = matchedLimit
+		ev := UsageUpdatedEvent{
+			TotalInputTokens:  e.totalInput,
+			TotalOutputTokens: e.totalOutput,
+			TotalCacheRead:    e.totalCacheRead,
+			TotalCacheWrite:   e.totalCacheWr,
+			TotalCostUSD:      e.totalCostUSD,
+			ContextUsed:       e.contextUsed,
+			ContextLimit:      matchedLimit,
+		}
+		e.mu.Unlock()
+		e.emit(ev)
+		return
+	}
+	e.mu.Unlock()
+}
+
+// SaveDefaultModel persists the currently active model (profile + model ID) as the new
+// default in ~/.oval/settings.json.
+func (e *Engine) SaveDefaultModel() (string, error) {
+	return e.saveDefaults(true, false)
+}
+
+// SaveDefaultThinking persists the currently active thinking/effort level onto the active
+// profile in ~/.oval/settings.json.
+func (e *Engine) SaveDefaultThinking() (string, error) {
+	return e.saveDefaults(false, true)
+}
+
+// SaveDefaults persists both the currently active model and thinking/effort level as
+// defaults in ~/.oval/settings.json.
+func (e *Engine) SaveDefaults() (string, error) {
+	return e.saveDefaults(true, true)
+}
+
+func (e *Engine) saveDefaults(saveModel, saveThinking bool) (string, error) {
+	e.mu.Lock()
+	profileName := e.activeModel
+	activeProf := e.provider.Profile()
+	thinking := e.activeThinking
+	e.mu.Unlock()
+
+	settings, err := config.LoadGlobalSettings(e.cfg.GlobalDir)
+	if err != nil {
+		return "", err
+	}
+	if settings.Models == nil {
+		settings.Models = make(map[string]config.ModelProfile)
+	}
+
+	stored, exists := settings.Models[profileName]
+	if !exists {
+		stored = activeProf
+	}
+	if saveModel {
+		stored.Model = activeProf.Model
+		settings.DefaultModel = profileName
+	}
+	if saveThinking {
+		stored.Thinking = thinking
+	}
+	settings.Models[profileName] = stored
+
+	path, err := config.SaveGlobalSettings(e.cfg.GlobalDir, settings)
+	if err != nil {
+		return "", err
+	}
+
+	// Keep in-memory resolved config synchronized with saved defaults.
+	e.mu.Lock()
+	if saveModel {
+		e.cfg.Settings.DefaultModel = profileName
+	}
+	if cur, ok := e.cfg.Settings.Models[profileName]; ok {
+		if saveModel {
+			cur.Model = activeProf.Model
+		}
+		if saveThinking {
+			cur.Thinking = thinking
+		}
+		e.cfg.Settings.Models[profileName] = cur
+	}
+	e.mu.Unlock()
+
+	var msg string
+	switch {
+	case saveModel && saveThinking:
+		msg = fmt.Sprintf("Saved default model (%s / %s) and effort (%s) to %s", profileName, activeProf.Model, thinking, path)
+	case saveModel:
+		msg = fmt.Sprintf("Saved default model (%s / %s) to %s", profileName, activeProf.Model, path)
+	default:
+		msg = fmt.Sprintf("Saved default effort (%s) on profile %s to %s", thinking, profileName, path)
+	}
+	e.emit(InfoEvent{Message: msg})
+	return path, nil
+}
+
+// DiscoverAllModels queries all configured model profiles (cloud APIs + local inference servers)
+// concurrently and returns a unified selectable catalog.
+func (e *Engine) DiscoverAllModels(ctx context.Context) (*ModelCatalog, error) {
+	e.mu.Lock()
+	activeProfile := e.activeModel
+	activeModelID := e.provider.Profile().Model
+	defaultProfile := e.cfg.Settings.DefaultModel
+	names := e.cfg.ModelNames()
+	profiles := make(map[string]config.ModelProfile, len(names))
+	for _, n := range names {
+		if p, ok := e.cfg.Model(n); ok {
+			profiles[n] = p
+		}
+	}
+	e.mu.Unlock()
+
+	type probeOut struct {
+		status  ProviderProbeStatus
+		entries []ModelCatalogEntry
+	}
+
+	results := make([]probeOut, len(names))
+	var wg sync.WaitGroup
+
+	for i, name := range names {
+		prof := profiles[name]
+		wg.Add(1)
+		go func(idx int, profName string, p config.ModelProfile) {
+			defer wg.Done()
+
+			st := ProviderProbeStatus{
+				ProfileName: profName,
+				Dialect:     p.Dialect,
+				BaseURL:     p.BaseURL,
+			}
+
+			seen := map[string]int{}
+			var list []ModelCatalogEntry
+
+			addEntry := func(modelID string, ctxWin int, isCfg bool) {
+				modelID = strings.TrimSpace(modelID)
+				if modelID == "" {
+					return
+				}
+				if pos, dup := seen[modelID]; dup {
+					if list[pos].ContextWindow == 0 && ctxWin > 0 {
+						list[pos].ContextWindow = ctxWin
+					}
+					if isCfg {
+						list[pos].IsConfigured = true
+					}
+					return
+				}
+				seen[modelID] = len(list)
+				list = append(list, ModelCatalogEntry{
+					ProfileName:   profName,
+					Dialect:       p.Dialect,
+					ModelID:       modelID,
+					ContextWindow: ctxWin,
+					IsConfigured:  isCfg,
+					IsActive:      profName == activeProfile && modelID == activeModelID,
+					IsDefault:     profName == defaultProfile && isCfg,
+				})
+			}
+
+			// Always include the profile's configured model so it is selectable even offline.
+			addEntry(p.Model, p.EffectiveContextWindow(), true)
+			// Also include active session model if it differs from profile's configured default.
+			if profName == activeProfile && activeModelID != "" && activeModelID != p.Model {
+				addEntry(activeModelID, p.EffectiveContextWindow(), false)
+			}
+
+			// Probe live endpoint when supported and credentials/public access permit.
+			if shouldProbeProfile(p) {
+				prov, err := e.llmFactory(profName, p)
+				if err == nil {
+					if disc, ok := prov.(llm.ModelDiscoverer); ok {
+						pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+						models, derr := disc.ListModels(pCtx)
+						cancel()
+						if derr == nil {
+							st.Reachable = true
+							st.ModelCount = len(models)
+							for _, m := range models {
+								addEntry(m.ID, m.ContextWindow, false)
+							}
+						} else {
+							st.Err = compactProbeErr(derr)
+						}
+					} else if p.ResolveAPIKey() != "" {
+						st.Reachable = true
+						st.ModelCount = 1
+					}
+				}
+			} else if p.ConfiguredEnvVar() != "" && p.ResolveAPIKey() == "" {
+				st.Err = "no key"
+			}
+
+			results[idx] = probeOut{status: st, entries: list}
+		}(i, name, prof)
+	}
+	wg.Wait()
+
+	cat := &ModelCatalog{
+		Providers: make([]ProviderProbeStatus, 0, len(results)),
+	}
+	for _, r := range results {
+		cat.Providers = append(cat.Providers, r.status)
+		cat.Entries = append(cat.Entries, r.entries...)
+	}
+
+	e.mu.Lock()
+	for _, ent := range cat.Entries {
+		if ent.ContextWindow > 0 {
+			e.modelCtxCache[ent.ProfileName+":"+ent.ModelID] = ent.ContextWindow
+		}
+	}
+	e.mu.Unlock()
+
+	// Sort: active first, then saved default, then configured profile models, then alphabetical by profile & model ID.
+	slices.SortStableFunc(cat.Entries, func(a, b ModelCatalogEntry) int {
+		rank := func(x ModelCatalogEntry) int {
+			switch {
+			case x.IsActive:
+				return 0
+			case x.IsDefault:
+				return 1
+			case x.IsConfigured:
+				return 2
+			default:
+				return 3
+			}
+		}
+		if ra, rb := rank(a), rank(b); ra != rb {
+			return ra - rb
+		}
+		if a.ProfileName != b.ProfileName {
+			return strings.Compare(a.ProfileName, b.ProfileName)
+		}
+		return strings.Compare(a.ModelID, b.ModelID)
+	})
+
+	return cat, nil
+}
+
+func shouldProbeProfile(p config.ModelProfile) bool {
+	if p.Dialect == config.DialectOllama {
+		return true
+	}
+	if p.Dialect != config.DialectOpenAICompat {
+		return false
+	}
+	// Public OpenRouter model catalog works even without an API key, as do local HTTP servers (oMLX, llama.cpp, vLLM, LM Studio).
+	lower := strings.ToLower(p.BaseURL)
+	if strings.Contains(lower, "openrouter.ai") || strings.HasPrefix(lower, "http://") {
+		return true
+	}
+	return p.ResolveAPIKey() != ""
+}
+
+func compactProbeErr(err error) string {
+	s := err.Error()
+	switch {
+	case strings.Contains(s, "connection refused"):
+		return "offline"
+	case strings.Contains(s, "DeadlineExceeded"), strings.Contains(s, "timeout"):
+		return "timeout"
+	case strings.Contains(s, "HTTP 401"), strings.Contains(s, "HTTP 403"):
+		return "auth error"
+	default:
+		if len(s) > 36 {
+			return s[:33] + "..."
+		}
+		return s
+	}
+}
+
+// SetThinking updates the active model thinking/effort level (auto, off, low, medium, high, max).
+func (e *Engine) SetThinking(level string) error {
+	norm, err := config.NormalizeThinkingLevel(level)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	if e.turnActive {
+		e.mu.Unlock()
+		return ErrTurnInProgress
+	}
+	e.activeThinking = norm
+	e.mu.Unlock()
+
+	e.emit(ThinkingChangedEvent{Level: norm})
+	return nil
+}
+
+// Thinking returns the active thinking/effort level.
+func (e *Engine) Thinking() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.activeThinking
+}
+
+// SwitchAgent changes the active agent persona from .oval/agents.json.
+func (e *Engine) SwitchAgent(agentName string) error {
+	agentName = strings.TrimSpace(agentName)
+	agentCfg, ok := e.cfg.Agent(agentName)
+	if !ok {
+		return fmt.Errorf("unknown agent %q (available: %s)", agentName, strings.Join(e.cfg.AgentNames(), ", "))
+	}
+
+	e.mu.Lock()
+	if e.turnActive {
+		e.mu.Unlock()
+		return ErrTurnInProgress
+	}
+	e.activeAgent = agentName
+	e.mu.Unlock()
+
+	e.emit(AgentSwitchedEvent{
+		AgentName:   agentName,
+		Description: agentCfg.Description,
+	})
+
+	if agentCfg.Model != "" {
+		if _, exists := e.cfg.Model(agentCfg.Model); exists {
+			_ = e.SwitchModel(agentCfg.Model)
+		}
+	}
+	return nil
+}
+
+// ListModels returns configured model profiles and (if supported by the active provider)
+// dynamically discovered models (such as Ollama /api/tags).
+func (e *Engine) ListModels(ctx context.Context) (configured []string, discovered []llm.ModelInfo, err error) {
+	configured = e.cfg.ModelNames()
+	e.mu.Lock()
+	prov := e.provider
+	e.mu.Unlock()
+
+	if disc, ok := prov.(llm.ModelDiscoverer); ok {
+		dCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		discovered, err = disc.ListModels(dCtx)
+	}
+	return configured, discovered, err
+}
+
+// CompactHistory summarizes older conversation turns via the active LLM and writes a compaction
+// checkpoint to the JSONL session store.
+func (e *Engine) CompactHistory(ctx context.Context) error {
+	e.mu.Lock()
+	if !e.started {
+		e.mu.Unlock()
+		return ErrNotStarted
+	}
+	if e.turnActive {
+		e.mu.Unlock()
+		return ErrTurnInProgress
+	}
+	if len(e.messages) < 4 {
+		e.mu.Unlock()
+		e.emit(InfoEvent{Message: "Conversation is already compact (fewer than 4 messages)."})
+		return nil
+	}
+	keepTail := 2
+	toSummarize := make([]llm.Message, len(e.messages)-keepTail)
+	copy(toSummarize, e.messages[:len(e.messages)-keepTail])
+	tail := make([]llm.Message, keepTail)
+	copy(tail, e.messages[len(e.messages)-keepTail:])
+	prov := e.provider
+	store := e.store
+	e.mu.Unlock()
+
+	var transcript strings.Builder
+	for _, m := range toSummarize {
+		fmt.Fprintf(&transcript, "[%s] %s\n", m.Role, m.Content)
+	}
+
+	evCh, err := prov.Stream(ctx, llm.ChatRequest{
+		Model:        prov.Profile().Model,
+		SystemPrompt: "Summarize the following software engineering session concisely. Preserve key decisions, edited file paths, test results, and open tasks.",
+		Messages:     []llm.Message{{Role: llm.RoleUser, Content: transcript.String()}},
+		MaxTokens:    1024,
+	})
+	if err != nil {
+		return fmt.Errorf("compaction request failed: %w", err)
+	}
+
+	var summary strings.Builder
+	for ev := range evCh {
+		switch ev.Type {
+		case llm.EventTextDelta:
+			summary.WriteString(ev.Text)
+		case llm.EventError:
+			return fmt.Errorf("compaction stream error: %w", ev.Err)
+		}
+	}
+	summaryText := strings.TrimSpace(summary.String())
+	if summaryText == "" {
+		return errors.New("compaction produced an empty summary")
+	}
+
+	compacted := append([]llm.Message{{
+		Role:    llm.RoleUser,
+		Content: "[Earlier conversation summary]\n" + summaryText,
+	}}, tail...)
+
+	if store != nil {
+		_ = store.Append(session.Record{
+			Type:             session.TypeCompaction,
+			DroppedUntilLine: store.LineCount(),
+			Summary:          summaryText,
+		})
+	}
+
+	e.mu.Lock()
+	e.messages = compacted
+	e.contextUsed = estimateHistoryTokens(compacted)
+	used := e.contextUsed
+	limit := e.contextLimit
+	totIn, totOut, totCR, totCW, totCost := e.totalInput, e.totalOutput, e.totalCacheRead, e.totalCacheWr, e.totalCostUSD
+	e.mu.Unlock()
+
+	e.emit(CompactionEvent{DroppedCount: len(toSummarize), Summary: summaryText})
+	e.emit(UsageUpdatedEvent{
+		TotalInputTokens:  totIn,
+		TotalOutputTokens: totOut,
+		TotalCacheRead:    totCR,
+		TotalCacheWrite:   totCW,
+		TotalCostUSD:      totCost,
+		ContextUsed:       used,
+		ContextLimit:      limit,
+		Estimated:         true,
+	})
+	return nil
+}
+
+// ResetSandbox deletes and recreates the workspace microVM.
+func (e *Engine) ResetSandbox(ctx context.Context) error {
+	e.mu.Lock()
+	if e.turnActive {
+		e.mu.Unlock()
+		return ErrTurnInProgress
+	}
+	e.mu.Unlock()
+
+	e.emit(SandboxStatusEvent{State: "resetting", Message: "Recreating workspace sandbox..."})
+	inst, err := e.sbxProv.Reset(ctx, e.sandboxSpec())
+	if err != nil {
+		return fmt.Errorf("reset sandbox: %w", err)
+	}
+	netSum, _ := inst.NetworkPolicy(ctx)
+
+	e.mu.Lock()
+	e.sbx = inst
+	store := e.store
+	e.mu.Unlock()
+
+	if store != nil {
+		_ = store.Append(session.Record{
+			Type:        session.TypeSandboxEvent,
+			SandboxName: inst.DisplayName(),
+			State:       inst.Status(),
+			Detail:      "reset",
+		})
+	}
+
+	e.emit(SandboxStatusEvent{
+		State:       inst.Status(),
+		SandboxID:   inst.ID(),
+		DisplayName: inst.DisplayName(),
+		NetworkMode: netSum.Mode,
+		Message:     "Sandbox recreated cleanly.",
+	})
+	return nil
+}
+
+// StopSandbox stops the running sandbox microVM without deleting it.
+func (e *Engine) StopSandbox(ctx context.Context) error {
+	e.mu.Lock()
+	if e.turnActive {
+		e.mu.Unlock()
+		return ErrTurnInProgress
+	}
+	inst := e.sbx
+	e.mu.Unlock()
+	if inst == nil {
+		return ErrNotStarted
+	}
+	if err := inst.Stop(ctx); err != nil {
+		return err
+	}
+	e.emit(SandboxStatusEvent{
+		State:       "stopped",
+		SandboxID:   inst.ID(),
+		DisplayName: inst.DisplayName(),
+		Message:     "Sandbox stopped (files and tool caches preserved).",
+	})
+	return nil
+}
+
+// SandboxStatus returns live status details for the workspace sandbox.
+func (e *Engine) SandboxStatus(ctx context.Context) (SandboxStatusEvent, error) {
+	e.mu.Lock()
+	inst := e.sbx
+	e.mu.Unlock()
+	if inst == nil {
+		return SandboxStatusEvent{}, ErrNotStarted
+	}
+	netSum, _ := inst.NetworkPolicy(ctx)
+	return SandboxStatusEvent{
+		State:       inst.Status(),
+		SandboxID:   inst.ID(),
+		DisplayName: inst.DisplayName(),
+		NetworkMode: netSum.Mode,
+	}, nil
+}
+
+// ClearHistory starts a fresh JSONL session while keeping the sandbox running.
+func (e *Engine) ClearHistory() error {
+	e.mu.Lock()
+	if !e.started {
+		e.mu.Unlock()
+		return ErrNotStarted
+	}
+	if e.turnActive {
+		e.mu.Unlock()
+		return ErrTurnInProgress
+	}
+	oldStore := e.store
+	inst := e.sbx
+	model := e.activeModel
+	agent := e.activeAgent
+	e.mu.Unlock()
+
+	newStore, err := session.New(e.cfg.GlobalDir, e.cfg.WorkspaceDir, session.Meta{
+		Workspace:   e.cfg.WorkspaceDir,
+		Mode:        string(e.sbxMode),
+		Model:       model,
+		Agent:       agent,
+		SandboxName: inst.DisplayName(),
+	})
+	if err != nil {
+		return err
+	}
+	if oldStore != nil {
+		_ = oldStore.Close()
+	}
+
+	e.mu.Lock()
+	e.store = newStore
+	e.messages = nil
+	e.contextUsed = 0
+	e.totalInput = 0
+	e.totalOutput = 0
+	e.totalCacheRead = 0
+	e.totalCacheWr = 0
+	e.totalCostUSD = 0
+	limit := e.contextLimit
+	e.mu.Unlock()
+
+	e.emit(UsageUpdatedEvent{ContextUsed: 0, ContextLimit: limit})
+	e.emit(InfoEvent{Message: fmt.Sprintf("Started fresh session %s (%s)", newStore.ID(), newStore.Path())})
+	return nil
+}
+
+// SessionInfo returns the current session ID, JSONL file path, and message count.
+func (e *Engine) SessionInfo() (id, path string, messageCount int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.store != nil {
+		id = e.store.ID()
+		path = e.store.Path()
+	}
+	return id, path, len(e.messages)
+}
+
+// WorkspaceStats returns cumulative token/cost stats across all sessions in this project workspace.
+func (e *Engine) WorkspaceStats() (*session.StatsReport, error) {
+	return session.ComputeWorkspaceStats(e.cfg.GlobalDir, e.cfg.WorkspaceDir)
+}
+
+// GlobalStats returns cumulative token/cost stats across all workspaces, sandboxes, and models.
+func (e *Engine) GlobalStats() (*session.StatsReport, error) {
+	return session.ComputeGlobalStats(e.cfg.GlobalDir)
+}
+
+// Shutdown cancels active work, stops or deletes the sandbox according to lifecycle mode,
+// closes the session store, and closes the event stream.
+func (e *Engine) Shutdown(ctx context.Context) error {
+	e.mu.Lock()
+	if e.shuttingDown {
+		e.mu.Unlock()
+		return nil
+	}
+	e.shuttingDown = true
+	cancel := e.cancelTurn
+	done := e.turnDone
+	inst := e.sbx
+	store := e.store
+	ephemeral := e.ephemeral
+	e.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+
+	var errs []error
+	if inst != nil {
+		if ephemeral {
+			if err := inst.Delete(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("delete ephemeral sandbox: %w", err))
+			}
+		} else {
+			if err := inst.Stop(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("stop persistent sandbox: %w", err))
+			}
+		}
+	}
+	if store != nil {
+		if err := store.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	e.closeEvt.Do(func() {
+		close(e.events)
+	})
+
+	return errors.Join(errs...)
+}
+
+func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done chan struct{}) {
+	defer func() {
+		e.mu.Lock()
+		e.turnActive = false
+		e.cancelTurn = nil
+		e.turnDone = nil
+		e.mu.Unlock()
+		close(done)
+	}()
+
+	e.emit(TurnStartedEvent{TurnID: turnID})
+
+	userMsg := llm.Message{Role: llm.RoleUser, Content: userText}
+	e.mu.Lock()
+	e.messages = append(e.messages, userMsg)
+	store := e.store
+	e.mu.Unlock()
+
+	if store != nil {
+		_ = store.Append(session.Record{
+			Type:    session.TypeMessage,
+			Role:    string(llm.RoleUser),
+			Content: userText,
+		})
+	}
+
+	toolDefs := e.registry.Definitions()
+
+	for step := 0; step < e.opts.MaxStepsPerTurn; step++ {
+		if ctx.Err() != nil {
+			e.emit(TurnFinishedEvent{TurnID: turnID, StopReason: "cancelled"})
+			return
+		}
+
+		e.mu.Lock()
+		prov := e.provider
+		thinking := e.activeThinking
+		msgs := make([]llm.Message, len(e.messages))
+		copy(msgs, e.messages)
+		sysPrompt := e.buildSystemPromptLocked()
+		inst := e.sbx
+		e.mu.Unlock()
+
+		evCh, err := prov.Stream(ctx, llm.ChatRequest{
+			Model:        prov.Profile().Model,
+			SystemPrompt: sysPrompt,
+			Messages:     msgs,
+			Tools:        toolDefs,
+			MaxTokens:    prov.Profile().EffectiveMaxTokens(),
+			Thinking:     thinking,
+		})
+		if err != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				e.emit(TurnFinishedEvent{TurnID: turnID, StopReason: "cancelled"})
+				return
+			}
+			e.recordError(err.Error())
+			e.emit(ErrorEvent{Message: err.Error()})
+			e.emit(TurnFinishedEvent{TurnID: turnID, StopReason: "error"})
+			return
+		}
+
+		var (
+			textBuf     strings.Builder
+			thinkingBuf strings.Builder
+			toolCalls   []llm.ToolCall
+			usage       *llm.Usage
+			stopReason  string
+			streamErr   error
+		)
+
+		for ev := range evCh {
+			switch ev.Type {
+			case llm.EventThinkingDelta:
+				thinkingBuf.WriteString(ev.Thinking)
+				e.emit(ThinkingDeltaEvent{Text: ev.Thinking})
+			case llm.EventTextDelta:
+				textBuf.WriteString(ev.Text)
+				e.emit(TextDeltaEvent{Text: ev.Text})
+			case llm.EventToolCall:
+				if ev.ToolCall != nil {
+					toolCalls = append(toolCalls, *ev.ToolCall)
+				}
+			case llm.EventUsage:
+				usage = ev.Usage
+			case llm.EventDone:
+				stopReason = ev.StopReason
+			case llm.EventError:
+				streamErr = ev.Err
+			}
+		}
+
+		if streamErr != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				e.emit(TurnFinishedEvent{TurnID: turnID, StopReason: "cancelled"})
+				return
+			}
+			e.recordError(streamErr.Error())
+			e.emit(ErrorEvent{Message: streamErr.Error()})
+			e.emit(TurnFinishedEvent{TurnID: turnID, StopReason: "error"})
+			return
+		}
+
+		assistantMsg := llm.Message{
+			Role:      llm.RoleAssistant,
+			Content:   textBuf.String(),
+			Thinking:  thinkingBuf.String(),
+			ToolCalls: toolCalls,
+		}
+
+		e.mu.Lock()
+		e.messages = append(e.messages, assistantMsg)
+		limit := e.contextLimit
+		if limit == 0 {
+			limit = prov.Profile().EffectiveContextWindow()
+		}
+		var recUsage *session.UsageRecord
+		if usage != nil && (usage.PromptTokens > 0 || usage.CompletionTokens > 0) {
+			e.contextUsed = usage.PromptTokens + usage.CompletionTokens
+			e.totalInput += usage.PromptTokens
+			e.totalOutput += usage.CompletionTokens
+			e.totalCacheRead += usage.CacheReadTokens
+			e.totalCacheWr += usage.CacheWriteTokens
+			e.totalCostUSD += usage.CostUSD
+			recUsage = &session.UsageRecord{
+				PromptTokens:     usage.PromptTokens,
+				CompletionTokens: usage.CompletionTokens,
+				CacheReadTokens:  usage.CacheReadTokens,
+				CacheWriteTokens: usage.CacheWriteTokens,
+				CostUSD:          usage.CostUSD,
+				TTFTMs:           usage.TTFT.Milliseconds(),
+				GenTPS:           usage.GenRate,
+				PromptTPS:        usage.PromptEvalRate,
+			}
+		} else {
+			estPrompt := estimateHistoryTokens(msgs) + llm.EstimateTokens(sysPrompt)
+			estComp := llm.EstimateTokens(assistantMsg.Content) + llm.EstimateTokens(assistantMsg.Thinking)
+			var ttft time.Duration
+			var genTPS, promptTPS float64
+			if usage != nil {
+				ttft = usage.TTFT
+				genTPS = usage.GenRate
+				promptTPS = usage.PromptEvalRate
+			}
+			e.contextUsed = estPrompt + estComp
+			e.totalInput += estPrompt
+			e.totalOutput += estComp
+			usage = &llm.Usage{
+				PromptTokens:     estPrompt,
+				CompletionTokens: estComp,
+				TTFT:             ttft,
+				GenRate:          genTPS,
+				PromptEvalRate:   promptTPS,
+				Estimated:        true,
+			}
+			recUsage = &session.UsageRecord{
+				PromptTokens:     estPrompt,
+				CompletionTokens: estComp,
+				TTFTMs:           ttft.Milliseconds(),
+				GenTPS:           genTPS,
+				PromptTPS:        promptTPS,
+				Estimated:        true,
+			}
+		}
+		used := e.contextUsed
+		totIn, totOut, totCR, totCW, totCost := e.totalInput, e.totalOutput, e.totalCacheRead, e.totalCacheWr, e.totalCostUSD
+		e.mu.Unlock()
+
+		if store != nil {
+			var tcRecs []session.ToolCallRecord
+			for _, tc := range toolCalls {
+				tcRecs = append(tcRecs, session.ToolCallRecord{
+					ID:        tc.ID,
+					Name:      tc.Name,
+					Arguments: tc.Arguments,
+				})
+			}
+			e.mu.Lock()
+			modelTag := e.activeModel + "/" + prov.Profile().Model
+			e.mu.Unlock()
+			_ = store.Append(session.Record{
+				Type:      session.TypeMessage,
+				Role:      string(llm.RoleAssistant),
+				Model:     modelTag,
+				Content:   assistantMsg.Content,
+				Thinking:  assistantMsg.Thinking,
+				ToolCalls: tcRecs,
+				Usage:     recUsage,
+			})
+		}
+
+		e.emit(UsageUpdatedEvent{
+			PromptTokens:      usage.PromptTokens,
+			CompletionTokens:  usage.CompletionTokens,
+			CacheReadTokens:   usage.CacheReadTokens,
+			CacheWriteTokens:  usage.CacheWriteTokens,
+			CostUSD:           usage.CostUSD,
+			TTFT:              usage.TTFT,
+			PromptTPS:         usage.PromptEvalRate,
+			GenTPS:            usage.GenRate,
+			TotalInputTokens:  totIn,
+			TotalOutputTokens: totOut,
+			TotalCacheRead:    totCR,
+			TotalCacheWrite:   totCW,
+			TotalCostUSD:      totCost,
+			ContextUsed:       used,
+			ContextLimit:      limit,
+			Estimated:         usage.Estimated,
+		})
+		if limit > 0 && used*100/limit >= 85 {
+			e.emit(WarningEvent{
+				Code:    "context_high",
+				Message: fmt.Sprintf("Context window is %d%% full (%d / %d tokens). Run /compact to summarize earlier turns.", used*100/limit, used, limit),
+			})
+		}
+
+		if len(toolCalls) == 0 {
+			if stopReason == "" {
+				stopReason = "stop"
+			}
+			e.emit(TurnFinishedEvent{TurnID: turnID, StopReason: stopReason})
+			return
+		}
+
+		// Execute requested tools inside the sandbox (or allowlisted target).
+		for _, tc := range toolCalls {
+			if ctx.Err() != nil {
+				e.emit(TurnFinishedEvent{TurnID: turnID, StopReason: "cancelled"})
+				return
+			}
+
+			target := tools.TargetSandbox
+			if registered, ok := e.registry.Get(tc.Name); ok && registered.Target() != "" {
+				target = registered.Target()
+			}
+
+			e.emit(ToolCallStartedEvent{
+				CallID:      tc.ID,
+				Name:        tc.Name,
+				Target:      target,
+				ArgsPreview: formatArgsPreview(tc.Arguments),
+			})
+
+			// Approval policy hook (MVP defaults to "auto"; ready for tiered/strict policies).
+			if !e.checkApproval(ctx, tc, target) {
+				deniedRes := tools.Result{
+					Content: "tool execution rejected by user",
+					IsError: true,
+				}
+				e.emit(ToolCallFinishedEvent{
+					CallID:  tc.ID,
+					Name:    tc.Name,
+					Target:  target,
+					IsError: true,
+					Summary: deniedRes.Content,
+				})
+				e.appendToolResult(tc, target, deniedRes, 0)
+				continue
+			}
+
+			start := time.Now()
+			callID := tc.ID
+			res, actualTarget := e.registry.Execute(ctx, tools.ExecEnv{
+				Sandbox:        inst,
+				MaxOutputBytes: e.cfg.Settings.Tools.MaxOutputBytes,
+				DefaultTimeout: time.Duration(e.cfg.Settings.Tools.DefaultCommandTimeoutSeconds) * time.Second,
+				OnOutput: func(stream string, chunk []byte) {
+					e.emit(ToolOutputChunkEvent{
+						CallID: callID,
+						Stream: stream,
+						Data:   string(chunk),
+					})
+				},
+			}, tc.Name, tc.Arguments)
+			dur := time.Since(start)
+
+			e.emit(ToolCallFinishedEvent{
+				CallID:    tc.ID,
+				Name:      tc.Name,
+				Target:    actualTarget,
+				ExitCode:  res.ExitCode,
+				Duration:  dur,
+				Truncated: res.Truncated,
+				IsError:   res.IsError,
+				Summary:   summarizeToolResult(res.Content),
+			})
+
+			e.appendToolResult(tc, actualTarget, res, dur)
+		}
+	}
+
+	e.emit(WarningEvent{
+		Code:    "max_steps",
+		Message: fmt.Sprintf("Stopped after reaching max tool steps per turn (%d).", e.opts.MaxStepsPerTurn),
+	})
+	e.emit(TurnFinishedEvent{TurnID: turnID, StopReason: "max_steps"})
+}
+
+func (e *Engine) checkApproval(ctx context.Context, tc llm.ToolCall, target tools.ExecutionTarget) bool {
+	policy := e.cfg.Settings.ApprovalPolicy
+	if policy == "" || policy == config.ApprovalAuto {
+		return true
+	}
+	if policy == config.ApprovalTiered {
+		if registered, ok := e.registry.Get(tc.Name); ok && registered.ReadOnly() && target == tools.TargetSandbox {
+			return true
+		}
+	}
+	ch := make(chan ApprovalDecision, 1)
+	e.mu.Lock()
+	e.approvals[tc.ID] = ch
+	e.mu.Unlock()
+
+	e.emit(ApprovalRequestedEvent{
+		ID:      tc.ID,
+		Kind:    "tool_call",
+		Summary: fmt.Sprintf("Run %s (%s): %s", tc.Name, target, formatArgsPreview(tc.Arguments)),
+	})
+
+	select {
+	case dec := <-ch:
+		return dec == ApprovalApprove
+	case <-ctx.Done():
+		e.mu.Lock()
+		delete(e.approvals, tc.ID)
+		e.mu.Unlock()
+		return false
+	}
+}
+
+func (e *Engine) appendToolResult(tc llm.ToolCall, target tools.ExecutionTarget, res tools.Result, dur time.Duration) {
+	toolMsg := llm.Message{
+		Role:       llm.RoleTool,
+		ToolCallID: tc.ID,
+		ToolName:   tc.Name,
+		Content:    res.Content,
+		IsError:    res.IsError,
+	}
+
+	e.mu.Lock()
+	e.messages = append(e.messages, toolMsg)
+	store := e.store
+	e.mu.Unlock()
+
+	if store != nil {
+		_ = store.Append(session.Record{
+			Type:       session.TypeToolResult,
+			CallID:     tc.ID,
+			Name:       tc.Name,
+			Target:     string(target),
+			DurationMs: dur.Milliseconds(),
+			ExitCode:   res.ExitCode,
+			IsError:    res.IsError,
+			Truncated:  res.Truncated,
+			Content:    res.Content,
+		})
+	}
+}
+
+func (e *Engine) buildSystemPromptLocked() string {
+	var parts []string
+	if agentCfg, ok := e.cfg.Agent(e.activeAgent); ok && strings.TrimSpace(agentCfg.SystemPrompt) != "" {
+		parts = append(parts, strings.TrimSpace(agentCfg.SystemPrompt))
+	} else {
+		parts = append(parts, config.DefaultSystemPrompt)
+	}
+
+	if e.cfg.ProjectInstructions != "" {
+		parts = append(parts, "## Project Instructions (.oval/INSTRUCTIONS.md)\n"+e.cfg.ProjectInstructions)
+	}
+
+	workDir := e.cfg.WorkspaceDir
+	if e.sbx != nil {
+		workDir = e.sbx.WorkDir()
+	}
+	parts = append(parts, fmt.Sprintf("## Runtime Environment\n- Workspace root inside sandbox: %s\n- Workspace mode: %s\n- All tools execute inside the isolated microVM.", workDir, e.sbxMode))
+	return strings.Join(parts, "\n\n")
+}
+
+func (e *Engine) sandboxSpec() sandbox.Spec {
+	return sandbox.Spec{
+		WorkspaceDir: e.cfg.WorkspaceDir,
+		Mode:         e.sbxMode,
+		Kit:          e.cfg.Settings.Sandbox.Kit,
+		CPUs:         e.cfg.Settings.Sandbox.CPUs,
+		MemoryMiB:    e.cfg.Settings.Sandbox.MemoryMiB,
+		Network: sandbox.NetworkSpec{
+			DefaultPolicy: e.cfg.Settings.Sandbox.Network.DefaultPolicy,
+			AllowHosts:    e.cfg.Settings.Sandbox.Network.AllowHosts,
+		},
+	}
+}
+
+func (e *Engine) cleanupSandboxOnError(ctx context.Context, inst sandbox.Instance) error {
+	if e.ephemeral {
+		return inst.Delete(ctx)
+	}
+	return inst.Stop(ctx)
+}
+
+func (e *Engine) recordError(msg string) {
+	e.mu.Lock()
+	store := e.store
+	e.mu.Unlock()
+	if store != nil {
+		_ = store.Append(session.Record{Type: session.TypeError, Error: msg})
+	}
+}
+
+func (e *Engine) emit(ev Event) {
+	e.mu.Lock()
+	shuttingDown := e.shuttingDown
+	e.mu.Unlock()
+	if shuttingDown {
+		return
+	}
+	select {
+	case e.events <- ev:
+	default:
+		// Never deadlock engine loop if frontend lags temporarily.
+	}
+}
+
+func replayRecords(records []session.Record) ([]llm.Message, []HistoryItem) {
+	// Start LLM message replay from the latest compaction boundary if one exists.
+	lastCompaction := -1
+	for i, r := range records {
+		if r.Type == session.TypeCompaction {
+			lastCompaction = i
+		}
+	}
+
+	var msgs []llm.Message
+	var items []HistoryItem
+
+	startIdx := 0
+	if lastCompaction >= 0 {
+		comp := records[lastCompaction]
+		msgs = append(msgs, llm.Message{
+			Role:    llm.RoleUser,
+			Content: "[Earlier conversation summary]\n" + comp.Summary,
+		})
+		items = append(items, HistoryItem{
+			Kind: "compaction",
+			Text: comp.Summary,
+		})
+		startIdx = lastCompaction + 1
+	}
+
+	for _, r := range records[startIdx:] {
+		switch r.Type {
+		case session.TypeMessage:
+			switch r.Role {
+			case string(llm.RoleUser):
+				msgs = append(msgs, llm.Message{Role: llm.RoleUser, Content: r.Content})
+				items = append(items, HistoryItem{Kind: "user", Text: r.Content})
+			case string(llm.RoleAssistant):
+				var tcs []llm.ToolCall
+				for _, tc := range r.ToolCalls {
+					tcs = append(tcs, llm.ToolCall{
+						ID:        tc.ID,
+						Name:      tc.Name,
+						Arguments: tc.Arguments,
+					})
+				}
+				msgs = append(msgs, llm.Message{
+					Role:      llm.RoleAssistant,
+					Content:   r.Content,
+					Thinking:  r.Thinking,
+					ToolCalls: tcs,
+				})
+				if r.Thinking != "" {
+					items = append(items, HistoryItem{Kind: "thinking", Text: r.Thinking})
+				}
+				if r.Content != "" {
+					items = append(items, HistoryItem{Kind: "assistant", Text: r.Content})
+				}
+			}
+		case session.TypeToolResult:
+			msgs = append(msgs, llm.Message{
+				Role:       llm.RoleTool,
+				ToolCallID: r.CallID,
+				ToolName:   r.Name,
+				Content:    r.Content,
+				IsError:    r.IsError,
+			})
+			items = append(items, HistoryItem{
+				Kind:      "tool",
+				ToolName:  r.Name,
+				Target:    r.Target,
+				Text:      r.Content,
+				IsError:   r.IsError,
+				Duration:  time.Duration(r.DurationMs) * time.Millisecond,
+				Truncated: r.Truncated,
+			})
+		}
+	}
+
+	return msgs, items
+}
+
+func estimateHistoryTokens(msgs []llm.Message) int {
+	total := 0
+	for _, m := range msgs {
+		total += llm.EstimateTokens(m.Content) + llm.EstimateTokens(m.Thinking)
+		for _, tc := range m.ToolCalls {
+			total += llm.EstimateTokens(tc.Name) + llm.EstimateTokens(string(tc.Arguments))
+		}
+	}
+	return total
+}
+
+func formatArgsPreview(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "{}" {
+		return ""
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err == nil {
+		// Show compact key=value pairs for common fields.
+		parts := make([]string, 0, len(m))
+		for _, key := range []string{"command", "path", "pattern", "workdir"} {
+			if v, ok := m[key]; ok {
+				parts = append(parts, fmt.Sprintf("%s=%q", key, fmt.Sprint(v)))
+			}
+		}
+		if len(parts) > 0 {
+			joined := strings.Join(parts, " ")
+			if len(joined) > 90 {
+				return joined[:87] + "..."
+			}
+			return joined
+		}
+	}
+	if len(s) > 90 {
+		return s[:87] + "..."
+	}
+	return s
+}
+
+func summarizeToolResult(content string) string {
+	firstLine, _, _ := strings.Cut(strings.TrimSpace(content), "\n")
+	if len(firstLine) > 100 {
+		return firstLine[:97] + "..."
+	}
+	return firstLine
+}

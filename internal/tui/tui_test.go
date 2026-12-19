@@ -1,0 +1,493 @@
+package tui
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"charm.land/bubbles/v2/spinner"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+
+	"ovalcode/internal/config"
+	"ovalcode/internal/core"
+	"ovalcode/internal/llm"
+	"ovalcode/internal/sandbox"
+	"ovalcode/internal/session"
+	"ovalcode/internal/tools"
+)
+
+type stubEngine struct {
+	cfg                *config.Resolved
+	events             chan core.Event
+	sent               []string
+	switched           string
+	selectedProfile    string
+	selectedModel      string
+	catalog            *core.ModelCatalog
+	savedDefaultModel  int
+	savedDefaultThink  int
+	savedDefaultBoth   int
+	thinking           string
+	canceled           bool
+}
+
+func (s *stubEngine) Events() <-chan core.Event  { return s.events }
+func (s *stubEngine) Config() *config.Resolved   { return s.cfg }
+func (s *stubEngine) SendMessage(t string) error { s.sent = append(s.sent, t); return nil }
+func (s *stubEngine) CancelTurn()                { s.canceled = true }
+func (s *stubEngine) SwitchModel(n string) error { s.switched = n; return nil }
+func (s *stubEngine) SelectModel(prof, model string) error {
+	s.selectedProfile = prof
+	s.selectedModel = model
+	return nil
+}
+func (s *stubEngine) DiscoverAllModels(context.Context) (*core.ModelCatalog, error) {
+	if s.catalog != nil {
+		return s.catalog, nil
+	}
+	return &core.ModelCatalog{}, nil
+}
+func (s *stubEngine) SaveDefaultModel() (string, error)    { s.savedDefaultModel++; return "/tmp/settings.json", nil }
+func (s *stubEngine) SaveDefaultThinking() (string, error) { s.savedDefaultThink++; return "/tmp/settings.json", nil }
+func (s *stubEngine) SaveDefaults() (string, error)        { s.savedDefaultBoth++; return "/tmp/settings.json", nil }
+func (s *stubEngine) SetThinking(level string) error {
+	norm, err := config.NormalizeThinkingLevel(level)
+	if err != nil {
+		return err
+	}
+	s.thinking = norm
+	return nil
+}
+func (s *stubEngine) Thinking() string         { return s.thinking }
+func (s *stubEngine) SwitchAgent(string) error { return nil }
+func (s *stubEngine) ListModels(context.Context) ([]string, []llm.ModelInfo, error) {
+	return s.cfg.ModelNames(), nil, nil
+}
+func (s *stubEngine) CompactHistory(context.Context) error { return nil }
+func (s *stubEngine) ResetSandbox(context.Context) error   { return nil }
+func (s *stubEngine) StopSandbox(context.Context) error    { return nil }
+func (s *stubEngine) SandboxStatus(context.Context) (core.SandboxStatusEvent, error) {
+	return core.SandboxStatusEvent{State: "running", DisplayName: "ovalcode-test", NetworkMode: "deny_all"}, nil
+}
+func (s *stubEngine) ClearHistory() error                { return nil }
+func (s *stubEngine) SessionInfo() (string, string, int) { return "sess-1", "/tmp/sess-1.jsonl", 2 }
+func (s *stubEngine) WorkspaceStats() (*session.StatsReport, error) {
+	return &session.StatsReport{
+		Totals: session.Totals{Sessions: 2, Turns: 5, InputTokens: 25000, OutputTokens: 3200, CacheReadTokens: 12000, CostUSD: 0.042},
+		Sandboxes: []session.BucketStats{
+			{Key: "ovalcode-my-game-direct-1234", Totals: session.Totals{Sessions: 2, Turns: 5, InputTokens: 25000, OutputTokens: 3200, CostUSD: 0.042}},
+		},
+	}, nil
+}
+func (s *stubEngine) GlobalStats() (*session.StatsReport, error) {
+	return &session.StatsReport{
+		Totals: session.Totals{Sessions: 4, Turns: 12, InputTokens: 80000, OutputTokens: 9000, CacheReadTokens: 40000, CostUSD: 0.125},
+		Projects: []session.BucketStats{
+			{Key: "/tmp/my-game", Totals: session.Totals{Sessions: 2, Turns: 5, InputTokens: 25000, OutputTokens: 3200, CostUSD: 0.042}},
+		},
+		Models: []session.BucketStats{
+			{Key: "openrouter/meta/muse-ember-1.1", Totals: session.Totals{Sessions: 4, Turns: 12, InputTokens: 80000, OutputTokens: 9000, CostUSD: 0.125}},
+		},
+	}, nil
+}
+
+func TestTUIRenderingEventsAndCommands(t *testing.T) {
+	cfg, err := config.Load(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &stubEngine{
+		cfg:      cfg,
+		events:   make(chan core.Event, 16),
+		thinking: config.ThinkingAuto,
+	}
+
+	app := NewApp(eng)
+	m, _ := app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	app = m.(*App)
+
+	events := []core.Event{
+		core.SessionReadyEvent{
+			SessionID:     "20260701-abc123",
+			Workspace:     "/tmp/my-game",
+			Mode:          sandbox.ModeDirect,
+			Branch:        "main",
+			DirtyTree:     true,
+			ModelProfile:  "openrouter",
+			ModelName:     "meta/muse-ember-1.1",
+			Thinking:      config.ThinkingMedium,
+			AgentName:     "default",
+			SandboxStatus: "running",
+			NetworkMode:   "deny_all",
+		},
+		core.TurnStartedEvent{TurnID: 1},
+		core.ThinkingDeltaEvent{Text: "Checking files"},
+		core.ToolCallStartedEvent{CallID: "c1", Name: "bash", Target: tools.TargetSandbox, ArgsPreview: `command="go test"`},
+		core.ToolOutputChunkEvent{CallID: "c1", Stream: "stdout", Data: "PASS\n"},
+	}
+
+	for _, ev := range events {
+		m, _ = app.Update(coreEventMsg{ev: ev, ok: true})
+		app = m.(*App)
+	}
+
+	// Verify model ID + thinking effort appear prominently on screen.
+	view := app.View()
+	if !strings.Contains(view.Content, "DIRECT RW") {
+		t.Errorf("expected DIRECT RW badge in view:\n%s", view.Content)
+	}
+	if !strings.Contains(view.Content, "meta/muse-ember-1.1") || !strings.Contains(view.Content, "effort:medium") {
+		t.Errorf("expected model ID and effort badge in header:\n%s", view.Content)
+	}
+	// In compact mode, running tool stays collapsed (no jump when finishing!).
+	if strings.Contains(view.Content, "PASS") {
+		t.Errorf("expected running tool output to stay collapsed in compact mode to prevent vertical jump")
+	}
+
+	// Spinner tick should not mutate viewport lines.
+	beforeLines := app.viewport.TotalLineCount()
+	m, _ = app.Update(spinner.TickMsg{})
+	app = m.(*App)
+	if app.viewport.TotalLineCount() != beforeLines {
+		t.Errorf("spinner tick altered viewport line count: %d -> %d", beforeLines, app.viewport.TotalLineCount())
+	}
+
+	// Finish tool & turn.
+	for _, ev := range []core.Event{
+		core.ToolCallFinishedEvent{CallID: "c1", Name: "bash", Target: tools.TargetSandbox, ExitCode: 0, Duration: 25 * time.Millisecond},
+		core.TextDeltaEvent{Text: "All tests pass!"},
+		core.UsageUpdatedEvent{PromptTokens: 400, CompletionTokens: 100, ContextUsed: 500},
+		core.TurnFinishedEvent{TurnID: 1, StopReason: "stop"},
+	} {
+		m, _ = app.Update(coreEventMsg{ev: ev, ok: true})
+		app = m.(*App)
+	}
+
+	if !strings.Contains(app.View().Content, "All tests pass!") {
+		t.Errorf("expected assistant text in view")
+	}
+
+	// Toggle tool expansion via Ctrl+O.
+	m, _ = app.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	app = m.(*App)
+	if !app.expandTools || !strings.Contains(app.View().Content, "PASS") {
+		t.Errorf("expected Ctrl+O to expand tool output PASS")
+	}
+
+	// Test /thinking and /effort aliases.
+	app.handleSlashCommand("/thinking high")
+	if eng.thinking != config.ThinkingHigh {
+		t.Errorf("/thinking high set %q, want high", eng.thinking)
+	}
+	app.handleSlashCommand("/effort low")
+	if eng.thinking != config.ThinkingLow {
+		t.Errorf("/effort low set %q, want low", eng.thinking)
+	}
+	m, _ = app.Update(coreEventMsg{ev: core.ThinkingChangedEvent{Level: config.ThinkingLow}, ok: true})
+	app = m.(*App)
+	if !strings.Contains(app.View().Content, "effort:low") {
+		t.Errorf("expected updated effort:low badge in header")
+	}
+
+	// Test right-side /help drawer: must NOT add entries to chat history, Tab switches tabs, Esc closes.
+	entriesBefore := len(app.entries)
+	app.handleSlashCommand("/help")
+	if !app.helpOpen {
+		t.Fatalf("expected /help to open side drawer")
+	}
+	if len(app.entries) != entriesBefore {
+		t.Errorf("/help should not append chat entries (got %d -> %d)", entriesBefore, len(app.entries))
+	}
+	if !strings.Contains(app.View().Content, "Commands") || !strings.Contains(app.View().Content, "/thinking [lvl] or /effort [lvl]") {
+		t.Errorf("expected right-side Help drawer with combined /thinking or /effort entry:\n%s", app.View().Content)
+	}
+	if strings.Contains(app.View().Content, "Alias for /thinking") {
+		t.Errorf("expected /thinking and /effort to be combined into a single help entry")
+	}
+
+	// Tab to Keys tab.
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	app = m.(*App)
+	if app.helpTab != 1 || !strings.Contains(app.View().Content, "Shift+Enter") {
+		t.Errorf("expected Tab to switch help drawer to Keys tab, tab=%d", app.helpTab)
+	}
+
+	// Tab to Status tab.
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	app = m.(*App)
+	if app.helpTab != 2 || !strings.Contains(app.View().Content, "sess-1.jsonl") {
+		t.Errorf("expected Tab to switch help drawer to Status tab, tab=%d", app.helpTab)
+	}
+
+	// Esc closes help drawer cleanly.
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	app = m.(*App)
+	if app.helpOpen {
+		t.Errorf("expected Esc to close help drawer")
+	}
+
+	// Typing /thinking pops up all thinking/effort levels above composer.
+	app.composer.SetValue("/thinking")
+	app.syncSuggestions()
+	if len(app.suggestions) != len(config.ThinkingLevels) {
+		t.Fatalf("expected %d thinking suggestions, got %d", len(config.ThinkingLevels), len(app.suggestions))
+	}
+	popView := app.View().Content
+	for _, lvl := range config.ThinkingLevels {
+		if !strings.Contains(popView, lvl) {
+			t.Errorf("expected suggestion popup to show level %q:\n%s", lvl, popView)
+		}
+	}
+
+	// Typing `/effort h` filters down to `high`, Down picks it, Enter applies `/effort high`.
+	app.composer.SetValue("/effort h")
+	app.syncSuggestions()
+	if len(app.suggestions) != 1 || app.suggestions[0].label != config.ThinkingHigh {
+		t.Fatalf("expected filtered suggestion [high], got %+v", app.suggestions)
+	}
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	app = m.(*App)
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	app = m.(*App)
+	if eng.thinking != config.ThinkingHigh {
+		t.Errorf("expected Down+Enter on /effort popup to apply high, got %q", eng.thinking)
+	}
+	if len(app.suggestions) != 0 {
+		t.Errorf("expected suggestions popup to clear after applying")
+	}
+
+	// Test /show-thinking and /show-tools side tiles + stacked height exactness + /help overlay restore.
+	app.composer.SetValue("/show-thinking")
+	app.syncSuggestions()
+	if len(app.suggestions) != 2 || app.suggestions[0].label != "on" || app.suggestions[1].label != "off" {
+		t.Fatalf("expected [on, off] suggestions for /show-thinking, got %+v", app.suggestions)
+	}
+	app.composer.Reset()
+	app.syncSuggestions()
+
+	app.handleSlashCommand("/show-thinking on")
+	app.refreshViewport()
+	if !app.showThinkingTile {
+		t.Fatal("expected showThinkingTile=true")
+	}
+	// Thinking streams into the right-side tile and redundant inline placeholder is removed from main viewport.
+	if !strings.Contains(app.View().Content, "Checking files") {
+		t.Errorf("expected live thinking text inside Thinking tile")
+	}
+	if strings.Contains(app.viewport.GetContent(), "[thinking:") {
+		t.Errorf("expected inline [thinking: ...] placeholder to be hidden while Thinking tile is open")
+	}
+
+	// Turn on Tools tile too -> both stack cleanly on the right rail with exact height match.
+	app.handleSlashCommand("/show-tools on")
+	app.refreshViewport()
+	if !app.showToolsTile {
+		t.Fatal("expected showToolsTile=true")
+	}
+	rail := app.renderRightRail(app.rightRailWidth(), app.viewport.Height())
+	if gotH, wantH := lipgloss.Height(rail), app.viewport.Height(); gotH != wantH {
+		t.Errorf("stacked right rail height = %d, want exact viewport height %d", gotH, wantH)
+	}
+	if !strings.Contains(rail, "Thinking") || !strings.Contains(rail, "Tools") || !strings.Contains(rail, "PASS") {
+		t.Errorf("expected both Thinking and Tools tiles with output PASS:\n%s", rail)
+	}
+
+	// Opening /help overlays the right rail without destroying open tiles; Esc restores them.
+	app.handleSlashCommand("/help")
+	if !app.helpOpen {
+		t.Fatal("expected helpOpen=true")
+	}
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	app = m.(*App)
+	if app.helpOpen || !app.showThinkingTile || !app.showToolsTile {
+		t.Errorf("expected Esc from /help to keep Thinking & Tools tiles open: help=%v think=%v tools=%v",
+			app.helpOpen, app.showThinkingTile, app.showToolsTile)
+	}
+
+	// Turning both off restores full width to main viewport.
+	app.handleSlashCommand("/show-thinking off")
+	app.handleSlashCommand("/show-tools off")
+	if app.rightRailWidth() != 0 {
+		t.Errorf("expected rightRailWidth=0 after closing all side tiles, got %d", app.rightRailWidth())
+	}
+
+	// Verify Thinking tile is generously wide on 140-col terminal and wraps at word boundaries (never splits "Minecraft").
+	m, _ = app.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	app = m.(*App)
+	app.handleSlashCommand("/show-thinking on")
+	m, _ = app.Update(coreEventMsg{
+		ev: core.ThinkingDeltaEvent{
+			Text: "We are designing a voxel world renderer inspired by Minecraft with chunk meshing and ambient occlusion for smooth terrain.",
+		},
+		ok: true,
+	})
+	app = m.(*App)
+	if rw := app.rightRailWidth(); rw < 58 {
+		t.Errorf("expected wider right rail on 140-col terminal, got %d", rw)
+	}
+	renderedThinking := app.thinkingVP.GetContent()
+	if !strings.Contains(renderedThinking, "Minecraft") {
+		t.Errorf("expected word-boundary wrapping to preserve whole word 'Minecraft', got:\n%s", renderedThinking)
+	}
+
+	// Test interactive /model picker across multiple providers (OpenRouter + local oMLX).
+	eng.catalog = &core.ModelCatalog{
+		Providers: []core.ProviderProbeStatus{
+			{ProfileName: "openrouter", Dialect: config.DialectOpenAICompat, Reachable: true, ModelCount: 2},
+			{ProfileName: "local-omlx", Dialect: config.DialectOpenAICompat, Reachable: true, ModelCount: 2},
+		},
+		Entries: []core.ModelCatalogEntry{
+			{ProfileName: "openrouter", Dialect: config.DialectOpenAICompat, ModelID: "meta/muse-ember-1.1", ContextWindow: 1000000, IsActive: true, IsDefault: true},
+			{ProfileName: "openrouter", Dialect: config.DialectOpenAICompat, ModelID: "anthropic/claude-sonnet-4", ContextWindow: 200000},
+			{ProfileName: "local-omlx", Dialect: config.DialectOpenAICompat, ModelID: "qwen3-coder-30b-mlx", ContextWindow: 65536},
+			{ProfileName: "local-omlx", Dialect: config.DialectOpenAICompat, ModelID: "gemma-4-27b-mlx", ContextWindow: 65536},
+		},
+	}
+
+	discCmd := app.handleSlashCommand("/model")
+	if !app.modelPickerOpen || discCmd == nil {
+		t.Fatalf("expected /model to open interactive Model Picker and return discovery cmd")
+	}
+	m, _ = app.Update(discCmd())
+	app = m.(*App)
+
+	pickerView := app.View().Content
+	if !strings.Contains(pickerView, "openrouter") || !strings.Contains(pickerView, "local-omlx") || !strings.Contains(pickerView, "qwen3-coder-30b-mlx") {
+		t.Errorf("expected both cloud and local models in /model picker:\n%s", pickerView)
+	}
+
+	// Filter to "omlx gemma", press Enter -> session-only swap (does NOT save default!).
+	app.modelFilter.SetValue("omlx gemma")
+	app.clampModelPickerCursor()
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	app = m.(*App)
+	if app.modelPickerOpen {
+		t.Errorf("expected Enter to close Model Picker")
+	}
+	if eng.selectedProfile != "local-omlx" || eng.selectedModel != "gemma-4-27b-mlx" {
+		t.Errorf("expected session swap to local-omlx/gemma-4-27b-mlx, got %q/%q", eng.selectedProfile, eng.selectedModel)
+	}
+	if eng.savedDefaultModel != 0 {
+		t.Errorf("Enter should NOT save default model (savedDefaultModel=%d)", eng.savedDefaultModel)
+	}
+
+	// Open /model again, filter to "claude", press Ctrl+D -> swaps AND saves as default!
+	discCmd = app.handleSlashCommand("/model")
+	m, _ = app.Update(discCmd())
+	app = m.(*App)
+	app.modelFilter.SetValue("claude")
+	app.clampModelPickerCursor()
+	m, _ = app.Update(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
+	app = m.(*App)
+	if eng.selectedProfile != "openrouter" || eng.selectedModel != "anthropic/claude-sonnet-4" || eng.savedDefaultModel != 1 {
+		t.Errorf("expected Ctrl+D to swap & save default, got %q/%q saved=%d", eng.selectedProfile, eng.selectedModel, eng.savedDefaultModel)
+	}
+
+	// Test /default, /default model, /default effort commands.
+	app.handleSlashCommand("/default effort")
+	app.handleSlashCommand("/default model")
+	app.handleSlashCommand("/default")
+	if eng.savedDefaultThink != 1 || eng.savedDefaultModel != 2 || eng.savedDefaultBoth != 1 {
+		t.Errorf("unexpected /default save counts: model=%d think=%d both=%d", eng.savedDefaultModel, eng.savedDefaultThink, eng.savedDefaultBoth)
+	}
+
+	// Test rich telemetry footer rendering (in/out tokens, cache %, cost $, context %, TTFT, TPS).
+	m, _ = app.Update(coreEventMsg{
+		ev: core.UsageUpdatedEvent{
+			PromptTokens:      10000,
+			CompletionTokens:  1500,
+			CacheReadTokens:   6400,
+			CostUSD:           0.014,
+			TTFT:              1200 * time.Millisecond,
+			GenTPS:            58.4,
+			PromptTPS:         410.0,
+			TotalInputTokens:  12400,
+			TotalOutputTokens: 1800,
+			TotalCacheRead:    7936,
+			TotalCostUSD:      0.014,
+			ContextUsed:       14200,
+			ContextLimit:      1000000,
+		},
+		ok: true,
+	})
+	app = m.(*App)
+	footer := app.renderFooter()
+	for _, want := range []string{"↑12.4k", "↓1.8k", "R64%", "$0.014", "14.2k/1.0M", "1.2s", "58t/s"} {
+		if !strings.Contains(footer, want) {
+			t.Errorf("expected footer to contain %q, got:\n%s", want, footer)
+		}
+	}
+
+	// Test scrolling inside the Thinking side tile (both via F2 keyboard focus and mouse wheel) + sticky pause!
+	app.handleSlashCommand("/show-thinking on")
+	var longThinking strings.Builder
+	for i := 1; i <= 60; i++ {
+		longThinking.WriteString("Reasoning step line number ")
+		longThinking.WriteString(strings.Repeat("word ", 4))
+		longThinking.WriteByte('\n')
+	}
+	m, _ = app.Update(coreEventMsg{ev: core.ThinkingDeltaEvent{Text: longThinking.String()}, ok: true})
+	app = m.(*App)
+
+	if !app.followThinking || !app.thinkingVP.AtBottom() {
+		t.Fatalf("expected Thinking tile to auto-scroll to bottom initially")
+	}
+	bottomOffset := app.thinkingVP.YOffset()
+	if bottomOffset <= 0 {
+		t.Fatalf("expected Thinking tile to have scrollable overflow, YOffset=%d", bottomOffset)
+	}
+
+	// Press F2 to focus Thinking tile, then PgUp to scroll up.
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyF2})
+	app = m.(*App)
+	if app.focusedTile != "thinking" {
+		t.Fatalf("expected F2 to focus thinking tile, got %q", app.focusedTile)
+	}
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyPgUp})
+	app = m.(*App)
+	if app.thinkingVP.YOffset() >= bottomOffset || app.followThinking {
+		t.Fatalf("expected PgUp to scroll Thinking tile up and pause auto-scroll: offset=%d bottom=%d follow=%v",
+			app.thinkingVP.YOffset(), bottomOffset, app.followThinking)
+	}
+	pausedOffset := app.thinkingVP.YOffset()
+
+	// New incoming thinking delta must NOT yank user back to bottom while scrolled up!
+	m, _ = app.Update(coreEventMsg{ev: core.ThinkingDeltaEvent{Text: "More live thoughts arriving...\n"}, ok: true})
+	app = m.(*App)
+	if app.thinkingVP.YOffset() != pausedOffset {
+		t.Errorf("incoming thinking delta yanked scrolled-up Thinking tile from %d to %d", pausedOffset, app.thinkingVP.YOffset())
+	}
+
+	// Mouse wheel down over right rail scrolls Thinking tile; End jumps back to bottom & resumes follow.
+	m, _ = app.Update(tea.MouseWheelMsg{X: app.viewport.Width() + 4, Y: 5, Button: tea.MouseWheelDown})
+	app = m.(*App)
+	if app.thinkingVP.YOffset() <= pausedOffset {
+		t.Errorf("expected mouse wheel down over Thinking tile to scroll down from %d, got %d", pausedOffset, app.thinkingVP.YOffset())
+	}
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyEnd})
+	app = m.(*App)
+	if !app.followThinking || !app.thinkingVP.AtBottom() {
+		t.Errorf("expected End key to jump to bottom and resume followThinking")
+	}
+
+	// Esc returns focus cleanly to composer.
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	app = m.(*App)
+	if app.focusedTile != "" {
+		t.Errorf("expected Esc to return focus to composer, got %q", app.focusedTile)
+	}
+
+	// Test /stats opens the Stats tab with session, project/sandbox, and global cost/token tallies.
+	app.handleSlashCommand("/stats")
+	if !app.helpOpen || app.helpTab != 3 {
+		t.Fatalf("expected /stats to open drawer on Stats tab (3), open=%v tab=%d", app.helpOpen, app.helpTab)
+	}
+	statsView := app.View().Content
+	for _, want := range []string{"This Session", "This Project", "All Projects (Global)", "$0.042", "$0.125", "ovalcode-my-game-direct-1234"} {
+		if !strings.Contains(statsView, want) {
+			t.Errorf("expected /stats drawer to contain %q:\n%s", want, statsView)
+		}
+	}
+}

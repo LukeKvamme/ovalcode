@@ -1,0 +1,10 @@
+# Built binaries
+/oval
+/oval.exe
+/ovalcode
+/ovalcode.exe
+*.test
+*.out
+
+# Local runtime scratch
+.oval/scratch/

@@ -1,0 +1,204 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"ovalcode/internal/config"
+	"ovalcode/internal/llm"
+	"ovalcode/internal/sandbox"
+)
+
+type ExecutionTarget string
+
+const (
+	TargetSandbox ExecutionTarget = "sandbox"
+	TargetHost    ExecutionTarget = "host"
+)
+
+var (
+	ErrHostToolNotAllowed = errors.New("tools: host execution not allowlisted")
+	ErrDuplicateTool      = errors.New("tools: duplicate tool name")
+)
+
+// ExecEnv provides execution capabilities and limits for a tool invocation.
+type ExecEnv struct {
+	Sandbox        sandbox.Instance
+	MaxOutputBytes int
+	DefaultTimeout time.Duration
+	OnOutput       func(stream string, chunk []byte)
+}
+
+func (e ExecEnv) maxBytes() int {
+	if e.MaxOutputBytes > 0 {
+		return e.MaxOutputBytes
+	}
+	return config.DefaultMaxOutputBytes
+}
+
+func (e ExecEnv) defaultTimeout() time.Duration {
+	if e.DefaultTimeout > 0 {
+		return e.DefaultTimeout
+	}
+	return time.Duration(config.DefaultCmdTimeoutSec) * time.Second
+}
+
+// Result is returned by Tool.Execute.
+type Result struct {
+	Content   string
+	ExitCode  int
+	IsError   bool
+	Truncated bool
+}
+
+// Tool is one callable agent capability.
+type Tool interface {
+	Name() string
+	Description() string
+	Parameters() json.RawMessage
+	Target() ExecutionTarget
+	ReadOnly() bool
+	Execute(ctx context.Context, env ExecEnv, rawArgs json.RawMessage) Result
+}
+
+// Registry stores available tools and enforces the sandbox-by-default / host-allowlist boundary.
+type Registry struct {
+	tools       map[string]Tool
+	hostAllowed map[string]bool
+}
+
+// NewRegistry creates a Registry where only tools named in hostAllowlist may register with TargetHost.
+func NewRegistry(hostAllowlist []string) *Registry {
+	allowed := make(map[string]bool, len(hostAllowlist))
+	for _, name := range hostAllowlist {
+		if n := strings.TrimSpace(name); n != "" {
+			allowed[n] = true
+		}
+	}
+	return &Registry{
+		tools:       make(map[string]Tool),
+		hostAllowed: allowed,
+	}
+}
+
+// Register validates and registers t. Any TargetHost tool not present in the trusted allowlist is rejected.
+func (r *Registry) Register(t Tool) error {
+	name := strings.TrimSpace(t.Name())
+	if name == "" {
+		return errors.New("tools: tool name must not be empty")
+	}
+	if _, exists := r.tools[name]; exists {
+		return fmt.Errorf("%w: %q", ErrDuplicateTool, name)
+	}
+
+	target := normalizedTarget(t.Target())
+	if target == TargetHost && !r.hostAllowed[name] {
+		return fmt.Errorf("%w: tool %q requires explicit inclusion in global tools.host_allowlist", ErrHostToolNotAllowed, name)
+	}
+	if target != TargetSandbox && target != TargetHost {
+		return fmt.Errorf("tools: invalid execution target %q for tool %q", target, name)
+	}
+
+	r.tools[name] = t
+	return nil
+}
+
+// Get retrieves a registered tool by name.
+func (r *Registry) Get(name string) (Tool, bool) {
+	t, ok := r.tools[name]
+	return t, ok
+}
+
+// Definitions returns deterministic, name-sorted LLM tool schemas.
+func (r *Registry) Definitions() []llm.ToolDefinition {
+	names := make([]string, 0, len(r.tools))
+	for name := range r.tools {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	defs := make([]llm.ToolDefinition, 0, len(names))
+	for _, name := range names {
+		t := r.tools[name]
+		defs = append(defs, llm.ToolDefinition{
+			Name:        t.Name(),
+			Description: t.Description(),
+			Parameters:  t.Parameters(),
+		})
+	}
+	return defs
+}
+
+// Execute invokes a registered tool by name, returning structured IsError results for unknown
+// tools or malformed arguments so local and cloud models can self-correct.
+func (r *Registry) Execute(ctx context.Context, env ExecEnv, name string, rawArgs json.RawMessage) (Result, ExecutionTarget) {
+	t, ok := r.tools[name]
+	if !ok {
+		return Result{
+			Content: fmt.Sprintf("error: unknown tool %q. Available tools: %s", name, strings.Join(r.Names(), ", ")),
+			IsError: true,
+		}, TargetSandbox
+	}
+	target := normalizedTarget(t.Target())
+	if target == TargetSandbox && env.Sandbox == nil {
+		return Result{
+			Content: "error: sandbox is not initialized",
+			IsError: true,
+		}, target
+	}
+	if len(rawArgs) == 0 {
+		rawArgs = json.RawMessage(`{}`)
+	}
+	if !json.Valid(rawArgs) {
+		return Result{
+			Content: fmt.Sprintf("error: invalid JSON arguments for tool %q: %s", name, string(rawArgs)),
+			IsError: true,
+		}, target
+	}
+
+	res := t.Execute(ctx, env, rawArgs)
+	if truncated, didTruncate := TruncateOutput(res.Content, env.maxBytes()); didTruncate {
+		res.Content = truncated
+		res.Truncated = true
+	}
+	return res, target
+}
+
+// Names returns sorted registered tool names.
+func (r *Registry) Names() []string {
+	names := make([]string, 0, len(r.tools))
+	for k := range r.tools {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	return names
+}
+
+func normalizedTarget(t ExecutionTarget) ExecutionTarget {
+	if t == "" {
+		return TargetSandbox
+	}
+	return t
+}
+
+// TruncateOutput bounds output to maxBytes while keeping both the beginning and the tail
+// (where compiler errors and test failure summaries usually appear).
+func TruncateOutput(s string, maxBytes int) (string, bool) {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s, false
+	}
+	markerReserve := 96
+	if maxBytes <= markerReserve {
+		return s[:maxBytes], true
+	}
+	budget := maxBytes - markerReserve
+	headLen := (budget * 60) / 100
+	tailLen := budget - headLen
+	omitted := len(s) - headLen - tailLen
+	return fmt.Sprintf("%s\n... [truncated %d bytes of output] ...\n%s", s[:headLen], omitted, s[len(s)-tailLen:]), true
+}
