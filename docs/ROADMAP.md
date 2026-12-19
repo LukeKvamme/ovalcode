@@ -74,3 +74,40 @@ Because `internal/core.Engine` has zero UI dependencies, all Phase 3 frontends a
 ### Phase 3E — MCP Tools & Direct-API Pricing Fallback
 - **MCP Integration**: Carefully evaluate trust boundaries before wiring MCP servers — host-side stdio MCP servers run *outside* the microVM (see Docker Sandboxes isolation docs), so any host-side MCP tool MUST be gated by the explicit global `tools.host_allowlist` invariant!
 - **Per-Provider Pricing Fallback Table**: Currently OpenRouter reports exact `usage.cost` live. For direct Anthropic and OpenAI APIs (which return token counts without `cost`), optionally add an overridable pricing map in `~/.oval/settings.json` (or `internal/llm/pricing.go`) to compute estimated USD cost for direct API keys as well.
+
+---
+
+## TUI Ergonomics & Self-Documentation Backlog
+
+*(Ordered by implementation priority — Rich Formatting is intentionally last.)*
+
+### 1. Embedded Self-Documentation (`~/.oval/documentation/`)
+**Goal**: Let `ovalcode` accurately explain its own architecture, config schemas, CLI flags, slash commands, and capabilities from **any** project directory without bloating every turn's prompt.
+**Files**: `internal/docs/` (new, `//go:embed`), `internal/config/config.go`, `internal/tools/docs_tool.go`, `internal/core/engine.go`
+- Embed `README.md`, `AGENTS.md`, and `docs/*.md` into the single Go binary via `//go:embed`, and automatically sync/refresh them into `~/.oval/documentation/` on `oval` startup / `oval init` / `make install` (single-binary portability, never goes stale after upgrades).
+- **Do NOT inject full docs into the system prompt** (would waste 6K–10K tokens/turn on local models). Instead:
+  - Add a 1-line index in `buildSystemPromptLocked()`'s Runtime Environment section noting self-docs are available via the read-only `oval_docs` tool.
+  - Register a strictly read-only host tool `oval_docs` (`ReadOnly: true`, `NeedsApproval: false`) scoped exclusively to `~/.oval/documentation/*.md` (zero access to `~/.oval/settings.json` or `~/.oval/sessions/`), supporting topic listing and reading/searching sections on demand.
+
+### 2. Clipboard Copying (`/copy` + Terminal Mouse Highlight-to-Copy)
+**Goal**: Make copying agent answers or code snippets effortless in a pure terminal TUI (zero Electron).
+**Files**: `internal/tui/clipboard.go` (new), `internal/tui/selection.go` (new), `internal/tui/model.go`
+- **Cross-Platform Clipboard Writer (`clipboard.go`)**:
+  - Emit **OSC 52** (`\x1b]52;c;<base64>\x07`) — supported natively in Windows Terminal (WSL2), Ghostty, Kitty, Alacritty, WezTerm, iTerm2, tmux, and over SSH — paired with native host clipboard fallback (`clip.exe` on WSL2/Windows, `pbcopy` on macOS, `wl-copy`/`xclip`/`xsel` on Linux).
+- **Part A — `/copy` Slash Command**:
+  - `/copy` collects **all assistant output chunks produced since the last user prompt** (`entryUser` → end of `a.entries`, combining multi-step assistant blocks from the entire turn with `\n\n`) and copies clean raw text to the clipboard with a footer confirmation toast (`✓ Copied 1.4k chars`).
+  - Optional arguments: `/copy code` (copies the last fenced code block from the turn), `/copy all` (full session transcript).
+- **Part B — Pane-Aware Terminal Highlight-to-Copy (`selection.go`)**:
+  - Handle Bubble Tea v2 `tea.MouseClickMsg` (press) + `tea.MouseMotionMsg` (drag) + `tea.MouseReleaseMsg` (release) inside the Chat viewport (and Thinking/Tools tiles):
+    - Map `(X, Y)` + `viewport.YOffset()` strictly within that pane's boundaries (never bleeding horizontally across the right-rail border!).
+    - Highlight the dragged character range live while dragging.
+    - On mouse release, strip ANSI styling & trailing padding, copy the exact highlighted text automatically to the clipboard via OSC 52 + host fallback, and flash a subtle `"✓ Copied N chars"` footer toast.
+
+### 3. Rich Terminal Output Formatting — Markdown Tables, Syntax Highlighting & Mermaid Diagrams *(Planned Last)*
+**Goal**: Render Markdown tables, code blocks, and Mermaid diagrams readably inside the terminal instead of raw text.
+**Files**: `internal/tui/markdown.go` (new), `internal/tui/mermaid.go` (new), `internal/tui/model.go`
+- **Markdown & Tables**:
+  - Render headings, bold/italic, lists, inline code, syntax-highlighted fenced code blocks, and dynamically width-fitted Unicode box-drawn tables (`┌───┬───┐` / `│ … │ … │`) sized to `viewport.Width()` without mid-word breaks or flicker during streaming.
+  - Preserve raw Markdown source in `viewEntry.text` so `/copy` and JSONL transcripts remain lossless!
+- **Mermaid Diagrams**:
+  - Detect ```` ```mermaid ```` blocks and render readable Unicode/ASCII box-and-arrow diagrams in pure Go (starting with `flowchart`/`graph TD|LR` and `sequenceDiagram`), with graceful fallback to highlighted source and preserving original Mermaid syntax for `/copy`.
