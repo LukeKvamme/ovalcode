@@ -255,6 +255,12 @@ type App struct {
 	toolIdxByID   map[string]int
 	inputHistory  []string
 	historyCursor int
+
+	paneRaw     map[string]string
+	sel         textSelection
+	toastMsg    string
+	toastSeq    int
+	clipboardFn func(string) error // optional test hook to intercept clipboard writes
 }
 
 // NewApp creates a new Bubble Tea model bound to eng.
@@ -346,6 +352,7 @@ func NewApp(eng EngineClient) *App {
 		followThinking:   true,
 		followTools:      true,
 		toolIdxByID:      make(map[string]int),
+		paneRaw:          make(map[string]string, 4),
 	}
 }
 
@@ -486,12 +493,30 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.gitMsg = "✓ AI drafted commit message (edit or press Enter)"
 		return a, nil
 
+	case copyToastClearMsg:
+		if m.seq == a.toastSeq {
+			a.toastMsg = ""
+		}
+		return a, nil
+
+	case clipboardResultMsg:
+		// Native host fallback runs in parallel with OSC 52; ignore non-fatal fallback errors.
+		return a, nil
+
 	case tea.MouseWheelMsg:
 		return a.handleMouseWheel(m)
 
 	case tea.MouseClickMsg:
 		a.handleMouseClick(m)
+		a.handleSelectionClick(m)
 		return a, nil
+
+	case tea.MouseMotionMsg:
+		a.handleSelectionMotion(m)
+		return a, nil
+
+	case tea.MouseReleaseMsg:
+		return a, a.handleSelectionRelease(m)
 
 	case tea.KeyPressMsg:
 		key := m.String()
@@ -826,6 +851,7 @@ var slashCommands = []slashCmdMeta{
 	{name: "/stats", desc: "cumulative session, project, sandbox & global cost/tokens", insertText: "/stats", primary: true},
 	{name: "/git", desc: "stage, diff, commit, sync (fetch/pull/push) & worktrees", insertText: "/git", primary: true},
 	{name: "/sandbox", desc: "manage workspace microVM (status, reset, stop)", insertText: "/sandbox ", primary: true},
+	{name: "/copy", desc: "copy last agent turn output (/copy, /copy code, /copy all)", insertText: "/copy", primary: true},
 	{name: "/compact", desc: "compact now, or set auto-compact limit (e.g. /compact 70%)", insertText: "/compact", primary: true},
 	{name: "/new", desc: "start a fresh session (keeps sandbox)", insertText: "/new", primary: true},
 	{name: "/help", desc: "toggle right-side help guide", insertText: "/help", primary: true},
@@ -1079,6 +1105,27 @@ func (a *App) computeSuggestions() []suggestion {
 			}
 			return out
 		}
+	}
+
+	// /copy -> show copy scopes when user adds a trailing space (pressing Enter on bare /copy copies last turn immediately).
+	if strings.HasPrefix(lower, "/copy ") {
+		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/copy"))
+		copyOpts := []struct{ label, desc, insert string }{
+			{"turn", "copy all assistant output since your last prompt (default)", "/copy"},
+			{"code", "copy the last fenced code block from the latest turn", "/copy code"},
+			{"all", "copy the full session conversation transcript", "/copy all"},
+		}
+		var out []suggestion
+		for _, o := range copyOpts {
+			if argPrefix == "" || strings.HasPrefix(o.label, argPrefix) {
+				out = append(out, suggestion{
+					label:       o.label,
+					description: o.desc,
+					insertText:  o.insert,
+				})
+			}
+		}
+		return out
 	}
 
 	// /agent -> show configured agent personas
@@ -1527,6 +1574,9 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 			return nil
 		}
 
+	case "/copy":
+		return a.handleCopyCommand(arg)
+
 	case "/settings", "/set":
 		if a.settingsOpen {
 			a.closeSettings()
@@ -1873,23 +1923,33 @@ func (a *App) renderFooter() string {
 	}
 	segs = append(segs, state)
 
-	// 5. Contextual key hint
-	hint := "Ctrl+O tools • /settings • /help"
-	switch {
-	case a.sessionPickerOpen:
-		hint = "Type search • Enter resume • Ctrl+R refresh • Esc close"
-	case a.settingsOpen:
-		hint = "↑/↓ move • Space/Enter toggle • Esc close"
-	case a.modelPickerOpen:
-		hint = "Enter swap • Ctrl+D default • Esc close"
-	case a.helpOpen:
-		hint = "Tab tab • Esc close help"
-	case a.focusedTile != "":
-		hint = fmt.Sprintf("[%s scroll] ↑/↓ PgUp/PgDn • Esc back", a.focusedTile)
-	case a.showThinkingTile || a.showToolsTile:
-		hint = "F2/Alt+↑↓ scroll tile • /settings • /help"
+	// 5. Contextual key hint (or temporary copy/status toast)
+	if a.toastMsg != "" {
+		toastStyle := a.theme.statusRunning.Bold(true)
+		if strings.HasPrefix(a.toastMsg, "✖") {
+			toastStyle = a.theme.statusStopped.Bold(true)
+		} else if !strings.HasPrefix(a.toastMsg, "✓") {
+			toastStyle = a.theme.warnBanner
+		}
+		segs = append(segs, toastStyle.Render(a.toastMsg))
+	} else {
+		hint := "Ctrl+O tools • /copy • /settings • /help"
+		switch {
+		case a.sessionPickerOpen:
+			hint = "Type search • Enter resume • Ctrl+R refresh • Esc close"
+		case a.settingsOpen:
+			hint = "↑/↓ move • Space/Enter toggle • Esc close"
+		case a.modelPickerOpen:
+			hint = "Enter swap • Ctrl+D default • Esc close"
+		case a.helpOpen:
+			hint = "Tab tab • Esc close help"
+		case a.focusedTile != "":
+			hint = fmt.Sprintf("[%s scroll] ↑/↓ PgUp/PgDn • Esc back", a.focusedTile)
+		case a.showThinkingTile || a.showToolsTile:
+			hint = "Drag to copy • /copy • F2/Alt+↑↓ tile • /help"
+		}
+		segs = append(segs, hint)
 	}
-	segs = append(segs, hint)
 
 	line := strings.Join(segs, " │ ")
 	return a.theme.footerBar.Width(a.width).MaxWidth(a.width).MaxHeight(1).Render(line)
@@ -1936,6 +1996,7 @@ func (a *App) refreshHelpContent() {
 			row("/settings", "Toggle Thinking/Tools tiles, auto-resume, defaults & sandbox lifecycle"),
 			row("/git [changes|sync|worktrees]", "Stage, diff, commit, fetch/pull/push & manage worktrees"),
 			row("/sandbox [status|reset|stop]", "Inspect, recreate, or stop workspace microVM"),
+			row("/copy [code|all]", "Copy all assistant output since your last prompt (or last code block / transcript)"),
 			row("/stats", "Cumulative Session / Project / Sandbox / Global cost & tokens"),
 			row("/compact [N%|off]", "Compact now, or set post-turn auto-compact threshold (e.g. /compact 70%)"),
 			row("/new  (or /clear)", "Start a fresh session (keeps sandbox)"),
@@ -1948,6 +2009,7 @@ func (a *App) refreshHelpContent() {
 			row("Shift+Enter  (or Ctrl+J)", "Insert newline"),
 			row("Ctrl+O", "Expand / collapse inline tool & thinking logs"),
 			row("Mouse Wheel", "Scroll Chat, Thinking, Tools, or Help pane under cursor"),
+			row("Click + Drag", "Highlight text within Chat, Thinking, Tools, or Help to auto-copy on release"),
 			row("F2  (or click tile)", "Cycle keyboard scroll focus (Chat ↔ Thinking ↔ Tools)"),
 			row("Alt+↑/↓ / Alt+PgUp/PgDn", "Scroll Thinking/Tools tile without leaving composer"),
 			row("PgUp / PgDn", "Scroll focused pane"),
@@ -2026,7 +2088,7 @@ func (a *App) refreshHelpContent() {
 		body = a.renderStatsTab(innerW)
 	}
 
-	a.helpVP.SetContent(body)
+	a.setPaneContent("help", body)
 }
 
 func (a *App) renderStatsTab(innerW int) string {
@@ -2206,8 +2268,8 @@ func (a *App) refreshViewport() {
 		}
 		blocks = append(blocks, a.renderEntry(ent))
 	}
-	a.viewport.SetContent(strings.Join(blocks, "\n\n"))
-	if a.followBottom {
+	a.setPaneContent("chat", strings.Join(blocks, "\n\n"))
+	if a.followBottom && !(a.sel.active && a.sel.pane == "chat") {
 		a.viewport.GotoBottom()
 	}
 
@@ -2237,10 +2299,10 @@ func (a *App) refreshSideTiles() {
 			blocks = append(blocks, proseStyle.Render(strings.TrimSpace(ent.text)))
 		}
 		if len(blocks) == 0 {
-			a.thinkingVP.SetContent(a.theme.metaMuted.Width(innerW).Render("Live model reasoning streams here.\n\nUse /effort high (or /thinking high) to increase reasoning."))
+			a.setPaneContent("thinking", a.theme.metaMuted.Width(innerW).Render("Live model reasoning streams here.\n\nUse /effort high (or /thinking high) to increase reasoning."))
 		} else {
-			a.thinkingVP.SetContent(strings.Join(blocks, "\n"))
-			if a.followThinking {
+			a.setPaneContent("thinking", strings.Join(blocks, "\n"))
+			if a.followThinking && !(a.sel.active && a.sel.pane == "thinking") {
 				a.thinkingVP.GotoBottom()
 			}
 		}
@@ -2266,14 +2328,14 @@ func (a *App) refreshSideTiles() {
 			lastToolTurn = turnNum
 		}
 		if len(blocks) == 0 {
-			a.toolsVP.SetContent(a.theme.metaMuted.Width(innerW).Render("Live sandbox tool calls stream here.\n\nPress Ctrl+O to expand or collapse tool output."))
+			a.setPaneContent("tools", a.theme.metaMuted.Width(innerW).Render("Live sandbox tool calls stream here.\n\nPress Ctrl+O to expand or collapse tool output."))
 		} else {
 			sep := "\n"
 			if a.expandTools {
 				sep = "\n\n"
 			}
-			a.toolsVP.SetContent(strings.Join(blocks, sep))
-			if a.followTools {
+			a.setPaneContent("tools", strings.Join(blocks, sep))
+			if a.followTools && !(a.sel.active && a.sel.pane == "tools") {
 				a.toolsVP.GotoBottom()
 			}
 		}

@@ -85,19 +85,12 @@ Because `internal/core.Engine` has zero UI dependencies, all Phase 3 frontends a
 **Files**: `docsembed.go`, `internal/selfdocs/selfdocs.go`, `internal/tools/docs_tool.go`, `internal/core/engine.go`, `cmd/oval/main.go`
 - Shipped: `README.md`, `AGENTS.md`, and `docs/*.md` are embedded via `//go:embed` (`docsembed.go`) and auto-synced to `~/.oval/documentation/` on launch/`oval init`/`oval doctor` (pruning stale managed docs via `.manifest.json` while preserving custom user `.md` notes). Exposed read-only jailed `oval_docs` (`list`/`read`/`search`) with a 1-line runtime pointer in `buildSystemPromptLocked()`, plus a doc-drift unit test and maintenance rule in `AGENTS.md`.
 
-### 2. Clipboard Copying (`/copy` + Terminal Mouse Highlight-to-Copy)
-**Goal**: Make copying agent answers or code snippets effortless in a pure terminal TUI (zero Electron).
-**Files**: `internal/tui/clipboard.go` (new), `internal/tui/selection.go` (new), `internal/tui/model.go`
-- **Cross-Platform Clipboard Writer (`clipboard.go`)**:
-  - Emit **OSC 52** (`\x1b]52;c;<base64>\x07`) — supported natively in Windows Terminal (WSL2), Ghostty, Kitty, Alacritty, WezTerm, iTerm2, tmux, and over SSH — paired with native host clipboard fallback (`clip.exe` on WSL2/Windows, `pbcopy` on macOS, `wl-copy`/`xclip`/`xsel` on Linux).
-- **Part A — `/copy` Slash Command**:
-  - `/copy` collects **all assistant output chunks produced since the last user prompt** (`entryUser` → end of `a.entries`, combining multi-step assistant blocks from the entire turn with `\n\n`) and copies clean raw text to the clipboard with a footer confirmation toast (`✓ Copied 1.4k chars`).
-  - Optional arguments: `/copy code` (copies the last fenced code block from the turn), `/copy all` (full session transcript).
-- **Part B — Pane-Aware Terminal Highlight-to-Copy (`selection.go`)**:
-  - Handle Bubble Tea v2 `tea.MouseClickMsg` (press) + `tea.MouseMotionMsg` (drag) + `tea.MouseReleaseMsg` (release) inside the Chat viewport (and Thinking/Tools tiles):
-    - Map `(X, Y)` + `viewport.YOffset()` strictly within that pane's boundaries (never bleeding horizontally across the right-rail border!).
-    - Highlight the dragged character range live while dragging.
-    - On mouse release, strip ANSI styling & trailing padding, copy the exact highlighted text automatically to the clipboard via OSC 52 + host fallback, and flash a subtle `"✓ Copied N chars"` footer toast.
+### 2. Clipboard Copying (`/copy` + Terminal Mouse Highlight-to-Copy) — **DONE**
+**Files**: `internal/tui/clipboard.go`, `internal/tui/selection.go`, `internal/tui/clipboard_test.go`, `internal/tui/model.go`
+- Shipped:
+  - Cross-platform clipboard writer combining instant **OSC 52** (`tea.SetClipboard`) with async native host fallbacks (`win32yank.exe`, `clip.exe` for ASCII / UTF-8 `powershell.exe Set-Clipboard` for non-ASCII on WSL2, `pbcopy` on macOS, `wl-copy`/`xclip`/`xsel` on Linux) and an auto-expiring 3s footer confirmation toast (`✓ Copied ...`).
+  - **`/copy`** (all assistant output since last user prompt, joining multi-step assistant blocks), **`/copy code`** (last fenced code block), and **`/copy all`** (full Markdown transcript), plus predictive `/copy ` popup suggestions.
+  - Pane-aware terminal mouse highlight-to-copy (`MouseClickMsg` + `MouseMotionMsg` + `MouseReleaseMsg`) across **Chat**, **Thinking**, **Tools**, and **Help** viewports: clamps strictly inside the clicked pane (never bleeding across the right-rail border), highlights live with SGR-preserving Tokyo Night blue, gently auto-scrolls at pane edges, strips ANSI & trailing padding on release, and auto-copies to clipboard.
 
 ### 3. Rich Terminal Output Formatting — Markdown Tables, Syntax Highlighting & Mermaid Diagrams *(Planned Last)*
 **Goal**: Render Markdown tables, code blocks, and Mermaid diagrams readably inside the terminal instead of raw text.
