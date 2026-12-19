@@ -191,6 +191,21 @@ func NewApp(eng EngineClient) *App {
 	ta.ShowLineNumbers = false
 	ta.CharLimit = 0
 	ta.SetHeight(3)
+	ta.SetWidth(76)
+	ta.SetPromptFunc(2, func(info textarea.PromptInfo) string {
+		if info.LineNumber == 0 {
+			return "› "
+		}
+		return "  "
+	})
+	taStyles := textarea.DefaultDarkStyles()
+	taStyles.Focused.CursorLine = lipgloss.NewStyle()
+	taStyles.Focused.EndOfBuffer = lipgloss.NewStyle()
+	taStyles.Focused.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color("#7aa2f7")).Bold(true)
+	taStyles.Blurred.CursorLine = lipgloss.NewStyle()
+	taStyles.Blurred.EndOfBuffer = lipgloss.NewStyle()
+	taStyles.Blurred.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color("#787c99"))
+	ta.SetStyles(taStyles)
 	ta.Focus()
 
 	vp := viewport.New()
@@ -567,7 +582,7 @@ func (a *App) View() tea.View {
 		if a.focusedTile != "" || a.modelPickerOpen || a.settingsOpen {
 			composerStyle = a.theme.composerBox
 		}
-		composer := composerStyle.Width(max(10, a.width-2)).Render(a.composer.View())
+		composer := composerStyle.Width(a.width).Render(a.composer.View())
 		footer := a.renderFooter()
 		parts := []string{header, body}
 		if len(a.suggestions) > 0 {
@@ -647,7 +662,7 @@ func (a *App) layout() {
 		}
 	}
 
-	a.composer.SetWidth(max(10, a.width-6))
+	a.composer.SetWidth(max(10, a.width-4))
 	a.composer.SetHeight(3)
 	a.lastPopupHeight = popupH
 }
