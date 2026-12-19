@@ -33,6 +33,9 @@ type EngineClient interface {
 	SaveDefaultModel() (string, error)
 	SaveDefaultThinking() (string, error)
 	SaveDefaults() (string, error)
+	SetAutoResume(enabled bool) error
+	SetUIPrefs(showThinking, showTools bool) error
+	SetSandboxLifecycle(lifecycle string) error
 	SetThinking(level string) error
 	Thinking() string
 	SwitchAgent(name string) error
@@ -165,6 +168,10 @@ type App struct {
 	modelPickerIdx  int
 	modelScrollTop  int
 
+	settingsOpen bool
+	settingsIdx  int
+	settingsMsg  string
+
 	suggestions      []suggestion
 	suggestIdx       int
 	suggestPicked    bool
@@ -209,25 +216,33 @@ func NewApp(eng EngineClient) *App {
 	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
 	sp.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("#7aa2f7"))
 
+	var initShowThinking, initShowTools bool
+	if eng != nil && eng.Config() != nil {
+		initShowThinking = eng.Config().Settings.UI.ShowThinking
+		initShowTools = eng.Config().Settings.UI.ShowTools
+	}
+
 	return &App{
-		eng:           eng,
-		theme:         defaultTheme(),
-		viewport:      vp,
-		thinkingVP:    thinkVP,
-		toolsVP:       toolVP,
-		helpVP:        helpVP,
-		modelFilter:   mf,
-		composer:      ta,
-		spin:          sp,
-		mode:          sandbox.ModeDirect,
-		thinkingLevel: config.ThinkingAuto,
-		sandboxStatus: "starting",
-		networkMode:   "deny_all",
-		expandTools:    false,
-		followBottom:   true,
-		followThinking: true,
-		followTools:    true,
-		toolIdxByID:    make(map[string]int),
+		eng:              eng,
+		theme:            defaultTheme(),
+		viewport:         vp,
+		thinkingVP:       thinkVP,
+		toolsVP:          toolVP,
+		helpVP:           helpVP,
+		modelFilter:      mf,
+		composer:         ta,
+		spin:             sp,
+		mode:             sandbox.ModeDirect,
+		thinkingLevel:    config.ThinkingAuto,
+		sandboxStatus:    "starting",
+		networkMode:      "deny_all",
+		expandTools:      false,
+		showThinkingTile: initShowThinking,
+		showToolsTile:    initShowTools,
+		followBottom:     true,
+		followThinking:   true,
+		followTools:      true,
+		toolIdxByID:      make(map[string]int),
 	}
 }
 
@@ -307,6 +322,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// When the right-side interactive Model Picker is open, route keys directly to it.
 		if a.modelPickerOpen {
 			return a.updateModelPickerKey(m)
+		}
+
+		// When the right-side Settings panel is open, route keys directly to it.
+		if a.settingsOpen {
+			return a.updateSettingsKey(m)
 		}
 
 		// F2 cycles keyboard scroll focus between Composer -> Thinking -> Tools -> Composer.
@@ -544,7 +564,7 @@ func (a *App) View() tea.View {
 			body = lipgloss.JoinHorizontal(lipgloss.Top, body, rail)
 		}
 		composerStyle := a.theme.composerFocus
-		if a.focusedTile != "" || a.modelPickerOpen {
+		if a.focusedTile != "" || a.modelPickerOpen || a.settingsOpen {
 			composerStyle = a.theme.composerBox
 		}
 		composer := composerStyle.Width(max(10, a.width-2)).Render(a.composer.View())
@@ -565,7 +585,7 @@ func (a *App) View() tea.View {
 }
 
 func (a *App) rightRailWidth() int {
-	if (!a.helpOpen && !a.modelPickerOpen && !a.showThinkingTile && !a.showToolsTile) || a.width < 68 {
+	if (!a.helpOpen && !a.modelPickerOpen && !a.settingsOpen && !a.showThinkingTile && !a.showToolsTile) || a.width < 68 {
 		return 0
 	}
 	// Give the right rail generous width (~44%, up to 72 cols) so Thinking prose & tool logs read cleanly.
@@ -1013,11 +1033,20 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 			a.helpOpen = true
 			a.helpTab = 0
 			a.closeModelPicker()
+			a.closeSettings()
 		}
 		a.layout()
 		if a.helpOpen {
 			a.helpVP.GotoTop()
 			a.refreshHelpContent()
+		}
+		return nil
+
+	case "/settings", "/set":
+		if a.settingsOpen {
+			a.closeSettings()
+		} else {
+			a.openSettings()
 		}
 		return nil
 
@@ -1028,6 +1057,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 			a.helpOpen = true
 			a.helpTab = 3
 			a.closeModelPicker()
+			a.closeSettings()
 		}
 		a.layout()
 		if a.helpOpen {
@@ -1200,7 +1230,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		})
 		return nil
 
-	case "/clear":
+	case "/new", "/clear":
 		if err := a.eng.ClearHistory(); err != nil {
 			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
 			return nil
@@ -1309,8 +1339,10 @@ func (a *App) renderFooter() string {
 	segs = append(segs, state)
 
 	// 5. Contextual key hint
-	hint := "Ctrl+O tools • /help"
+	hint := "Ctrl+O tools • /settings • /help"
 	switch {
+	case a.settingsOpen:
+		hint = "↑/↓ move • Space/Enter toggle • Esc close"
 	case a.modelPickerOpen:
 		hint = "Enter swap • Ctrl+D default • Esc close"
 	case a.helpOpen:
@@ -1318,7 +1350,7 @@ func (a *App) renderFooter() string {
 	case a.focusedTile != "":
 		hint = fmt.Sprintf("[%s scroll] ↑/↓ PgUp/PgDn • Esc back", a.focusedTile)
 	case a.showThinkingTile || a.showToolsTile:
-		hint = "F2/Alt+↑↓ scroll tile • /help"
+		hint = "F2/Alt+↑↓ scroll tile • /settings • /help"
 	}
 	segs = append(segs, hint)
 
@@ -1359,19 +1391,15 @@ func (a *App) refreshHelpContent() {
 
 	var body string
 	switch a.helpTab {
-	case 0: // Commands (each command on its own dedicated entry; /thinking & /effort combined as requested)
+	case 0: // Commands (tight primary surface; preferences & defaults live in /settings)
 		body = strings.Join([]string{
 			row("/model [name]", "Open multi-provider model picker or switch model (session-only)"),
 			row("/thinking [lvl] or /effort [lvl]", "Set thinking/effort level (auto, off, low, medium, high, max)"),
-			row("/default [all|model|effort]", "Save active model and/or effort as new default in settings.json"),
-			row("/show-thinking [on|off]", "Toggle right-side live Thinking tile"),
-			row("/show-tools [on|off]", "Toggle right-side live Tools tile"),
-			row("/agent [name]", "List or switch .oval/agents.json persona"),
+			row("/settings", "Toggle Thinking/Tools tiles, auto-resume, defaults & sandbox lifecycle"),
 			row("/sandbox [status|reset|stop]", "Inspect, recreate, or stop workspace microVM"),
+			row("/stats", "Cumulative Session / Project / Sandbox / Global cost & tokens"),
 			row("/compact", "Summarize older turns to save context"),
-			row("/stats", "Open cumulative Session / Project / Sandbox / Global cost & token stats"),
-			row("/session", "Show JSONL session ID & file path"),
-			row("/clear", "Start a fresh session (keeps sandbox)"),
+			row("/new  (or /clear)", "Start a fresh session (keeps sandbox)"),
 			row("/help", "Toggle this side guide"),
 			row("/quit", "Stop sandbox & exit oval"),
 		}, "\n")
@@ -1528,6 +1556,9 @@ func (a *App) renderStatsTab(innerW int) string {
 }
 
 func (a *App) renderRightRail(width, height int) string {
+	if a.settingsOpen {
+		return a.renderSettingsPanel(width, height)
+	}
 	if a.modelPickerOpen {
 		return a.renderModelPicker(width, height)
 	}
@@ -1813,6 +1844,7 @@ func onOff(b bool) string {
 
 func (a *App) openModelPicker() tea.Cmd {
 	a.helpOpen = false
+	a.settingsOpen = false
 	a.modelPickerOpen = true
 	a.modelLoading = true
 	a.modelPickerIdx = 0
@@ -2298,4 +2330,255 @@ func (a *App) scrollSideTile(target, action string) {
 		vp.GotoBottom()
 	}
 	*follow = vp.AtBottom()
+}
+
+const settingsRowCount = 7
+
+func (a *App) openSettings() {
+	a.helpOpen = false
+	a.closeModelPicker()
+	a.setTileFocus("")
+	a.composer.Blur()
+	a.settingsOpen = true
+	a.settingsMsg = ""
+	a.layout()
+}
+
+func (a *App) closeSettings() {
+	if !a.settingsOpen {
+		return
+	}
+	a.settingsOpen = false
+	a.settingsMsg = ""
+	a.composer.Focus()
+	a.layout()
+}
+
+func (a *App) updateSettingsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc", "q", "ctrl+c":
+		a.closeSettings()
+		a.refreshViewport()
+		return a, nil
+	case "up", "k":
+		a.settingsIdx = (a.settingsIdx - 1 + settingsRowCount) % settingsRowCount
+		return a, nil
+	case "down", "j":
+		a.settingsIdx = (a.settingsIdx + 1) % settingsRowCount
+		return a, nil
+	case "left", "h":
+		a.applySettingRow(a.settingsIdx, -1)
+		a.refreshViewport()
+		return a, nil
+	case "right", "l", "space", "enter":
+		a.applySettingRow(a.settingsIdx, 1)
+		a.refreshViewport()
+		return a, nil
+	}
+	return a, nil
+}
+
+func (a *App) applySettingRow(row, dir int) {
+	cfg := a.eng.Config()
+	switch row {
+	case 0: // Auto-resume last session
+		next := true
+		if cfg != nil {
+			next = !cfg.Settings.Sessions.AutoResume
+		}
+		if err := a.eng.SetAutoResume(next); err != nil {
+			a.settingsMsg = "✖ " + err.Error()
+			return
+		}
+		a.settingsMsg = fmt.Sprintf("✓ Auto-resume %s (saved to ~/.oval/settings.json)", onOff(next))
+
+	case 1: // Thinking side tile
+		a.showThinkingTile = !a.showThinkingTile
+		a.followThinking = true
+		if err := a.eng.SetUIPrefs(a.showThinkingTile, a.showToolsTile); err != nil {
+			a.settingsMsg = "✖ " + err.Error()
+			return
+		}
+		a.settingsMsg = fmt.Sprintf("✓ Thinking side tile %s (saved)", onOff(a.showThinkingTile))
+
+	case 2: // Tools side tile
+		a.showToolsTile = !a.showToolsTile
+		a.followTools = true
+		if err := a.eng.SetUIPrefs(a.showThinkingTile, a.showToolsTile); err != nil {
+			a.settingsMsg = "✖ " + err.Error()
+			return
+		}
+		a.settingsMsg = fmt.Sprintf("✓ Tools side tile %s (saved)", onOff(a.showToolsTile))
+
+	case 3: // Default thinking / effort level
+		levels := config.ThinkingLevels
+		curIdx := 0
+		for i, lvl := range levels {
+			if lvl == a.thinkingLevel {
+				curIdx = i
+				break
+			}
+		}
+		nextLvl := levels[(curIdx+dir+len(levels))%len(levels)]
+		if err := a.eng.SetThinking(nextLvl); err != nil {
+			a.settingsMsg = "✖ " + err.Error()
+			return
+		}
+		a.thinkingLevel = nextLvl
+		if _, err := a.eng.SaveDefaultThinking(); err != nil {
+			a.settingsMsg = "✖ " + err.Error()
+			return
+		}
+		a.settingsMsg = fmt.Sprintf("✓ Default effort set to %s (saved)", nextLvl)
+
+	case 4: // Sandbox lifecycle (persist vs ephemeral)
+		next := config.LifecycleEphemeral
+		if cfg != nil && cfg.Settings.Sandbox.Lifecycle == config.LifecycleEphemeral {
+			next = config.LifecyclePersist
+		}
+		if err := a.eng.SetSandboxLifecycle(next); err != nil {
+			a.settingsMsg = "✖ " + err.Error()
+			return
+		}
+		a.settingsMsg = fmt.Sprintf("✓ Sandbox lifecycle set to %s (saved)", next)
+
+	case 5: // Save active model as default
+		if _, err := a.eng.SaveDefaultModel(); err != nil {
+			a.settingsMsg = "✖ " + err.Error()
+			return
+		}
+		a.settingsMsg = fmt.Sprintf("✓ Default model saved (%s / %s)", a.modelProfile, a.modelName)
+
+	case 6: // Agent persona
+		if cfg == nil {
+			return
+		}
+		names := cfg.AgentNames()
+		if len(names) <= 1 {
+			a.settingsMsg = "Only 1 agent defined in .oval/agents.json"
+			return
+		}
+		curIdx := 0
+		for i, n := range names {
+			if n == a.agentName {
+				curIdx = i
+				break
+			}
+		}
+		nextAgent := names[(curIdx+dir+len(names))%len(names)]
+		if err := a.eng.SwitchAgent(nextAgent); err != nil {
+			a.settingsMsg = "✖ " + err.Error()
+			return
+		}
+		a.agentName = nextAgent
+		a.settingsMsg = fmt.Sprintf("✓ Switched active agent to %s", nextAgent)
+	}
+}
+
+func (a *App) renderSettingsPanel(width, height int) string {
+	innerW := max(20, width-4)
+	cfg := a.eng.Config()
+
+	autoResume := false
+	lifecycle := config.LifecyclePersist
+	isDefaultModel := false
+	if cfg != nil {
+		autoResume = cfg.Settings.Sessions.AutoResume
+		if cfg.Settings.Sandbox.Lifecycle != "" {
+			lifecycle = cfg.Settings.Sandbox.Lifecycle
+		}
+		if prof, ok := cfg.Model(cfg.Settings.DefaultModel); ok {
+			isDefaultModel = cfg.Settings.DefaultModel == a.modelProfile && prof.Model == a.modelName
+		}
+	}
+
+	badgeBool := func(v bool) string {
+		if v {
+			return a.theme.statusRunning.Render("[ ON  ]")
+		}
+		return a.theme.metaMuted.Render("[ OFF ]")
+	}
+	badgeVal := func(v string) string {
+		return a.theme.effortPill.Render(v)
+	}
+
+	defaultModelVal := badgeVal("save active")
+	if isDefaultModel {
+		defaultModelVal = a.theme.statusRunning.Render("★ saved")
+	}
+
+	type settingRow struct {
+		label string
+		value string
+		desc  string
+	}
+	rows := []settingRow{
+		{
+			label: "Auto-resume session",
+			value: badgeBool(autoResume),
+			desc:  "Resume latest workspace session on launch (`ov -n` starts fresh)",
+		},
+		{
+			label: "Thinking side tile",
+			value: badgeBool(a.showThinkingTile),
+			desc:  "Stream live model reasoning in right-side tile (persisted)",
+		},
+		{
+			label: "Tools side tile",
+			value: badgeBool(a.showToolsTile),
+			desc:  "Stream live tool commands & output in right-side tile (persisted)",
+		},
+		{
+			label: "Default effort",
+			value: badgeVal(a.thinkingLevel),
+			desc:  "Thinking/effort level saved on active profile (←/→ or Space)",
+		},
+		{
+			label: "Sandbox lifecycle",
+			value: badgeVal(lifecycle),
+			desc:  "persist keeps VM packages/caches; ephemeral deletes VM on exit",
+		},
+		{
+			label: "Default model",
+			value: defaultModelVal,
+			desc:  fmt.Sprintf("Active: %s (Enter saves as default; /model picks)", truncatePlain(a.modelName, max(12, innerW-26))),
+		},
+		{
+			label: "Agent persona",
+			value: badgeVal(a.agentName),
+			desc:  "Cycle personas from .oval/agents.json",
+		},
+	}
+
+	var rendered []string
+	for i, r := range rows {
+		cursor := "  "
+		lbl := a.theme.suggestItem.Render(fmt.Sprintf("%-21s", r.label))
+		if i == a.settingsIdx {
+			cursor = a.theme.suggestSel.Render("▸ ")
+			lbl = a.theme.suggestSel.Render(fmt.Sprintf("%-21s", r.label))
+		}
+		rendered = append(rendered, cursor+lbl+" "+r.value)
+		rendered = append(rendered, lipgloss.NewStyle().PaddingLeft(4).Width(innerW).Foreground(lipgloss.Color("#787c99")).Render(r.desc))
+	}
+
+	statusLine := a.theme.metaMuted.Render("Changes save automatically to ~/.oval/settings.json")
+	if a.settingsMsg != "" {
+		if strings.HasPrefix(a.settingsMsg, "✖") {
+			statusLine = a.theme.errBanner.Width(innerW).Render(a.settingsMsg)
+		} else {
+			statusLine = a.theme.statusRunning.Width(innerW).Render(a.settingsMsg)
+		}
+	}
+
+	content := lipgloss.JoinVertical(
+		lipgloss.Left,
+		a.theme.helpTitle.Render("Settings")+"  "+a.theme.metaMuted.Render("↑/↓ move • Space toggle • Esc close"),
+		"",
+		strings.Join(rendered, "\n"),
+		"",
+		statusLine,
+	)
+
+	return a.theme.helpBox.Width(width).Height(height).MaxHeight(height).Render(content)
 }

@@ -63,6 +63,7 @@ func run(args []string) error {
 		ephemeral    bool
 		resetSandbox bool
 		continueLast bool
+		forceNew     bool
 		resumeID     string
 	)
 
@@ -77,6 +78,8 @@ func run(args []string) error {
 	fs.BoolVar(&resetSandbox, "reset-sandbox", false, "Delete and recreate workspace sandbox on startup")
 	fs.BoolVar(&continueLast, "continue", false, "Resume most recent JSONL session in this workspace")
 	fs.BoolVar(&continueLast, "c", false, "Shorthand for --continue")
+	fs.BoolVar(&forceNew, "new", false, "Start a fresh session (overrides sessions.auto_resume)")
+	fs.BoolVar(&forceNew, "n", false, "Shorthand for --new")
 	fs.StringVar(&resumeID, "resume", "", "Resume specific session ID or prefix")
 	fs.StringVar(&resumeID, "r", "", "Shorthand for --resume")
 
@@ -119,11 +122,13 @@ func run(args []string) error {
 		if err != nil {
 			return fmt.Errorf("locate session %q: %w", resumeID, err)
 		}
-	} else if continueLast {
+	} else if !forceNew && (continueLast || cfg.Settings.Sessions.AutoResume) {
 		resumePath, err = session.FindLatest(cfg.GlobalDir, cfg.WorkspaceDir)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				fmt.Fprintf(os.Stderr, "oval: no prior session for %s; starting fresh\n", cfg.WorkspaceDir)
+				if continueLast {
+					fmt.Fprintf(os.Stderr, "oval: no prior session for %s; starting fresh\n", cfg.WorkspaceDir)
+				}
 			} else {
 				return err
 			}
@@ -451,8 +456,8 @@ func runDoctor(args []string) error {
 	}
 
 	fmt.Printf("oval doctor (%s)\n\n", cfg.WorkspaceDir)
-	fmt.Printf("✓ Config:      %s (mode=%s, lifecycle=%s, host_allowlist=%v)\n",
-		cfg.GlobalDir, cfg.Settings.Sandbox.Mode, cfg.Settings.Sandbox.Lifecycle, cfg.Settings.Tools.HostAllowlist)
+	fmt.Printf("✓ Config:      %s (mode=%s, lifecycle=%s, auto_resume=%v, host_allowlist=%v)\n",
+		cfg.GlobalDir, cfg.Settings.Sandbox.Mode, cfg.Settings.Sandbox.Lifecycle, cfg.Settings.Sessions.AutoResume, cfg.Settings.Tools.HostAllowlist)
 	for _, w := range cfg.Warnings {
 		fmt.Printf("! Config warn: %s\n", w)
 	}
@@ -563,6 +568,7 @@ Usage:
 
 Flags:
   -c, --continue                 Resume the most recent session in this workspace
+  -n, --new                      Start a fresh session (overrides sessions.auto_resume)
   -r, --resume <id>              Resume a specific session ID (or unique prefix)
   -m, --model <profile>          Select model profile from ~/.oval/settings.json
   -a, --agent <name>             Select agent persona from .oval/agents.json

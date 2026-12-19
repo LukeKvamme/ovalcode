@@ -64,6 +64,19 @@ type Settings struct {
 	Models         map[string]ModelProfile `json:"models,omitempty"`
 	Sandbox        SandboxConfig           `json:"sandbox,omitzero"`
 	Tools          ToolsConfig             `json:"tools,omitzero"`
+	Sessions       SessionConfig           `json:"sessions,omitzero"`
+	UI             UIConfig                `json:"ui,omitzero"`
+}
+
+// SessionConfig defines user preferences for JSONL session behavior.
+type SessionConfig struct {
+	AutoResume bool `json:"auto_resume,omitempty"`
+}
+
+// UIConfig defines persisted TUI workspace layout preferences.
+type UIConfig struct {
+	ShowThinking bool `json:"show_thinking,omitempty"`
+	ShowTools    bool `json:"show_tools,omitempty"`
 }
 
 // ModelProfile configures one named LLM endpoint/model profile.
@@ -780,6 +793,15 @@ func mergeGlobalSettings(dst *Settings, src Settings) {
 	}
 	if src.Tools.DefaultCommandTimeoutSeconds > 0 {
 		dst.Tools.DefaultCommandTimeoutSeconds = src.Tools.DefaultCommandTimeoutSeconds
+	}
+	if src.Sessions.AutoResume {
+		dst.Sessions.AutoResume = true
+	}
+	if src.UI.ShowThinking {
+		dst.UI.ShowThinking = true
+	}
+	if src.UI.ShowTools {
+		dst.UI.ShowTools = true
 	}
 }
 

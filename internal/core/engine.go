@@ -526,6 +526,64 @@ func (e *Engine) SaveDefaults() (string, error) {
 	return e.saveDefaults(true, true)
 }
 
+// SetAutoResume toggles and persists whether `oval` automatically resumes the most recent
+// workspace session on startup (`oval --new` always overrides to start fresh).
+func (e *Engine) SetAutoResume(enabled bool) error {
+	settings, err := config.LoadGlobalSettings(e.cfg.GlobalDir)
+	if err != nil {
+		return err
+	}
+	settings.Sessions.AutoResume = enabled
+	if _, err := config.SaveGlobalSettings(e.cfg.GlobalDir, settings); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.cfg.Settings.Sessions.AutoResume = enabled
+	e.mu.Unlock()
+	return nil
+}
+
+// SetUIPrefs persists the user's preferred default Thinking and Tools side-tile visibility.
+func (e *Engine) SetUIPrefs(showThinking, showTools bool) error {
+	settings, err := config.LoadGlobalSettings(e.cfg.GlobalDir)
+	if err != nil {
+		return err
+	}
+	settings.UI.ShowThinking = showThinking
+	settings.UI.ShowTools = showTools
+	if _, err := config.SaveGlobalSettings(e.cfg.GlobalDir, settings); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.cfg.Settings.UI.ShowThinking = showThinking
+	e.cfg.Settings.UI.ShowTools = showTools
+	e.mu.Unlock()
+	return nil
+}
+
+// SetSandboxLifecycle persists sandbox.lifecycle ("persist" or "ephemeral") and applies it
+// immediately to the current session's shutdown behavior.
+func (e *Engine) SetSandboxLifecycle(lifecycle string) error {
+	switch lifecycle {
+	case config.LifecyclePersist, config.LifecycleEphemeral:
+	default:
+		return fmt.Errorf("invalid sandbox lifecycle %q (expected persist or ephemeral)", lifecycle)
+	}
+	settings, err := config.LoadGlobalSettings(e.cfg.GlobalDir)
+	if err != nil {
+		return err
+	}
+	settings.Sandbox.Lifecycle = lifecycle
+	if _, err := config.SaveGlobalSettings(e.cfg.GlobalDir, settings); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.cfg.Settings.Sandbox.Lifecycle = lifecycle
+	e.ephemeral = lifecycle == config.LifecycleEphemeral
+	e.mu.Unlock()
+	return nil
+}
+
 func (e *Engine) saveDefaults(saveModel, saveThinking bool) (string, error) {
 	e.mu.Lock()
 	profileName := e.activeModel

@@ -52,6 +52,19 @@ func (s *stubEngine) DiscoverAllModels(context.Context) (*core.ModelCatalog, err
 func (s *stubEngine) SaveDefaultModel() (string, error)    { s.savedDefaultModel++; return "/tmp/settings.json", nil }
 func (s *stubEngine) SaveDefaultThinking() (string, error) { s.savedDefaultThink++; return "/tmp/settings.json", nil }
 func (s *stubEngine) SaveDefaults() (string, error)        { s.savedDefaultBoth++; return "/tmp/settings.json", nil }
+func (s *stubEngine) SetAutoResume(enabled bool) error {
+	s.cfg.Settings.Sessions.AutoResume = enabled
+	return nil
+}
+func (s *stubEngine) SetUIPrefs(showThinking, showTools bool) error {
+	s.cfg.Settings.UI.ShowThinking = showThinking
+	s.cfg.Settings.UI.ShowTools = showTools
+	return nil
+}
+func (s *stubEngine) SetSandboxLifecycle(lifecycle string) error {
+	s.cfg.Settings.Sandbox.Lifecycle = lifecycle
+	return nil
+}
 func (s *stubEngine) SetThinking(level string) error {
 	norm, err := config.NormalizeThinkingLevel(level)
 	if err != nil {
@@ -489,5 +502,55 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 		if !strings.Contains(statsView, want) {
 			t.Errorf("expected /stats drawer to contain %q:\n%s", want, statsView)
 		}
+	}
+
+	// Test /settings panel: flat instant toggles for auto-resume, tiles, effort, lifecycle, default model.
+	app.handleSlashCommand("/settings")
+	if !app.settingsOpen {
+		t.Fatal("expected /settings to open right-side Settings panel")
+	}
+	setView := app.View().Content
+	if !strings.Contains(setView, "Auto-resume session") || !strings.Contains(setView, "Sandbox lifecycle") {
+		t.Errorf("expected Settings rows in view:\n%s", setView)
+	}
+
+	// Row 0: Space toggles Auto-resume ON.
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeySpace})
+	app = m.(*App)
+	if !cfg.Settings.Sessions.AutoResume {
+		t.Errorf("expected Space on Row 0 to enable AutoResume")
+	}
+
+	// Row 1: Down + Space toggles Thinking side tile (persisted via SetUIPrefs).
+	wasThink := app.showThinkingTile
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	app = m.(*App)
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeySpace})
+	app = m.(*App)
+	if app.showThinkingTile == wasThink || cfg.Settings.UI.ShowThinking != app.showThinkingTile {
+		t.Errorf("expected Row 1 toggle to flip & persist ShowThinking: tile=%v cfg=%v", app.showThinkingTile, cfg.Settings.UI.ShowThinking)
+	}
+
+	// Row 4: Move to Sandbox lifecycle and toggle persist -> ephemeral.
+	app.settingsIdx = 4
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	app = m.(*App)
+	if cfg.Settings.Sandbox.Lifecycle != config.LifecycleEphemeral {
+		t.Errorf("expected Row 4 toggle to switch lifecycle to ephemeral, got %q", cfg.Settings.Sandbox.Lifecycle)
+	}
+
+	// Esc closes Settings cleanly.
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	app = m.(*App)
+	if app.settingsOpen {
+		t.Errorf("expected Esc to close Settings panel")
+	}
+
+	// NewApp should automatically load persisted UI tile preferences on startup!
+	cfg.Settings.UI.ShowThinking = true
+	cfg.Settings.UI.ShowTools = true
+	bootApp := NewApp(eng)
+	if !bootApp.showThinkingTile || !bootApp.showToolsTile {
+		t.Errorf("expected NewApp to restore persisted UI tile defaults: think=%v tools=%v", bootApp.showThinkingTile, bootApp.showToolsTile)
 	}
 }

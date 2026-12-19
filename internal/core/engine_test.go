@@ -309,4 +309,29 @@ func TestEngineMultiProviderDiscoveryAndDefaults(t *testing.T) {
 	if !ok || p.Model != "gemma-4-27b-mlx" || p.Thinking != config.ThinkingHigh {
 		t.Fatalf("unexpected persisted defaults on local-omlx: %+v", p)
 	}
+
+	// Test SetAutoResume, SetUIPrefs, and SetSandboxLifecycle persistence.
+	if err := eng.SetAutoResume(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.SetUIPrefs(true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.SetSandboxLifecycle(config.LifecycleEphemeral); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded3, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded3.Settings.Sessions.AutoResume {
+		t.Errorf("expected sessions.auto_resume=true")
+	}
+	if !reloaded3.Settings.UI.ShowThinking || reloaded3.Settings.UI.ShowTools {
+		t.Errorf("unexpected persisted UI prefs: %+v", reloaded3.Settings.UI)
+	}
+	if reloaded3.Settings.Sandbox.Lifecycle != config.LifecycleEphemeral {
+		t.Errorf("expected sandbox.lifecycle=ephemeral, got %q", reloaded3.Settings.Sandbox.Lifecycle)
+	}
 }
