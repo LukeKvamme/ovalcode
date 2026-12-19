@@ -25,23 +25,26 @@ This guide gives future developers and AI agents concrete, file-level implementa
    - Register constrained host-mediated Git tools (`git_status`, `git_diff`, `git_stage`, `git_commit`, `git_fetch`, `git_pull`, `git_push`) gated by `approved_tools` / user approval.
 3. **Header Telemetry & `/git` Drawer**:
    - Upgrade header badge to show `↑ahead ↓behind` and active worktree indicator, refreshed after turns and Git actions.
-   - Ship right-side tabbed `/git` drawer: **`Changes`** (stage/unstage/diff/discard/commit + AI commit message generator), **`Sync`** (`fetch`/`pull --ff-only`/`push` with confirm + recent log), **`Worktrees`** (list/create/switch/merge/remove).
+   - Ship right-side tabbed `/git` drawer: **`Changes`** (stage/unstage/diff/discard/commit + AI commit message generator; or `[i] git init` in a non-Git folder), **`Sync`** (`fetch`/`pull --ff-only`/`push` with confirm + recent log), **`Worktrees`** (list/create/merge/remove under `~/.oval/worktrees/<repo>/<branch>`).
 
 ### Phase 2B — Bundle-Synced Clone Mode & `Review` Tab
 **Files**: `internal/sandbox/clone.go` (new), `internal/sandbox/sandbox.go`, `internal/core/engine.go`, `internal/tui/git_panel.go`
 
 1. **Implement `CloneStrategy` in `internal/sandbox/clone.go`** (avoids broken worktree `.git` pointers, prevents host `.git/hooks` RCE, and prevents leaking untracked `.env` files into the microVM):
-   - Host creates landing worktree `~/.oval/worktrees/<repo>/<branch>` (recording `baseSHA`) and empty scratch dir `~/.oval/scratch/<sandbox-name>` (`0700`) as `StorageRoleWorkspace`.
-   - In `CloneStrategy.Prepare`: host runs `git bundle create - <branch>` (with optional shallow depth for huge repos) streamed over `Cmd.Stdin` into the microVM → `git clone /tmp/seed.bundle . && git checkout -b <branch> && rm /tmp/seed.bundle`, plus sandbox-local `user.name`/`user.email`.
+   - Solo Clone Mode stays in the main repo without creating an extra worktree (only creates an empty scratch dir `~/.oval/scratch/<sandbox-name>` as `StorageRoleWorkspace`).
+   - In `CloneStrategy.Prepare`: host runs `git bundle create - HEAD` (with optional shallow depth for huge repos) streamed over `Cmd.Stdin` into the microVM → `git clone /tmp/seed.bundle . && git checkout -b oval/task-<id> && rm /tmp/seed.bundle`, plus sandbox-local `user.name`/`user.email`.
    - Add `ExportBundle(ctx, baseSHA)` helper: inside VM runs `git bundle create - <baseSHA>..HEAD` piping ONLY new commits via `Cmd.Stdout` to a temp host `.bundle` file.
    - Clean up `~/.oval/scratch/<sandbox-name>` on `Reset` / `Delete`.
 2. **Wire Clone Review Lifecycle**:
-   - Add `ReviewChanges(ctx)` on `core.Engine`: exports bundle → `git.FetchBundle` → fast-forwards host worktree → `git.CheckMerge` (`git merge-tree`) → emits `ApprovalRequestedEvent{Kind: "clone_merge", Summary, Diff}` → applies `[m] Merge`, `[b] Keep Branch/Worktree`, `[r] Revise`, or `[x] Reject`.
-   - Add **`Review`** tab in `/git` drawer and expose **Direct vs. Clone Mode** in `oval setup` Step 3.
+   - Add `ReviewChanges(ctx)` on `core.Engine`: exports bundle → `git.FetchBundle` → `git.CheckMerge` (`git merge-tree`) → emits `ApprovalRequestedEvent{Kind: "clone_merge", Summary, Diff}` → applies `[m] Merge`, `[b] Save as branch`, `[r] Revise`, or `[x] Reject`.
+   - Add **`Review`** tab in `/git` drawer, per-repo **Sandbox mode (`direct` / `clone`)** toggle in `/settings`, and global default toggle in `oval setup` Step 3.
 
-### Phase 2C — Multi-Agent Worktree Orchestration
-- Add configurable `sandbox.max_concurrent` (default `3`) so parallel microVMs stay within host RAM limits and auto-stop/delete finished task VMs while preserving `~/.oval/worktrees/<repo>/<branch>` until merged/removed.
-- Allow spawning parallel isolated sub-agents targeting distinct worktree branches, reporting live progress into `/git` **`Worktrees`** and **`Review`** tabs.
+### Phase 2C — One-TUI Multi-Lane Worktree Orchestration
+- Add `LaneManager` in `internal/tui` (orchestrating multiple independent `*core.Engine` instances inside one TUI launched from the main repo, zero changes to `core.Engine` decoupling):
+  - Header lane pills (`[1: main] [2: enemy-ai ⋯] [3: ui-shaders ✓]`) with `Alt+1`..`Alt+9` instant switching and live running (`⋯`), done (`✓`), and needs-approval (`!`) indicators.
+  - Supports creating worktree lanes under `~/.oval/worktrees/<repo>/<branch>` in either **Direct Worktree Mount** mode (zero-copy for game dev / live Godot preview) or **Bundle-Synced Clone** mode (full in-VM `git` isolation).
+  - Enforces configurable `sandbox.max_concurrent` (default `3`) and stops/deletes completed task VMs promptly while keeping `~/.oval/worktrees/<repo>/<branch>` on disk until merged/removed.
+  - Also supports `ov --worktree <branch>` for users who want a standalone terminal window attached to a worktree.
 
 ---
 

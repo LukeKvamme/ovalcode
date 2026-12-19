@@ -75,46 +75,33 @@ This creates two hard constraints when combined with Docker Sandboxes microVMs:
 1. If you mount **only** `~/.oval/worktrees/<repo>/<branch>` into a microVM, any `git` command inside the microVM fails (`fatal: not a git repository: /home/oval/code/myrepo/.git/worktrees/...`).
 2. If you mount `/home/oval/code/myrepo/.git` RW into the microVM to "fix" it, a compromised tool inside the microVM can overwrite `.git/hooks/` or `.git/config` (`core.fsmonitor`, `core.sshCommand`), causing **instant host code execution** the next time you run `git status` on the host.
 
-### 3.3 The Proven Solution: Two Complementary Modes
+### 3.3 The Proven Solution: Three Clean Workflows
 
-#### Mode A — Bundle-Synced Clone MicroVM + Host Worktree Landing Zone (**Default for Clone Mode & Multi-Agent**)
-This architecture guarantees **100% working in-VM `git`**, **zero broken worktree pointers**, **zero `.git/hooks` host exposure**, and **zero untracked `.env` secret leakage**:
+#### Workflow 1 — Solo Clone Mode (No Extra Worktrees Needed)
+When working on a single task in Clone Mode (`ov --mode clone` or `"sandbox": { "mode": "clone" }` in `<repo>/.oval/settings.json`), `ovalcode` stays right inside your normal repo without creating any extra worktree folder:
+1. Host creates an empty scratch workspace (`~/.oval/scratch/<sandbox-name>`) for the microVM.
+2. **Seed IN**: Host streams `git bundle create - HEAD` over `sandboxd` `Cmd.Stdin` → microVM runs `git clone /tmp/seed.bundle . && git checkout -b oval/task-<id> && rm /tmp/seed.bundle` (verified on this `sha256` repo: ~400 KB, <0.2s).
+3. Agent works freely inside microVM with a standalone RW `.git/` (zero host `.git/hooks` access, zero untracked `.env` files, zero SSH keys).
+4. **Sync OUT**: MicroVM streams ONLY its new commits via `git bundle create - <baseSHA>..HEAD` over `Cmd.Stdout`. Host fetches into `refs/ovalcode/review`, runs non-destructive `git merge-tree --write-tree`, and presents `[m] Merge • [b] Save as branch • [r] Revise • [x] Reject` in `/git` → **Review**.
 
-```text
-Host Repo (~/code/myrepo, on `main`)
-  │
-  ├─► Host Worktree: ~/.oval/worktrees/<repo>/<branch>  (branch: `oval/<task>`)
-  │     ▲  (Your host IDE/review/merge landing zone)
-  │     │
-  │     │  2. Sync OUT: `git bundle create - <baseSHA>..HEAD` over sandboxd Cmd.Stdout
-  │     │     Host fetches bundle -> fast-forwards host worktree -> diff & merge-tree check
-  │     │
-  ├─► 1. Seed IN: `git bundle create - HEAD` over sandboxd Cmd.Stdin (few hundred KB; shallow option for huge repos)
-  ▼
-MicroVM (`ovalcode-<repo>-<branch>-<hash>`)
-  └─ Standalone RW Git repo inside VM (full `.git/` — `git status/diff/add/commit/log` all work natively!)
-     ⛔ Zero host `.git/` access   ⛔ Zero untracked `.env` files   ⛔ Zero SSH keys
-```
+#### Workflow 2 — Multi-Worktree Orchestration Inside ONE TUI (Switchable Lanes)
+Users always launch `ovalcode` from their normal main repository (`cd ~/code/my-game && ov`) and never need to `cd ~/.oval/worktrees/...` manually:
+- By default, the TUI starts on **Lane 1 (`main`)**.
+- Opening `/git` → **Worktrees** → **`n`** creates `~/.oval/worktrees/<repo>/<branch>` behind the scenes and attaches a live **Lane** (its own `*core.Engine` + microVM + JSONL session + Chat/Thinking/Tools buffers) inside the **same TUI**:
+  ```text
+  ovalcode  │  [1: main]  [2: enemy-ai ⋯]  [3: ui-shaders ✓]  │  DIRECT WT  effort:high
+  ```
+  - Status dots per lane: `⋯` running, `✓` finished/ready, `!` awaiting approval.
+  - Press **`Alt+1`..`Alt+9`** (or click a lane pill / pick in `/git` → **Worktrees**) to swap active views instantly while other lanes continue executing in the background.
+  - Active concurrent microVMs are capped by `sandbox.max_concurrent` (default `3`), and merging/removing a worktree (`m` / `D`) stops/deletes its microVM promptly to free RAM.
+- Each worktree lane can be created in either mode (defaulting to the repo's `sandbox.mode` in `<repo>/.oval/settings.json`, toggled with `Tab` on creation):
+  - **Bundle-Synced Clone Worktree** (default for code repos): microVM clones via `git bundle`, agent gets full in-VM `git`, exports commits back into `~/.oval/worktrees/<repo>/<branch>` for diff/merge review.
+  - **Direct Worktree Mount** (zero-copy for huge/game-dev repos — Godot/Unity/Bevy/Unreal): mounts `~/.oval/worktrees/<repo>/<branch>` directly RW into the microVM with zero asset copying, instant startup, live host-engine preview (open the worktree path directly in Godot/Blender on the host while the agent edits scripts), and host-handled Git (`/git` drawer & host-mediated `git_*` tools).
 
-**Step-by-step lifecycle**:
-1. **Create worktree on host**: `git -C <repo> worktree add -b <branch> ~/.oval/worktrees/<repo>/<branch> <baseRef>` (records `baseSHA`).
-2. **Start microVM**: Creates an isolated sandbox with an empty scratch workspace (`~/.oval/scratch/<sandbox-name>`).
-3. **Seed repo into microVM**: Host runs `git -C <repo> bundle create - <branch>` (or `--depth=N` for very large repos) and pipes the bundle into the microVM via `box.Command` `Cmd.Stdin` → `git clone /tmp/seed.bundle . && git checkout -b <branch> && rm /tmp/seed.bundle`.
-   - Verified empirically on this `sha256` repo: bundle is ~400 KB and clones in <0.2s.
-4. **Agent works freely inside microVM**: Edits files, runs builds/tests, runs local `git status`, `git diff`, `git add`, `git commit` on its own isolated `.git/`.
-5. **Sync commits back to host worktree**:
-   - Inside VM: checks for uncommitted changes (prompting/auto-committing WIP if desired), then runs `git bundle create - <baseSHA>..HEAD` streaming ONLY the new commits over `Cmd.Stdout` to a temp host `.bundle` file.
-   - On host: `git -C <repo> fetch <bundle> HEAD:refs/oval/<branch>`, fast-forwards `~/.oval/worktrees/<repo>/<branch>`, runs non-destructive `git merge-tree --write-tree <targetBranch> refs/oval/<branch>` to check conflicts before touching your main branch.
-6. **Review & Merge**: User inspects diff in `/git` Review tab (`[m] Merge into main`, `[b] Keep branch/worktree`, `[r] Revise`, `[x] Reject & cleanup`).
-7. **Resource safety for Multi-Agent**:
-   - Each concurrent microVM consumes host RAM (~512 MiB–2 GiB depending on workload/kit).
-   - Multi-agent orchestration MUST enforce a configurable concurrency cap (`sandbox.max_concurrent`, default `3`) and stop/delete completed task microVMs promptly while keeping the lightweight `~/.oval/worktrees/<repo>/<branch>` directory on disk until merged or removed.
-
-#### Mode B — Direct Worktree Mount (**Optional Zero-Copy Mode for Huge Repos / Game Dev**)
-For multi-GB repositories (e.g., Godot/Unity/Bevy/Unreal game projects with large art/audio/3D assets, Git LFS, or `.godot/imported/` caches) where even a shallow bundle copy adds disk overhead and forces engine asset re-imports:
-- Host creates `~/.oval/worktrees/<repo>/<branch>` and mounts it RW directly into the microVM (like Direct Mode today).
-- **Benefits**: Zero disk copy, instant startup, file-level isolation between concurrent agents (each edits its own worktree branch directory), AND live host-IDE/engine preview (open the worktree directly in Godot/Blender on the host while the agent edits scripts/scenes in the microVM).
-- **Trade-off**: Raw `git` CLI commands inside the VM will not resolve the parent `.git` pointer; Git status/diff/stage/commit/push run cleanly on the **host** (`/git` UI or host-mediated `git_*` tools).
+#### Workflow 3 — Per-Project Mode Setup (No Slash-Command Bloat)
+- **Global default**: `oval setup` Step 3 (`direct` vs `clone`).
+- **Per-repo preference**: `/settings` → **Sandbox mode (repo)** toggles `direct` ↔ `clone` in `<repo>/.oval/settings.json` (game repos stay `direct`, code repos can use `clone`).
+- **Non-Git folder**: opening `/git` in a non-Git directory offers `[i] Initialize Git repo` (`git init`).
 
 ---
 
@@ -193,5 +180,5 @@ One top-level slash command (`/git`, with optional shortcuts `/git diff`, `/git 
 2. **Git Phase 2 (Bundle-Synced Clone Mode + `Review` Tab)**:
    - Implement `CloneStrategy` in `internal/sandbox/clone.go` (seed via `git bundle` into microVM, export via `git bundle create - <base>..HEAD` into `~/.oval/worktrees/<repo>/<branch>`).
    - Wire `/git` `Review` tab and `ApprovalRequestedEvent{Kind: "clone_merge"}`.
-3. **Git Phase 3 (Multi-Agent Worktree Orchestration)**:
-   - Spawn parallel sandboxed sub-agents (capped by `sandbox.max_concurrent`), each with its own microVM clone + `~/.oval/worktrees/<repo>/<branch>` landing zone, surfacing live status and review queues in `/git` `Worktrees` & `Review`.
+3. **Git Phase 3 (One-TUI Multi-Lane Worktree Orchestration)**:
+   - Add a `LaneManager` managing concurrent `*core.Engine` instances inside one TUI launched from the main repo (`Alt+1`..`Alt+9` lane switching, live `⋯`/`✓`/`!` lane badges in header, capped by `sandbox.max_concurrent`), supporting both **Bundle-Synced Clone Worktrees** and **Direct Worktree Mounts** (zero-copy game dev) under `~/.oval/worktrees/<repo>/<branch>`.
