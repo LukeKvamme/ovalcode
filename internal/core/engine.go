@@ -543,6 +543,26 @@ func (e *Engine) SetAutoResume(enabled bool) error {
 	return nil
 }
 
+// SetAutoCompactPercent persists sessions.auto_compact_percent (0 = off, or 10..95)
+// to ~/.oval/settings.json and applies it immediately.
+func (e *Engine) SetAutoCompactPercent(pct int) error {
+	if pct != 0 && (pct < config.MinAutoCompactPercent || pct > config.MaxAutoCompactPercent) {
+		return fmt.Errorf("auto-compact threshold %d%% out of range (use off or %d%%..%d%%)", pct, config.MinAutoCompactPercent, config.MaxAutoCompactPercent)
+	}
+	settings, err := config.LoadGlobalSettings(e.cfg.GlobalDir)
+	if err != nil {
+		return err
+	}
+	settings.Sessions.AutoCompactPercent = pct
+	if _, err := config.SaveGlobalSettings(e.cfg.GlobalDir, settings); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.cfg.Settings.Sessions.AutoCompactPercent = pct
+	e.mu.Unlock()
+	return nil
+}
+
 // SetUIPrefs persists the user's preferred default Thinking and Tools side-tile visibility.
 func (e *Engine) SetUIPrefs(showThinking, showTools bool) error {
 	settings, err := config.LoadGlobalSettings(e.cfg.GlobalDir)
@@ -905,16 +925,21 @@ func (e *Engine) CompactHistory(ctx context.Context) error {
 		e.mu.Unlock()
 		return ErrTurnInProgress
 	}
-	if len(e.messages) < 4 {
+	e.mu.Unlock()
+
+	return e.compactHistory(ctx, false, 0, 0)
+}
+
+func (e *Engine) compactHistory(ctx context.Context, auto bool, triggerPct, thresholdPct int) error {
+	e.mu.Lock()
+	toSummarize, tail := chooseCompactionSplit(e.messages)
+	if len(toSummarize) == 0 {
 		e.mu.Unlock()
-		e.emit(InfoEvent{Message: "Conversation is already compact (fewer than 4 messages)."})
+		if !auto {
+			e.emit(InfoEvent{Message: "Conversation is already compact (fewer than 2 messages)."})
+		}
 		return nil
 	}
-	keepTail := 2
-	toSummarize := make([]llm.Message, len(e.messages)-keepTail)
-	copy(toSummarize, e.messages[:len(e.messages)-keepTail])
-	tail := make([]llm.Message, keepTail)
-	copy(tail, e.messages[len(e.messages)-keepTail:])
 	prov := e.provider
 	store := e.store
 	e.mu.Unlock()
@@ -935,10 +960,13 @@ func (e *Engine) CompactHistory(ctx context.Context) error {
 	}
 
 	var summary strings.Builder
+	var compUsage *llm.Usage
 	for ev := range evCh {
 		switch ev.Type {
 		case llm.EventTextDelta:
 			summary.WriteString(ev.Text)
+		case llm.EventUsage:
+			compUsage = ev.Usage
 		case llm.EventError:
 			return fmt.Errorf("compaction stream error: %w", ev.Err)
 		}
@@ -964,12 +992,25 @@ func (e *Engine) CompactHistory(ctx context.Context) error {
 	e.mu.Lock()
 	e.messages = compacted
 	e.contextUsed = estimateHistoryTokens(compacted)
+	if compUsage != nil {
+		e.totalInput += compUsage.PromptTokens
+		e.totalOutput += compUsage.CompletionTokens
+		e.totalCacheRead += compUsage.CacheReadTokens
+		e.totalCacheWr += compUsage.CacheWriteTokens
+		e.totalCostUSD += compUsage.CostUSD
+	}
 	used := e.contextUsed
 	limit := e.contextLimit
 	totIn, totOut, totCR, totCW, totCost := e.totalInput, e.totalOutput, e.totalCacheRead, e.totalCacheWr, e.totalCostUSD
 	e.mu.Unlock()
 
-	e.emit(CompactionEvent{DroppedCount: len(toSummarize), Summary: summaryText})
+	e.emit(CompactionEvent{
+		DroppedCount:     len(toSummarize),
+		Summary:          summaryText,
+		Auto:             auto,
+		TriggerPercent:   triggerPct,
+		ThresholdPercent: thresholdPct,
+	})
 	e.emit(UsageUpdatedEvent{
 		TotalInputTokens:  totIn,
 		TotalOutputTokens: totOut,
@@ -981,6 +1022,81 @@ func (e *Engine) CompactHistory(ctx context.Context) error {
 		Estimated:         true,
 	})
 	return nil
+}
+
+// chooseCompactionSplit partitions messages into (toSummarize, tail) without ever leaving an
+// orphaned RoleTool message at the start of tail (which Anthropic/OpenAI reject with HTTP 400),
+// and ensures heavy tool-call turns actually reclaim context space.
+func chooseCompactionSplit(msgs []llm.Message) (toSummarize, tail []llm.Message) {
+	if len(msgs) < 2 {
+		return nil, nil
+	}
+
+	// Prefer keeping the most recent user+assistant exchange intact only when it is a plain
+	// (no tool-call) exchange and represents a minority of the conversation tokens.
+	lastUser := -1
+	for i := len(msgs) - 1; i > 0; i-- {
+		if msgs[i].Role == llm.RoleUser {
+			lastUser = i
+			break
+		}
+	}
+
+	splitIdx := len(msgs)
+	canKeepLastUserTurn := false
+	if lastUser > 0 && len(msgs)-lastUser == 2 &&
+		msgs[lastUser+1].Role == llm.RoleAssistant && len(msgs[lastUser+1].ToolCalls) == 0 {
+		totalToks := estimateHistoryTokens(msgs)
+		tailToks := estimateHistoryTokens(msgs[lastUser:])
+		if totalToks == 0 || tailToks*2 <= totalToks {
+			canKeepLastUserTurn = true
+		}
+	}
+
+	switch {
+	case canKeepLastUserTurn:
+		splitIdx = lastUser
+	case len(msgs) >= 3 && msgs[len(msgs)-1].Role == llm.RoleAssistant && len(msgs[len(msgs)-1].ToolCalls) == 0:
+		// Preserve the final assistant response right after the [Earlier conversation summary] user message.
+		splitIdx = len(msgs) - 1
+	}
+
+	toSummarize = make([]llm.Message, splitIdx)
+	copy(toSummarize, msgs[:splitIdx])
+	if splitIdx < len(msgs) {
+		tail = make([]llm.Message, len(msgs)-splitIdx)
+		copy(tail, msgs[splitIdx:])
+	}
+	return toSummarize, tail
+}
+
+func (e *Engine) maybeAutoCompact(ctx context.Context, used, limit int) bool {
+	if ctx.Err() != nil || limit <= 0 {
+		return false
+	}
+	e.mu.Lock()
+	threshold := e.cfg.Settings.Sessions.AutoCompactPercent
+	e.mu.Unlock()
+	if threshold <= 0 {
+		return false
+	}
+	ctxPct := (used * 100) / limit
+	if ctxPct < threshold {
+		return false
+	}
+	e.emit(InfoEvent{
+		Message: fmt.Sprintf("Context reached %d%% (%d / %d tokens, auto-compact limit %d%%) — auto-compacting conversation...", ctxPct, used, limit, threshold),
+	})
+	if err := e.compactHistory(ctx, true, ctxPct, threshold); err != nil {
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			e.emit(WarningEvent{
+				Code:    "auto_compact_failed",
+				Message: fmt.Sprintf("Auto-compaction failed: %v", err),
+			})
+		}
+		return false
+	}
+	return true
 }
 
 // ResetSandbox deletes and recreates the workspace microVM.
@@ -1454,7 +1570,12 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 			ContextLimit:      limit,
 			Estimated:         usage.Estimated,
 		})
-		if limit > 0 && used*100/limit >= 85 {
+		e.mu.Lock()
+		autoCompactPct := e.cfg.Settings.Sessions.AutoCompactPercent
+		e.mu.Unlock()
+		willAutoCompact := len(toolCalls) == 0 && autoCompactPct > 0 && limit > 0 && used*100/limit >= autoCompactPct
+
+		if limit > 0 && used*100/limit >= 85 && !willAutoCompact {
 			e.emit(WarningEvent{
 				Code:    "context_high",
 				Message: fmt.Sprintf("Context window is %d%% full (%d / %d tokens). Run /compact to summarize earlier turns.", used*100/limit, used, limit),
@@ -1462,6 +1583,9 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 		}
 
 		if len(toolCalls) == 0 {
+			if willAutoCompact {
+				e.maybeAutoCompact(ctx, used, limit)
+			}
 			if stopReason == "" {
 				stopReason = "stop"
 			}

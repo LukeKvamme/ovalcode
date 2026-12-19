@@ -15,6 +15,7 @@ import (
 	"ovalcode/internal/config"
 	"ovalcode/internal/llm"
 	"ovalcode/internal/sandbox"
+	"ovalcode/internal/session"
 )
 
 type scriptedProvider struct {
@@ -338,9 +339,15 @@ func TestEngineMultiProviderDiscoveryAndDefaults(t *testing.T) {
 		t.Fatalf("unexpected persisted defaults on local-omlx: %+v", p)
 	}
 
-	// Test SetAutoResume, SetUIPrefs, and SetSandboxLifecycle persistence.
+	// Test SetAutoResume, SetAutoCompactPercent, SetUIPrefs, and SetSandboxLifecycle persistence.
 	if err := eng.SetAutoResume(true); err != nil {
 		t.Fatal(err)
+	}
+	if err := eng.SetAutoCompactPercent(70); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.SetAutoCompactPercent(5); err == nil {
+		t.Fatal("expected SetAutoCompactPercent(5) to fail validation")
 	}
 	if err := eng.SetUIPrefs(true, false); err != nil {
 		t.Fatal(err)
@@ -356,10 +363,170 @@ func TestEngineMultiProviderDiscoveryAndDefaults(t *testing.T) {
 	if !reloaded3.Settings.Sessions.AutoResume {
 		t.Errorf("expected sessions.auto_resume=true")
 	}
+	if reloaded3.Settings.Sessions.AutoCompactPercent != 70 {
+		t.Errorf("expected sessions.auto_compact_percent=70, got %d", reloaded3.Settings.Sessions.AutoCompactPercent)
+	}
 	if !reloaded3.Settings.UI.ShowThinking || reloaded3.Settings.UI.ShowTools {
 		t.Errorf("unexpected persisted UI prefs: %+v", reloaded3.Settings.UI)
 	}
 	if reloaded3.Settings.Sandbox.Lifecycle != config.LifecycleEphemeral {
 		t.Errorf("expected sandbox.lifecycle=ephemeral, got %q", reloaded3.Settings.Sandbox.Lifecycle)
+	}
+}
+
+func TestEngineAutoCompactAfterTurn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {
+			Dialect:       config.DialectOpenAICompat,
+			BaseURL:       "http://localhost:9999/v1",
+			Model:         "test-llm",
+			ContextWindow: 1000,
+		},
+	}
+	s.Sessions.AutoCompactPercent = 70
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scripted := &scriptedProvider{
+		profile: cfg.Settings.Models["test-model"],
+		turns: [][]llm.StreamEvent{
+			// Turn 1: 600 / 1000 (60% < 70%) -> should NOT auto-compact.
+			{
+				{Type: llm.EventTextDelta, Text: "First answer."},
+				{Type: llm.EventUsage, Usage: &llm.Usage{PromptTokens: 500, CompletionTokens: 100}},
+				{Type: llm.EventDone, StopReason: "stop"},
+			},
+			// Turn 2: 750 / 1000 (75% >= 70%) -> SHOULD auto-compact right after turn ends!
+			{
+				{Type: llm.EventTextDelta, Text: "Second answer pushing context over 70%."},
+				{Type: llm.EventUsage, Usage: &llm.Usage{PromptTokens: 650, CompletionTokens: 100}},
+				{Type: llm.EventDone, StopReason: "stop"},
+			},
+			// Step 3 (triggered automatically by auto-compact): summarization response.
+			{
+				{Type: llm.EventTextDelta, Text: "Concise auto-compacted summary."},
+				{Type: llm.EventUsage, Usage: &llm.Usage{PromptTokens: 200, CompletionTokens: 40}},
+				{Type: llm.EventDone, StopReason: "stop"},
+			},
+		},
+	}
+
+	eng, err := NewEngine(Options{
+		Config:          cfg,
+		SandboxProvider: sandbox.NewMockProvider(),
+		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
+			return scripted, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(ctx) }()
+
+	// Drain SessionReadyEvent.
+	if ev := <-eng.Events(); ev == nil {
+		t.Fatal("expected SessionReadyEvent")
+	}
+
+	// Turn 1: below 70% threshold.
+	if err := eng.SendMessage("Hello turn 1"); err != nil {
+		t.Fatal(err)
+	}
+	for ev := range eng.Events() {
+		if ce, ok := ev.(CompactionEvent); ok {
+			t.Fatalf("unexpected auto-compaction on Turn 1 below threshold: %+v", ce)
+		}
+		if _, ok := ev.(TurnFinishedEvent); ok {
+			break
+		}
+	}
+
+	// Turn 2: 75% >= 70% threshold -> expect automatic CompactionEvent before TurnFinishedEvent.
+	if err := eng.SendMessage("Now push context past 70%"); err != nil {
+		t.Fatal(err)
+	}
+	var gotComp *CompactionEvent
+	var lastUsage *UsageUpdatedEvent
+	for ev := range eng.Events() {
+		switch e := ev.(type) {
+		case CompactionEvent:
+			cp := e
+			gotComp = &cp
+		case UsageUpdatedEvent:
+			u := e
+			lastUsage = &u
+		case TurnFinishedEvent:
+			goto doneTurn2
+		}
+	}
+doneTurn2:
+	if gotComp == nil {
+		t.Fatal("expected automatic CompactionEvent after Turn 2 hit 75% >= 70%")
+	}
+	if !gotComp.Auto || gotComp.TriggerPercent != 75 || gotComp.ThresholdPercent != 70 {
+		t.Errorf("unexpected auto CompactionEvent metadata: %+v", *gotComp)
+	}
+	if !strings.Contains(gotComp.Summary, "Concise auto-compacted summary.") {
+		t.Errorf("unexpected summary text: %q", gotComp.Summary)
+	}
+	if lastUsage == nil || lastUsage.ContextUsed >= 750 {
+		t.Errorf("expected post-compaction UsageUpdatedEvent with reduced context, got %+v", lastUsage)
+	}
+
+	// Verify compaction record was persisted to JSONL.
+	_, sessionPath, _ := eng.SessionInfo()
+	recs, err := session.ReadAll(sessionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundComp := false
+	for _, r := range recs {
+		if r.Type == session.TypeCompaction && strings.Contains(r.Summary, "Concise auto-compacted summary.") {
+			foundComp = true
+		}
+	}
+	if !foundComp {
+		t.Errorf("expected TypeCompaction record in JSONL transcript")
+	}
+}
+
+func TestChooseCompactionSplitNeverOrphansToolRole(t *testing.T) {
+	msgs := []llm.Message{
+		{Role: llm.RoleUser, Content: "inspect repo"},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "c1", Name: "bash"}}},
+		{Role: llm.RoleTool, ToolCallID: "c1", Content: strings.Repeat("big output ", 500)},
+		{Role: llm.RoleAssistant, Content: "Done inspecting."},
+	}
+	toSum, tail := chooseCompactionSplit(msgs)
+	if len(toSum) != 3 || len(tail) != 1 || tail[0].Role != llm.RoleAssistant {
+		t.Fatalf("expected heavy tool turn split to summarize [U,A(tc),T] and keep [A_final], got toSum=%d tail=%+v", len(toSum), tail)
+	}
+
+	// Plain two-turn chat preserves the last user+assistant exchange.
+	plain := []llm.Message{
+		{Role: llm.RoleUser, Content: strings.Repeat("turn1 ", 200)},
+		{Role: llm.RoleAssistant, Content: strings.Repeat("reply1 ", 200)},
+		{Role: llm.RoleUser, Content: "turn2"},
+		{Role: llm.RoleAssistant, Content: "reply2"},
+	}
+	toSum2, tail2 := chooseCompactionSplit(plain)
+	if len(toSum2) != 2 || len(tail2) != 2 || tail2[0].Role != llm.RoleUser {
+		t.Fatalf("expected plain chat to preserve last [U,A] turn, got toSum=%d tail=%+v", len(toSum2), tail2)
 	}
 }

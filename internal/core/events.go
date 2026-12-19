@@ -180,8 +180,11 @@ type AgentSwitchedEvent struct {
 }
 
 type CompactionEvent struct {
-	DroppedCount int
-	Summary      string
+	DroppedCount     int
+	Summary          string
+	Auto             bool
+	TriggerPercent   int
+	ThresholdPercent int
 }
 
 type SessionSwitchedEvent struct {

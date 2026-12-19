@@ -28,6 +28,7 @@ Complete reference for:
 - `InitGlobal(globalDir string) ([]string, error)` / `InitProject(workspaceDir string) ([]string, error)` — idempotent scaffolders.
 - `LooksLikeEnvVar(s string) bool` — matches `^[A-Z][A-Z0-9_]*$` (len 2..64).
 - `NormalizeThinkingLevel(raw string) (string, error)` — normalizes aliases (`""`/`"default"` → `"auto"`, `"none"`/`"disabled"`/`"0"` → `"off"`, `"minimal"` → `"low"`, `"med"` → `"medium"`, `"xhigh"` → `"max"`).
+- `ParseAutoCompactPercent(raw string) (int, error)` / `FormatAutoCompactPercent(pct int) string` — parses `"off"`/`"0"` or `"10%".."95%"` (`MinAutoCompactPercent..MaxAutoCompactPercent`) into `sessions.auto_compact_percent`.
 - `MaskSecret(s string) string` — safe masked display (`abcd…wxyz` or `••••`).
 
 **Key Methods on `ModelProfile`**:
@@ -164,7 +165,7 @@ type Tool interface {
 - Agents: `SwitchAgent(agentName string) error`
 - Sessions & Stats: `SessionInfo() (id, path string, msgCount int)`, `ListSessions() ([]session.Summary, error)`, `SwitchSession(path string) error`, `WorkspaceStats() (*session.StatsReport, error)`, `GlobalStats() (*session.StatsReport, error)`
 - Sandbox: `ResetSandbox(ctx) error`, `StopSandbox(ctx) error`, `SandboxStatus(ctx) (SandboxStatusEvent, error)`
-- Settings Persistence: `SaveDefaultModel() (string, error)`, `SaveDefaultThinking() (string, error)`, `SaveDefaults() (string, error)`, `SetAutoResume(enabled bool) error`, `SetUIPrefs(showThinking, showTools bool) error`, `SetSandboxLifecycle(lifecycle string) error`
+- Settings Persistence: `SaveDefaultModel() (string, error)`, `SaveDefaultThinking() (string, error)`, `SaveDefaults() (string, error)`, `SetAutoResume(enabled bool) error`, `SetAutoCompactPercent(pct int) error`, `SetUIPrefs(showThinking, showTools bool) error`, `SetSandboxLifecycle(lifecycle string) error`
 
 **Complete Outbound `core.Event` Catalog**:
 `SessionReadyEvent`, `SessionSwitchedEvent`, `SandboxStatusEvent`, `TurnStartedEvent`, `ThinkingDeltaEvent`, `TextDeltaEvent`, `ToolCallStartedEvent`, `ToolOutputChunkEvent`, `ToolCallFinishedEvent`, `UsageUpdatedEvent`, `ApprovalRequestedEvent`, `TurnFinishedEvent`, `ModelSwitchedEvent`, `ThinkingChangedEvent`, `AgentSwitchedEvent`, `CompactionEvent`, `InfoEvent`, `WarningEvent`, `ErrorEvent`.
@@ -263,7 +264,7 @@ type Tool interface {
     "max_output_bytes": 32768,
     "default_command_timeout_seconds": 120
   },
-  "sessions": { "auto_resume": false },
+  "sessions": { "auto_resume": false, "auto_compact_percent": 70 },
   "ui": { "show_thinking": true, "show_tools": true }
 }
 ```

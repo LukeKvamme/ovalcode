@@ -34,6 +34,7 @@ type EngineClient interface {
 	SaveDefaultThinking() (string, error)
 	SaveDefaults() (string, error)
 	SetAutoResume(enabled bool) error
+	SetAutoCompactPercent(pct int) error
 	SetUIPrefs(showThinking, showTools bool) error
 	SetSandboxLifecycle(lifecycle string) error
 	SetThinking(level string) error
@@ -659,7 +660,7 @@ var slashCommands = []slashCmdMeta{
 	{name: "/settings", desc: "toggle tiles, auto-resume, defaults & sandbox lifecycle", insertText: "/settings", primary: true},
 	{name: "/stats", desc: "cumulative session, project, sandbox & global cost/tokens", insertText: "/stats", primary: true},
 	{name: "/sandbox", desc: "manage workspace microVM (status, reset, stop)", insertText: "/sandbox ", primary: true},
-	{name: "/compact", desc: "summarize older turns to reclaim context", insertText: "/compact", primary: true},
+	{name: "/compact", desc: "compact now, or set auto-compact limit (e.g. /compact 70%)", insertText: "/compact", primary: true},
 	{name: "/new", desc: "start a fresh session (keeps sandbox)", insertText: "/new", primary: true},
 	{name: "/help", desc: "toggle right-side help guide", insertText: "/help", primary: true},
 	{name: "/quit", desc: "stop sandbox & exit oval", insertText: "/quit", primary: true},
@@ -813,6 +814,33 @@ func (a *App) computeSuggestions() []suggestion {
 					label:       s.name,
 					description: s.desc,
 					insertText:  "/default " + s.name,
+				})
+			}
+		}
+		return out
+	}
+
+	// /compact <arg> -> show auto-compact threshold presets (bare "/compact" runs compaction immediately)
+	if strings.HasPrefix(lower, "/compact ") {
+		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/compact"))
+		argPrefix = strings.TrimSpace(strings.TrimPrefix(argPrefix, "auto"))
+		curPct := 0
+		if cfg := a.eng.Config(); cfg != nil {
+			curPct = cfg.Settings.Sessions.AutoCompactPercent
+		}
+		var out []suggestion
+		for _, pct := range config.AutoCompactPresets {
+			lbl := config.FormatAutoCompactPercent(pct)
+			desc := fmt.Sprintf("auto-compact after turn when context reaches ≥%d%%", pct)
+			if pct == 0 {
+				desc = "disable automatic post-turn compaction"
+			}
+			if argPrefix == "" || strings.HasPrefix(lbl, argPrefix) || strings.HasPrefix(strings.TrimSuffix(lbl, "%"), argPrefix) {
+				out = append(out, suggestion{
+					label:       lbl,
+					description: desc,
+					insertText:  "/compact " + lbl,
+					active:      pct == curPct,
 				})
 			}
 		}
@@ -1113,9 +1141,13 @@ func (a *App) handleCoreEvent(ev core.Event) {
 		a.entries = append(a.entries, viewEntry{kind: entryInfo, text: msg})
 
 	case core.CompactionEvent:
+		msg := fmt.Sprintf("Compacted %d earlier messages:\n%s", e.DroppedCount, e.Summary)
+		if e.Auto {
+			msg = fmt.Sprintf("Auto-compacted %d earlier messages (context hit %d%% ≥ %d%%):\n%s", e.DroppedCount, e.TriggerPercent, e.ThresholdPercent, e.Summary)
+		}
 		a.entries = append(a.entries, viewEntry{
 			kind: entryCompaction,
-			text: fmt.Sprintf("Compacted %d earlier messages:\n%s", e.DroppedCount, e.Summary),
+			text: msg,
 		})
 
 	case core.SessionSwitchedEvent:
@@ -1385,15 +1417,45 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		}
 
 	case "/compact":
-		a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Compacting conversation history..."})
-		return func() tea.Msg {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
-			if err := a.eng.CompactHistory(ctx); err != nil {
-				return slashResultMsg{err: err}
+		if arg == "" {
+			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Compacting conversation history..."})
+			return func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancel()
+				if err := a.eng.CompactHistory(ctx); err != nil {
+					return slashResultMsg{err: err}
+				}
+				return slashResultMsg{}
 			}
-			return slashResultMsg{}
 		}
+		sub := strings.ToLower(strings.TrimSpace(arg))
+		if sub == "auto" || sub == "status" {
+			cur := 0
+			if cfg := a.eng.Config(); cfg != nil {
+				cur = cfg.Settings.Sessions.AutoCompactPercent
+			}
+			a.entries = append(a.entries, viewEntry{
+				kind: entryInfo,
+				text: fmt.Sprintf("Auto-compact threshold: %s (set with /compact 70%%, /compact off, or /settings)", config.FormatAutoCompactPercent(cur)),
+			})
+			return nil
+		}
+		rawThreshold := strings.TrimSpace(strings.TrimPrefix(sub, "auto"))
+		pct, err := config.ParseAutoCompactPercent(rawThreshold)
+		if err != nil {
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			return nil
+		}
+		if err := a.eng.SetAutoCompactPercent(pct); err != nil {
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			return nil
+		}
+		if pct == 0 {
+			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Auto-compact disabled (saved to ~/.oval/settings.json)."})
+		} else {
+			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: fmt.Sprintf("Auto-compact set to %d%% — conversation will auto-compact after a turn reaches ≥%d%% context (saved to ~/.oval/settings.json).", pct, pct)})
+		}
+		return nil
 
 	case "/session":
 		id, path, count := a.eng.SessionInfo()
@@ -1574,7 +1636,7 @@ func (a *App) refreshHelpContent() {
 			row("/settings", "Toggle Thinking/Tools tiles, auto-resume, defaults & sandbox lifecycle"),
 			row("/sandbox [status|reset|stop]", "Inspect, recreate, or stop workspace microVM"),
 			row("/stats", "Cumulative Session / Project / Sandbox / Global cost & tokens"),
-			row("/compact", "Summarize older turns to save context"),
+			row("/compact [N%|off]", "Compact now, or set post-turn auto-compact threshold (e.g. /compact 70%)"),
 			row("/new  (or /clear)", "Start a fresh session (keeps sandbox)"),
 			row("/help", "Toggle this side guide"),
 			row("/quit", "Stop sandbox & exit oval"),
@@ -1608,9 +1670,16 @@ func (a *App) refreshHelpContent() {
 		if a.totalCacheRead > 0 && a.totalInput > 0 {
 			tokensLine += fmt.Sprintf("  cache %d%% (%s)", (a.totalCacheRead*100)/a.totalInput, formatK(a.totalCacheRead))
 		}
+		autoCompactPct := 0
+		if cfg := a.eng.Config(); cfg != nil {
+			autoCompactPct = cfg.Settings.Sessions.AutoCompactPercent
+		}
 		ctxLine := formatK(a.contextUsed)
 		if a.contextLimit > 0 {
 			ctxLine = fmt.Sprintf("%s / %s (%d%%)", formatK(a.contextUsed), formatCtxBadge(a.contextLimit), (a.contextUsed*100)/a.contextLimit)
+		}
+		if autoCompactPct > 0 {
+			ctxLine += fmt.Sprintf("  •  auto-compact @ %d%%", autoCompactPct)
 		}
 		var perfParts []string
 		if a.lastTTFT > 0 {
@@ -2540,7 +2609,7 @@ func (a *App) scrollSideTile(target, action string) {
 	*follow = vp.AtBottom()
 }
 
-const settingsRowCount = 7
+const settingsRowCount = 8
 
 func (a *App) openSettings() {
 	a.helpOpen = false
@@ -2601,7 +2670,23 @@ func (a *App) applySettingRow(row, dir int) {
 		}
 		a.settingsMsg = fmt.Sprintf("✓ Auto-resume %s (saved to ~/.oval/settings.json)", onOff(next))
 
-	case 1: // Thinking side tile
+	case 1: // Auto-compact threshold (off or preset %)
+		cur := 0
+		if cfg != nil {
+			cur = cfg.Settings.Sessions.AutoCompactPercent
+		}
+		next := stepAutoCompactPreset(cur, dir)
+		if err := a.eng.SetAutoCompactPercent(next); err != nil {
+			a.settingsMsg = "✖ " + err.Error()
+			return
+		}
+		if next == 0 {
+			a.settingsMsg = "✓ Auto-compact turned off (saved to ~/.oval/settings.json)"
+		} else {
+			a.settingsMsg = fmt.Sprintf("✓ Auto-compact set to %d%% after turn (saved)", next)
+		}
+
+	case 2: // Thinking side tile
 		a.showThinkingTile = !a.showThinkingTile
 		a.followThinking = true
 		if err := a.eng.SetUIPrefs(a.showThinkingTile, a.showToolsTile); err != nil {
@@ -2610,7 +2695,7 @@ func (a *App) applySettingRow(row, dir int) {
 		}
 		a.settingsMsg = fmt.Sprintf("✓ Thinking side tile %s (saved)", onOff(a.showThinkingTile))
 
-	case 2: // Tools side tile
+	case 3: // Tools side tile
 		a.showToolsTile = !a.showToolsTile
 		a.followTools = true
 		if err := a.eng.SetUIPrefs(a.showThinkingTile, a.showToolsTile); err != nil {
@@ -2619,7 +2704,7 @@ func (a *App) applySettingRow(row, dir int) {
 		}
 		a.settingsMsg = fmt.Sprintf("✓ Tools side tile %s (saved)", onOff(a.showToolsTile))
 
-	case 3: // Default thinking / effort level
+	case 4: // Default thinking / effort level
 		levels := config.ThinkingLevels
 		curIdx := 0
 		for i, lvl := range levels {
@@ -2640,7 +2725,7 @@ func (a *App) applySettingRow(row, dir int) {
 		}
 		a.settingsMsg = fmt.Sprintf("✓ Default effort set to %s (saved)", nextLvl)
 
-	case 4: // Sandbox lifecycle (persist vs ephemeral)
+	case 5: // Sandbox lifecycle (persist vs ephemeral)
 		next := config.LifecycleEphemeral
 		if cfg != nil && cfg.Settings.Sandbox.Lifecycle == config.LifecycleEphemeral {
 			next = config.LifecyclePersist
@@ -2651,14 +2736,14 @@ func (a *App) applySettingRow(row, dir int) {
 		}
 		a.settingsMsg = fmt.Sprintf("✓ Sandbox lifecycle set to %s (saved)", next)
 
-	case 5: // Save active model as default
+	case 6: // Save active model as default
 		if _, err := a.eng.SaveDefaultModel(); err != nil {
 			a.settingsMsg = "✖ " + err.Error()
 			return
 		}
 		a.settingsMsg = fmt.Sprintf("✓ Default model saved (%s / %s)", a.modelProfile, a.modelName)
 
-	case 6: // Agent persona
+	case 7: // Agent persona
 		if cfg == nil {
 			return
 		}
@@ -2684,15 +2769,43 @@ func (a *App) applySettingRow(row, dir int) {
 	}
 }
 
+func stepAutoCompactPreset(cur, dir int) int {
+	presets := config.AutoCompactPresets
+	if len(presets) == 0 {
+		return 0
+	}
+	for i, p := range presets {
+		if p == cur {
+			return presets[(i+dir+len(presets))%len(presets)]
+		}
+	}
+	if dir >= 0 {
+		for _, p := range presets {
+			if p > cur {
+				return p
+			}
+		}
+		return presets[0]
+	}
+	for i := len(presets) - 1; i >= 0; i-- {
+		if presets[i] < cur {
+			return presets[i]
+		}
+	}
+	return presets[len(presets)-1]
+}
+
 func (a *App) renderSettingsPanel(width, height int) string {
 	innerW := max(20, width-4)
 	cfg := a.eng.Config()
 
 	autoResume := false
+	autoCompactPct := 0
 	lifecycle := config.LifecyclePersist
 	isDefaultModel := false
 	if cfg != nil {
 		autoResume = cfg.Settings.Sessions.AutoResume
+		autoCompactPct = cfg.Settings.Sessions.AutoCompactPercent
 		if cfg.Settings.Sandbox.Lifecycle != "" {
 			lifecycle = cfg.Settings.Sandbox.Lifecycle
 		}
@@ -2710,6 +2823,10 @@ func (a *App) renderSettingsPanel(width, height int) string {
 	badgeVal := func(v string) string {
 		return a.theme.effortPill.Render(v)
 	}
+	autoCompactVal := a.theme.metaMuted.Render("[ OFF ]")
+	if autoCompactPct > 0 {
+		autoCompactVal = badgeVal(config.FormatAutoCompactPercent(autoCompactPct))
+	}
 
 	defaultModelVal := badgeVal("save active")
 	if isDefaultModel {
@@ -2726,6 +2843,11 @@ func (a *App) renderSettingsPanel(width, height int) string {
 			label: "Auto-resume session",
 			value: badgeBool(autoResume),
 			desc:  "Resume latest workspace session on launch (`ov -n` starts fresh)",
+		},
+		{
+			label: "Auto-compact",
+			value: autoCompactVal,
+			desc:  "Auto-compact after turn at >= % context (←/→ or /compact 70%)",
 		},
 		{
 			label: "Thinking side tile",

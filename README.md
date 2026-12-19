@@ -107,10 +107,10 @@ Typing **`/`** opens a live predictive command popup directly above the composer
 | `/model [name]` | Open the right-side multi-provider **Model Picker** (queries cloud APIs & local servers in parallel). `Enter` swaps for the current session; `Ctrl+D` swaps and saves as default. |
 | `/effort [lvl]` or `/thinking [lvl]` | Change thinking/effort level (`auto`, `off`, `low`, `medium`, `high`, `max`) with a live option popup. |
 | `/sessions [query]` or `/resume` | Open the right-side full-text searchable **Session Picker** and hot-switch sessions without restarting the sandbox. |
-| `/settings` (or `/set`) | Open the flat right-side **Settings** panel to toggle auto-resume, Thinking/Tools side tiles, default effort, sandbox lifecycle, default model, and agent persona (persisted immediately to `~/.oval/settings.json`). |
+| `/settings` (or `/set`) | Open the flat right-side **Settings** panel to toggle auto-resume, auto-compact threshold, Thinking/Tools side tiles, default effort, sandbox lifecycle, default model, and agent persona (persisted immediately to `~/.oval/settings.json`). |
 | `/stats` | View cumulative **This Session**, **This Project / Sandbox**, **All Projects (Global)**, and **By Model** token, cache %, and `$` cost totals. |
 | `/sandbox [status\|reset\|stop]` | Inspect, recreate, or stop the workspace microVM. |
-| `/compact` | Summarize older conversation turns to reclaim context window space. |
+| `/compact [N%\|off]` | Summarize older turns now, or set an automatic post-turn compaction threshold (e.g. `/compact 70%`, `/compact off`). |
 | `/new` (or `/clear`) | Start a fresh JSONL session while keeping the sandbox running. |
 | `/help` | Toggle the right-side tabbed guide (**Commands**, **Keys**, **Status**, **Stats**). |
 | `/quit` | Stop (or delete if ephemeral) the sandbox and exit. |

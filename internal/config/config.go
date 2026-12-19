@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -46,6 +47,9 @@ const (
 	DefaultStreamIdleSec  = 60
 	DefaultContextWindow  = 32768
 	DefaultMaxTokens      = 4096
+
+	MinAutoCompactPercent = 10
+	MaxAutoCompactPercent = 95
 )
 
 const DefaultSystemPrompt = `You are ovalcode, a pragmatic software engineering assistant operating inside an isolated Docker Sandbox microVM.
@@ -70,7 +74,44 @@ type Settings struct {
 
 // SessionConfig defines user preferences for JSONL session behavior.
 type SessionConfig struct {
-	AutoResume bool `json:"auto_resume,omitempty"`
+	AutoResume         bool `json:"auto_resume,omitempty"`
+	AutoCompactPercent int  `json:"auto_compact_percent,omitempty"` // 0 = off; 10..95 = auto-compact after turn when context >= %
+}
+
+// AutoCompactPresets lists the preset auto-compaction thresholds shown in /settings and popups (0 = off).
+var AutoCompactPresets = []int{0, 50, 60, 70, 75, 80, 85, 90}
+
+// ParseAutoCompactPercent parses user input like "off", "0", "70", or "70%" into a validated
+// auto-compaction threshold (0 = disabled, or MinAutoCompactPercent..MaxAutoCompactPercent).
+func ParseAutoCompactPercent(raw string) (int, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "off", "none", "disabled", "0", "0%":
+		return 0, nil
+	}
+	s = strings.TrimSpace(strings.TrimSuffix(s, "%"))
+	if s == "" {
+		return 0, fmt.Errorf("invalid auto-compact threshold %q (use off or %d%%..%d%%)", raw, MinAutoCompactPercent, MaxAutoCompactPercent)
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid auto-compact threshold %q (use off or %d%%..%d%%)", raw, MinAutoCompactPercent, MaxAutoCompactPercent)
+	}
+	if n == 0 {
+		return 0, nil
+	}
+	if n < MinAutoCompactPercent || n > MaxAutoCompactPercent {
+		return 0, fmt.Errorf("auto-compact threshold %d%% out of range (use off or %d%%..%d%%)", n, MinAutoCompactPercent, MaxAutoCompactPercent)
+	}
+	return n, nil
+}
+
+// FormatAutoCompactPercent returns "off" when disabled or "<N>%" when enabled.
+func FormatAutoCompactPercent(pct int) string {
+	if pct <= 0 {
+		return "off"
+	}
+	return fmt.Sprintf("%d%%", pct)
 }
 
 // UIConfig defines persisted TUI workspace layout preferences.
@@ -432,6 +473,9 @@ func (r *Resolved) Validate() error {
 	}
 	if _, ok := r.Agents[r.Settings.DefaultAgent]; !ok {
 		return fmt.Errorf("default_agent %q is not defined in agents", r.Settings.DefaultAgent)
+	}
+	if pct := r.Settings.Sessions.AutoCompactPercent; pct != 0 && (pct < MinAutoCompactPercent || pct > MaxAutoCompactPercent) {
+		return fmt.Errorf("invalid sessions.auto_compact_percent %d (expected 0/off or %d..%d)", pct, MinAutoCompactPercent, MaxAutoCompactPercent)
 	}
 	return nil
 }
@@ -796,6 +840,9 @@ func mergeGlobalSettings(dst *Settings, src Settings) {
 	}
 	if src.Sessions.AutoResume {
 		dst.Sessions.AutoResume = true
+	}
+	if src.Sessions.AutoCompactPercent != 0 {
+		dst.Sessions.AutoCompactPercent = src.Sessions.AutoCompactPercent
 	}
 	if src.UI.ShowThinking {
 		dst.UI.ShowThinking = true

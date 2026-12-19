@@ -268,3 +268,66 @@ func TestAPIKeyResolutionAndEnvVarDetection(t *testing.T) {
 		t.Error("expected omitzero to omit empty timeouts objects in settings.json")
 	}
 }
+
+func TestAutoCompactPercentParsingAndValidation(t *testing.T) {
+	validCases := []struct {
+		in   string
+		want int
+	}{
+		{"off", 0},
+		{"OFF", 0},
+		{"none", 0},
+		{"disabled", 0},
+		{"0", 0},
+		{"0%", 0},
+		{"10", 10},
+		{"70%", 70},
+		{" 85 % ", 85},
+		{"95%", 95},
+	}
+	for _, tc := range validCases {
+		got, err := ParseAutoCompactPercent(tc.in)
+		if err != nil {
+			t.Errorf("ParseAutoCompactPercent(%q) unexpected error: %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("ParseAutoCompactPercent(%q) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+
+	for _, bad := range []string{"", "5%", "9", "96%", "100%", "-10", "abc"} {
+		if _, err := ParseAutoCompactPercent(bad); err == nil {
+			t.Errorf("ParseAutoCompactPercent(%q) expected error, got nil", bad)
+		}
+	}
+
+	if FormatAutoCompactPercent(0) != "off" || FormatAutoCompactPercent(70) != "70%" {
+		t.Errorf("unexpected FormatAutoCompactPercent output")
+	}
+
+	// Verify global settings persistence and validation.
+	globalDir := filepath.Join(t.TempDir(), ".oval")
+	ws := t.TempDir()
+	s := StarterSettings()
+	s.Sessions.AutoCompactPercent = 70
+	if _, err := SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(globalDir, ws)
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	if loaded.Settings.Sessions.AutoCompactPercent != 70 {
+		t.Fatalf("expected AutoCompactPercent=70, got %d", loaded.Settings.Sessions.AutoCompactPercent)
+	}
+
+	// Invalid out-of-range value in settings.json must be rejected by Load().
+	s.Sessions.AutoCompactPercent = 5
+	if _, err := SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(globalDir, ws); err == nil {
+		t.Fatal("expected Load() to fail on invalid auto_compact_percent=5")
+	}
+}

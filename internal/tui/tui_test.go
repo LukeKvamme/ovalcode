@@ -58,6 +58,10 @@ func (s *stubEngine) SetAutoResume(enabled bool) error {
 	s.cfg.Settings.Sessions.AutoResume = enabled
 	return nil
 }
+func (s *stubEngine) SetAutoCompactPercent(pct int) error {
+	s.cfg.Settings.Sessions.AutoCompactPercent = pct
+	return nil
+}
 func (s *stubEngine) SetUIPrefs(showThinking, showTools bool) error {
 	s.cfg.Settings.UI.ShowThinking = showThinking
 	s.cfg.Settings.UI.ShowTools = showTools
@@ -545,7 +549,7 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 		t.Fatal("expected /settings to open right-side Settings panel")
 	}
 	setView := app.View().Content
-	if !strings.Contains(setView, "Auto-resume session") || !strings.Contains(setView, "Sandbox lifecycle") {
+	if !strings.Contains(setView, "Auto-resume session") || !strings.Contains(setView, "Auto-compact") || !strings.Contains(setView, "Sandbox lifecycle") {
 		t.Errorf("expected Settings rows in view:\n%s", setView)
 	}
 
@@ -556,22 +560,33 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 		t.Errorf("expected Space on Row 0 to enable AutoResume")
 	}
 
-	// Row 1: Down + Space toggles Thinking side tile (persisted via SetUIPrefs).
+	// Row 1: Down + Right steps Auto-compact from off -> 50% -> 60% -> 70%.
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	app = m.(*App)
+	for _, wantPct := range []int{50, 60, 70} {
+		m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyRight})
+		app = m.(*App)
+		if cfg.Settings.Sessions.AutoCompactPercent != wantPct {
+			t.Fatalf("expected Row 1 Right to set AutoCompactPercent=%d, got %d", wantPct, cfg.Settings.Sessions.AutoCompactPercent)
+		}
+	}
+
+	// Row 2: Down + Space toggles Thinking side tile (persisted via SetUIPrefs).
 	wasThink := app.showThinkingTile
 	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	app = m.(*App)
 	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeySpace})
 	app = m.(*App)
 	if app.showThinkingTile == wasThink || cfg.Settings.UI.ShowThinking != app.showThinkingTile {
-		t.Errorf("expected Row 1 toggle to flip & persist ShowThinking: tile=%v cfg=%v", app.showThinkingTile, cfg.Settings.UI.ShowThinking)
+		t.Errorf("expected Row 2 toggle to flip & persist ShowThinking: tile=%v cfg=%v", app.showThinkingTile, cfg.Settings.UI.ShowThinking)
 	}
 
-	// Row 4: Move to Sandbox lifecycle and toggle persist -> ephemeral.
-	app.settingsIdx = 4
+	// Row 5: Move to Sandbox lifecycle and toggle persist -> ephemeral.
+	app.settingsIdx = 5
 	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	app = m.(*App)
 	if cfg.Settings.Sandbox.Lifecycle != config.LifecycleEphemeral {
-		t.Errorf("expected Row 4 toggle to switch lifecycle to ephemeral, got %q", cfg.Settings.Sandbox.Lifecycle)
+		t.Errorf("expected Row 5 toggle to switch lifecycle to ephemeral, got %q", cfg.Settings.Sandbox.Lifecycle)
 	}
 
 	// Esc closes Settings cleanly.
@@ -580,6 +595,34 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 	if app.settingsOpen {
 		t.Errorf("expected Esc to close Settings panel")
 	}
+
+	// Test `/compact 80%`, `/compact off`, and `/compact ` autocomplete popup.
+	app.handleSlashCommand("/compact 80%")
+	if cfg.Settings.Sessions.AutoCompactPercent != 80 {
+		t.Errorf("expected /compact 80%% to set AutoCompactPercent=80, got %d", cfg.Settings.Sessions.AutoCompactPercent)
+	}
+	app.handleSlashCommand("/compact auto 72%")
+	if cfg.Settings.Sessions.AutoCompactPercent != 72 {
+		t.Errorf("expected /compact auto 72%% to set AutoCompactPercent=72, got %d", cfg.Settings.Sessions.AutoCompactPercent)
+	}
+	// Custom value 72% steps smoothly to 75% on Right and 70% on Left.
+	if got := stepAutoCompactPreset(72, 1); got != 75 {
+		t.Errorf("stepAutoCompactPreset(72, +1) = %d, want 75", got)
+	}
+	if got := stepAutoCompactPreset(72, -1); got != 70 {
+		t.Errorf("stepAutoCompactPreset(72, -1) = %d, want 70", got)
+	}
+	app.handleSlashCommand("/compact off")
+	if cfg.Settings.Sessions.AutoCompactPercent != 0 {
+		t.Errorf("expected /compact off to disable auto-compact, got %d", cfg.Settings.Sessions.AutoCompactPercent)
+	}
+	app.composer.SetValue("/compact ")
+	app.syncSuggestions()
+	if len(app.suggestions) != len(config.AutoCompactPresets) {
+		t.Errorf("expected %d /compact preset suggestions, got %d", len(config.AutoCompactPresets), len(app.suggestions))
+	}
+	app.composer.Reset()
+	app.syncSuggestions()
 
 	// NewApp should automatically load persisted UI tile preferences on startup!
 	cfg.Settings.UI.ShowThinking = true
