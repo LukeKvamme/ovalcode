@@ -1034,3 +1034,79 @@ done:
 		t.Fatalf("expected real GIT_DESIGN.md content passed back to model")
 	}
 }
+
+func TestEngineOmitsUnsetMaxTokensAndWarnsOnLengthTruncation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {
+			Dialect: config.DialectOpenAICompat,
+			BaseURL: "https://openrouter.ai/api/v1",
+			Model:   "amazon/ergo-1.0",
+			// MaxTokens intentionally 0 (unset)
+		},
+	}
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scripted := &scriptedProvider{
+		profile: cfg.Settings.Models["test-model"],
+		turns: [][]llm.StreamEvent{
+			{
+				{Type: llm.EventThinkingDelta, Text: "", Thinking: "Deep reasoning trace that hits max tokens..."},
+				{Type: llm.EventUsage, Usage: &llm.Usage{PromptTokens: 500, CompletionTokens: 4096}},
+				{Type: llm.EventDone, StopReason: "length"},
+			},
+		},
+	}
+
+	eng, err := NewEngine(Options{
+		Config:          cfg,
+		SandboxProvider: sandbox.NewMockProvider(),
+		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
+			return scripted, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(ctx) }()
+	<-eng.Events() // SessionReadyEvent
+
+	if err := eng.SendMessage("think deeply"); err != nil {
+		t.Fatal(err)
+	}
+
+	var truncWarn *WarningEvent
+	for ev := range eng.Events() {
+		switch e := ev.(type) {
+		case WarningEvent:
+			if e.Code == "output_truncated" {
+				cp := e
+				truncWarn = &cp
+			}
+		case TurnFinishedEvent:
+			goto done
+		}
+	}
+done:
+	if len(scripted.seen) != 1 || scripted.seen[0].MaxTokens != 0 {
+		t.Fatalf("expected Engine to pass MaxTokens=0 when profile MaxTokens is unset, got %d", scripted.seen[0].MaxTokens)
+	}
+	if truncWarn == nil || !strings.Contains(truncWarn.Message, "mid-thinking") || !strings.Contains(truncWarn.Message, "4096") {
+		t.Fatalf("expected clear mid-thinking output_truncated WarningEvent, got %+v", truncWarn)
+	}
+}

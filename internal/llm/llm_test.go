@@ -467,3 +467,116 @@ func TestTelemetryCacheCostAndTimings(t *testing.T) {
 		t.Fatalf("unexpected Ollama TPS telemetry: %+v", got)
 	}
 }
+
+func TestOmitMaxTokensWhenUnsetAndFormatProviderErrors(t *testing.T) {
+	// 1. OpenAI-compat / OpenRouter omits "max_tokens" completely when MaxTokens == 0!
+	var rawBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&rawBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	oai := NewOpenAICompatProvider("openrouter", config.ModelProfile{
+		Dialect: config.DialectOpenAICompat,
+		BaseURL: srv.URL + "/v1",
+		Model:   "amazon/ergo-1.0",
+		// MaxTokens intentionally 0 (unset)
+	})
+	ch, err := oai.Stream(context.Background(), ChatRequest{
+		Messages: []Message{{Role: RoleUser, Content: "hi"}},
+		Thinking: config.ThinkingMax,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range ch {
+	}
+	if _, present := rawBody["max_tokens"]; present {
+		t.Fatalf("expected max_tokens to be OMITTED when unset, got payload: %+v", rawBody)
+	}
+
+	// 2. OpenRouter HTTP 429 JSON error with nested metadata.raw + Retry-After formats cleanly!
+	err429Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"code":429,"message":"Provider returned error","metadata":{"provider_name":"DeepInfra","raw":"{\"error\":{\"message\":\"Rate limit exceeded\"}}"}}}`))
+	}))
+	defer err429Srv.Close()
+
+	oai429 := NewOpenAICompatProvider("openrouter", config.ModelProfile{
+		Dialect: config.DialectOpenAICompat,
+		BaseURL: err429Srv.URL + "/v1",
+		Model:   "test",
+	})
+	_, err = oai429.Stream(context.Background(), ChatRequest{Messages: []Message{{Role: RoleUser, Content: "hi"}}})
+	if err == nil {
+		t.Fatal("expected HTTP 429 error")
+	}
+	for _, want := range []string{"429", "DeepInfra", "Rate limit exceeded", "retry after 5s"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("expected %q in formatted 429 error, got: %q", want, err.Error())
+		}
+	}
+
+	// 3. OpenRouter mid-stream SSE error chunk preserves code, provider, and raw detail!
+	sseErrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(`data: {"error":{"code":502,"message":"Provider returned error","metadata":{"provider_name":"Amazon","raw":"Upstream model timeout"}}}` + "\n\n"))
+	}))
+	defer sseErrSrv.Close()
+
+	oaiSSE := NewOpenAICompatProvider("openrouter", config.ModelProfile{
+		Dialect: config.DialectOpenAICompat,
+		BaseURL: sseErrSrv.URL + "/v1",
+		Model:   "test",
+	})
+	ch, err = oaiSSE.Stream(context.Background(), ChatRequest{Messages: []Message{{Role: RoleUser, Content: "hi"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotErr error
+	for ev := range ch {
+		if ev.Type == EventError {
+			gotErr = ev.Err
+		}
+	}
+	if gotErr == nil || !strings.Contains(gotErr.Error(), "502") || !strings.Contains(gotErr.Error(), "Amazon") || !strings.Contains(gotErr.Error(), "Upstream model timeout") {
+		t.Fatalf("unexpected SSE stream error formatting: %v", gotErr)
+	}
+
+	// 4. OpenRouter finish_reason="error" followed by [DONE] emits EventError (NOT EventDone)!
+	finErrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(
+			`data: {"choices":[{"delta":{"reasoning":"thinking..."},"finish_reason":"error","native_finish_reason":"upstream_overloaded"}]}` + "\n\n" +
+				"data: [DONE]\n\n",
+		))
+	}))
+	defer finErrSrv.Close()
+
+	oaiFinErr := NewOpenAICompatProvider("openrouter", config.ModelProfile{
+		Dialect: config.DialectOpenAICompat,
+		BaseURL: finErrSrv.URL + "/v1",
+		Model:   "test",
+	})
+	ch, err = oaiFinErr.Stream(context.Background(), ChatRequest{Messages: []Message{{Role: RoleUser, Content: "hi"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotErr = nil
+	sawDone := false
+	for ev := range ch {
+		if ev.Type == EventError {
+			gotErr = ev.Err
+		}
+		if ev.Type == EventDone {
+			sawDone = true
+		}
+	}
+	if sawDone || gotErr == nil || !strings.Contains(gotErr.Error(), "upstream_overloaded") {
+		t.Fatalf("expected EventError (no EventDone) on finish_reason=error, sawDone=%v err=%v", sawDone, gotErr)
+	}
+}

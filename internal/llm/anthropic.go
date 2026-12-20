@@ -104,7 +104,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req ChatRequest) (<-chan
 		thinkingCfg = &anthropicThinking{Type: "enabled", BudgetTokens: 32768}
 	}
 	if thinkingCfg != nil && thinkingCfg.BudgetTokens > 0 && maxTokens <= thinkingCfg.BudgetTokens {
-		maxTokens = thinkingCfg.BudgetTokens + 4096
+		maxTokens = thinkingCfg.BudgetTokens + 8192
 	}
 
 	payload := anthropicRequest{
@@ -141,8 +141,9 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req ChatRequest) (<-chan
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet := readErrorSnippet(resp.Body)
+		hdrs := resp.Header.Clone()
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("anthropic HTTP %d: %s", resp.StatusCode, snippet)
+		return nil, formatProviderHTTPError("anthropic", resp.StatusCode, snippet, hdrs)
 	}
 
 	events := make(chan StreamEvent, 32)
@@ -250,11 +251,14 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req ChatRequest) (<-chan
 
 			switch evType {
 			case "error":
-				msg := "unknown error"
-				if env.Error != nil && env.Error.Message != "" {
-					msg = env.Error.Message
+				detail := &providerErrorDetail{Message: "unknown error"}
+				if env.Error != nil {
+					detail.Type = env.Error.Type
+					if env.Error.Message != "" {
+						detail.Message = env.Error.Message
+					}
 				}
-				return fmt.Errorf("anthropic stream error: %s", msg)
+				return formatProviderStreamError("anthropic", detail)
 			case "message_start":
 				if env.Message != nil && env.Message.Usage != nil {
 					u := env.Message.Usage

@@ -85,7 +85,8 @@ type oaiStreamChunk struct {
 			Reasoning        string        `json:"reasoning"`
 			ToolCalls        []oaiToolCall `json:"tool_calls"`
 		} `json:"delta"`
-		FinishReason *string `json:"finish_reason"`
+		FinishReason       *string `json:"finish_reason"`
+		NativeFinishReason *string `json:"native_finish_reason"`
 	} `json:"choices"`
 	Usage *struct {
 		PromptTokens        int     `json:"prompt_tokens"`
@@ -99,9 +100,7 @@ type oaiStreamChunk struct {
 		PromptPerSecond    float64 `json:"prompt_per_second"`
 		PredictedPerSecond float64 `json:"predicted_per_second"`
 	} `json:"timings"`
-	Error *struct {
-		Message string `json:"message"`
-	} `json:"error"`
+	Error *providerErrorDetail `json:"error"`
 }
 
 func (p *OpenAICompatProvider) endpoint(suffix string) string {
@@ -153,7 +152,7 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req ChatRequest) (<-c
 			retried = true
 		}
 		if !retried {
-			return nil, fmt.Errorf("openai_compat HTTP 400: %s", snippet)
+			return nil, formatProviderHTTPError("openai_compat", resp.StatusCode, snippet, resp.Header)
 		}
 		resp, err = p.doChatRequest(ctx, payload)
 		if err != nil {
@@ -163,8 +162,9 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req ChatRequest) (<-c
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet := readErrorSnippet(resp.Body)
+		hdrs := resp.Header.Clone()
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("openai_compat HTTP %d: %s", resp.StatusCode, snippet)
+		return nil, formatProviderHTTPError("openai_compat", resp.StatusCode, snippet, hdrs)
 	}
 
 	events := make(chan StreamEvent, 32)
@@ -181,6 +181,7 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req ChatRequest) (<-c
 		}
 		acc := map[int]*accToolCall{}
 		var stopReason string
+		var nativeStopReason string
 		doneSent := false
 		var firstTokenAt time.Time
 		var lastUsage *Usage
@@ -247,6 +248,18 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req ChatRequest) (<-c
 				sendEvent(ctx, events, StreamEvent{Type: EventUsage, Usage: &u})
 			}
 
+			if stopReason == "error" {
+				detail := "upstream provider returned finish_reason=error"
+				if nativeStopReason != "" && nativeStopReason != "error" {
+					detail = fmt.Sprintf("upstream provider returned finish_reason=error (native: %s)", nativeStopReason)
+				}
+				sendEvent(ctx, events, StreamEvent{
+					Type: EventError,
+					Err:  fmt.Errorf("LLM stream error: %s", detail),
+				})
+				return
+			}
+
 			sendEvent(ctx, events, StreamEvent{
 				Type:       EventDone,
 				StopReason: stopReason,
@@ -275,8 +288,8 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req ChatRequest) (<-c
 			if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 				return fmt.Errorf("decode openai_compat SSE chunk: %w", err)
 			}
-			if chunk.Error != nil && chunk.Error.Message != "" {
-				return fmt.Errorf("openai_compat stream error: %s", chunk.Error.Message)
+			if chunk.Error != nil && (chunk.Error.Message != "" || len(chunk.Error.Code) > 0) {
+				return formatProviderStreamError("openai_compat", chunk.Error)
 			}
 
 			if chunk.Timings != nil {
@@ -342,6 +355,9 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req ChatRequest) (<-c
 				}
 				if ch.FinishReason != nil && *ch.FinishReason != "" {
 					stopReason = *ch.FinishReason
+				}
+				if ch.NativeFinishReason != nil && *ch.NativeFinishReason != "" {
+					nativeStopReason = *ch.NativeFinishReason
 				}
 			}
 			return nil

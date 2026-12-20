@@ -46,7 +46,7 @@ const (
 	DefaultFirstTokenSec  = 180
 	DefaultStreamIdleSec  = 60
 	DefaultContextWindow  = 32768
-	DefaultMaxTokens      = 4096
+	DefaultMaxTokens      = 16384
 
 	MinAutoCompactPercent = 10
 	MaxAutoCompactPercent = 95
@@ -266,7 +266,10 @@ func (m ModelProfile) EffectiveContextWindow() int {
 	return 0
 }
 
-// EffectiveMaxTokens returns the configured max output tokens or a safe fallback.
+// EffectiveMaxTokens returns the configured max output tokens or a safe fallback (16384)
+// for dialects whose API requires an explicit max_tokens field (such as Anthropic).
+// Dialects that accept an omitted max_tokens (OpenAI-compat/OpenRouter, Ollama) should check
+// MaxTokens directly and omit it when 0 so reasoning models use their full native output limit.
 func (m ModelProfile) EffectiveMaxTokens() int {
 	if m.MaxTokens > 0 {
 		return m.MaxTokens
@@ -839,7 +842,7 @@ func StarterSettings() Settings {
 			BaseURL:       "https://api.anthropic.com",
 			APIKey:        "ANTHROPIC_API_KEY",
 			Model:         "claude-sonnet-4-20250514",
-			MaxTokens:     8192,
+			MaxTokens:     16384,
 			ContextWindow: 200000,
 		},
 		"openai": {

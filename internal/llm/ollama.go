@@ -148,8 +148,9 @@ func (p *OllamaProvider) Stream(ctx context.Context, req ChatRequest) (<-chan St
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet := readErrorSnippet(resp.Body)
+		hdrs := resp.Header.Clone()
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("ollama HTTP %d: %s", resp.StatusCode, snippet)
+		return nil, formatProviderHTTPError("ollama", resp.StatusCode, snippet, hdrs)
 	}
 
 	events := make(chan StreamEvent, 32)

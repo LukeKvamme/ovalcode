@@ -1441,7 +1441,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 			SystemPrompt: sysPrompt,
 			Messages:     msgs,
 			Tools:        toolDefs,
-			MaxTokens:    prov.Profile().EffectiveMaxTokens(),
+			MaxTokens:    prov.Profile().MaxTokens, // 0 = omit on OpenAI-compat/OpenRouter/Ollama; Anthropic falls back to EffectiveMaxTokens()
 			Thinking:     thinking,
 		})
 		if err != nil {
@@ -1615,6 +1615,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 		}
 
 		if len(toolCalls) == 0 {
+			e.emitStopReasonWarnings(stopReason, textBuf.Len(), thinkingBuf.Len(), usage)
 			if willAutoCompact {
 				e.maybeAutoCompact(ctx, used, limit)
 			}
@@ -1708,6 +1709,50 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 		Message: fmt.Sprintf("Stopped after reaching max tool steps per turn (%d).", e.opts.MaxStepsPerTurn),
 	})
 	e.emit(TurnFinishedEvent{TurnID: turnID, StopReason: "max_steps"})
+}
+
+func (e *Engine) emitStopReasonWarnings(stopReason string, textLen, thinkingLen int, usage *llm.Usage) {
+	outTok := 0
+	if usage != nil {
+		outTok = usage.CompletionTokens
+	}
+	switch strings.ToLower(strings.TrimSpace(stopReason)) {
+	case "length", "max_tokens":
+		if textLen == 0 && thinkingLen > 0 {
+			e.emit(WarningEvent{
+				Code:    "output_truncated",
+				Message: fmt.Sprintf("Response stopped mid-thinking at the max output token limit (%d tokens, stop_reason=%s) before emitting visible output. Lower /effort or unset/increase max_tokens in ~/.oval/settings.json.", outTok, stopReason),
+			})
+		} else {
+			e.emit(WarningEvent{
+				Code:    "output_truncated",
+				Message: fmt.Sprintf("Response was truncated at the max output token limit (%d tokens, stop_reason=%s).", outTok, stopReason),
+			})
+		}
+	case "content_filter":
+		e.emit(WarningEvent{
+			Code:    "content_filter",
+			Message: "Response was stopped by the provider's content filter (finish_reason=content_filter).",
+		})
+	default:
+		if textLen == 0 {
+			reason := stopReason
+			if reason == "" {
+				reason = "stop"
+			}
+			if thinkingLen > 0 {
+				e.emit(WarningEvent{
+					Code:    "empty_response",
+					Message: fmt.Sprintf("Model finished reasoning without emitting visible output (stop_reason=%s, %d output tokens).", reason, outTok),
+				})
+			} else {
+				e.emit(WarningEvent{
+					Code:    "empty_response",
+					Message: fmt.Sprintf("Model returned an empty response (stop_reason=%s).", reason),
+				})
+			}
+		}
+	}
 }
 
 func (e *Engine) checkApproval(ctx context.Context, tc llm.ToolCall, target tools.ExecutionTarget) bool {

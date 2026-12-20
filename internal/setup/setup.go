@@ -107,7 +107,7 @@ var presets = []providerPreset{
 		baseURL:           "https://api.anthropic.com",
 		apiKeyEnv:         "ANTHROPIC_API_KEY",
 		defaultModel:      "claude-sonnet-4-20250514",
-		maxTokens:         8192,
+		maxTokens:         16384,
 		showAPIKey:        true,
 		showContextWindow: false,
 		fallbackModels: []llm.ModelInfo{
