@@ -1,12 +1,14 @@
 package git
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -113,11 +115,14 @@ func WorktreeAdd(ctx context.Context, globalDir, repoDir, branch, baseRef string
 		return nil, errors.New("globalDir must not be empty")
 	}
 	br := strings.TrimSpace(branch)
-	if br == "" {
-		return nil, errors.New("branch name must not be empty")
+	if err := validateBranchName(ctx, root, br); err != nil {
+		return nil, err
 	}
-	if _, err := runGitChecked(ctx, root, false, "check-ref-format", "--branch", br); err != nil {
-		return nil, fmt.Errorf("invalid branch name %q", br)
+	base := strings.TrimSpace(baseRef)
+	if base != "" {
+		if err := validateCommitRef(ctx, root, base); err != nil {
+			return nil, err
+		}
 	}
 
 	// Resolve main repo root so worktree keys remain identical even when called from a linked worktree.
@@ -141,7 +146,7 @@ func WorktreeAdd(ctx context.Context, globalDir, repoDir, branch, baseRef string
 		args = []string{"worktree", "add", wtPath, br}
 	} else {
 		args = []string{"worktree", "add", "-b", br, wtPath}
-		if base := strings.TrimSpace(baseRef); base != "" {
+		if base != "" {
 			args = append(args, base)
 		}
 	}
@@ -188,6 +193,7 @@ func WorktreeRemove(ctx context.Context, repoDir, wtPath string, force bool) err
 
 // CheckMerge runs a non-destructive dry-run merge conflict check via `git merge-tree --write-tree`.
 // Never modifies the working tree or index.
+// Distinguishes genuine merge conflicts (exit code 1) from invalid refs or execution errors (returned as err).
 func CheckMerge(ctx context.Context, repoDir, baseRef, incomingRef string) (clean bool, conflicts []string, diffStat string, err error) {
 	root, err := requireRepoRoot(ctx, repoDir)
 	if err != nil {
@@ -196,32 +202,60 @@ func CheckMerge(ctx context.Context, repoDir, baseRef, incomingRef string) (clea
 	base := strings.TrimSpace(baseRef)
 	if base == "" {
 		base = "HEAD"
+	} else if err := validateCommitRef(ctx, root, base); err != nil {
+		return false, nil, "", err
 	}
 	inc := strings.TrimSpace(incomingRef)
-	if inc == "" {
-		return false, nil, "", errors.New("incoming ref must not be empty")
+	if err := validateCommitRef(ctx, root, inc); err != nil {
+		return false, nil, "", err
 	}
 
 	diffStat, _ = runGitRaw(ctx, root, "diff", "--stat", base+"..."+inc)
 
-	cmdOut, cmdErr := runGitChecked(ctx, root, false, "merge-tree", "--write-tree", "--name-only", base, inc)
-	if cmdErr == nil {
+	cmd := exec.CommandContext(ctx, "git", "merge-tree", "--write-tree", "--name-only", base, inc)
+	cmd.Dir = root
+	cmd.Env = append(cmd.Environ(), "GIT_TERMINAL_PROMPT=0")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	if runErr == nil {
 		return true, nil, strings.TrimSpace(diffStat), nil
 	}
 
-	// Parse conflicting filenames emitted by git merge-tree on exit code 1.
-	lines := strings.Split(strings.ReplaceAll(cmdErr.Error(), "\r\n", "\n"), "\n")
+	var exitErr *exec.ExitError
+	if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 1 {
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = strings.TrimSpace(stdout.String())
+		}
+		if detail == "" {
+			detail = runErr.Error()
+		}
+		return false, nil, strings.TrimSpace(diffStat), fmt.Errorf("git merge-tree failed: %s", detail)
+	}
+
+	// Exit code 1 from `git merge-tree --write-tree --name-only` indicates merge conflicts.
+	combined := strings.ReplaceAll(stdout.String()+"\n"+stderr.String(), "\r\n", "\n")
+	lines := strings.Split(combined, "\n")
 	for _, l := range lines {
 		l = strings.TrimSpace(l)
 		if strings.HasPrefix(l, "CONFLICT ") {
 			conflicts = append(conflicts, l)
 		}
 	}
-	if len(conflicts) == 0 && cmdOut != "" {
-		conflicts = append(conflicts, cmdOut)
+	if len(conflicts) == 0 {
+		// Fall back to the conflicting file list emitted right after the tree OID on line 0.
+		for i, l := range strings.Split(strings.ReplaceAll(stdout.String(), "\r\n", "\n"), "\n") {
+			l = strings.TrimSpace(l)
+			if i == 0 || l == "" {
+				continue
+			}
+			conflicts = append(conflicts, l)
+		}
 	}
 	if len(conflicts) == 0 {
-		conflicts = append(conflicts, cmdErr.Error())
+		conflicts = append(conflicts, "merge conflicts detected")
 	}
 	return false, conflicts, strings.TrimSpace(diffStat), nil
 }

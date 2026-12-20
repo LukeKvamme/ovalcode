@@ -210,6 +210,82 @@ func TestBuiltinGitToolsAndApprovalFlags(t *testing.T) {
 	if res.IsError || !strings.Contains(res.Content, "Committed") {
 		t.Fatalf("git_commit unexpected: %+v", res)
 	}
+
+	// Verify the 5 new host-mediated branch tools & PerCallApprovalTool contract!
+	for _, name := range []string{"git_branches", "git_branch_create", "git_branch_switch", "git_branch_delete", "git_branch_merge"} {
+		toolObj, ok := reg.Get(name)
+		if !ok {
+			t.Fatalf("expected tool %q registered", name)
+		}
+		if name == "git_branches" {
+			if !toolObj.ReadOnly() || toolObj.(ApprovalAwareTool).NeedsApproval() {
+				t.Fatalf("git_branches should be ReadOnly and NeedsApproval==false")
+			}
+		} else {
+			if toolObj.ReadOnly() || !toolObj.(ApprovalAwareTool).NeedsApproval() {
+				t.Fatalf("%s should be non-ReadOnly and NeedsApproval==true", name)
+			}
+		}
+	}
+	mergeTool, _ := reg.Get("git_branch_merge")
+	if pc, ok := mergeTool.(PerCallApprovalTool); !ok || !pc.AlwaysPrompt() {
+		t.Fatalf("git_branch_merge MUST implement PerCallApprovalTool with AlwaysPrompt()==true")
+	}
+
+	// Clone Mode guard rejects host branch mutations cleanly.
+	cloneEnv := env
+	cloneEnv.SandboxMode = sandbox.ModeClone
+	res, _ = reg.Execute(ctx, cloneEnv, "git_branch_create", json.RawMessage(`{"name":"feat/clone-blocked"}`))
+	if !res.IsError || !strings.Contains(res.Content, "Direct Mode") {
+		t.Fatalf("expected Clone Mode guard error, got: %+v", res)
+	}
+
+	// Create and switch to feat/llm-branch in Direct Mode.
+	res, _ = reg.Execute(ctx, env, "git_branch_create", json.RawMessage(`{"name":"feat/llm-branch","switch":true}`))
+	if res.IsError || !strings.Contains(res.Content, "feat/llm-branch") {
+		t.Fatalf("git_branch_create unexpected: %+v", res)
+	}
+	// Make a commit on feat/llm-branch.
+	if err := os.WriteFile(filepath.Join(repo, "feature.txt"), []byte("new feature\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = reg.Execute(ctx, env, "git_stage", json.RawMessage(`{"all":true}`))
+	_, _ = reg.Execute(ctx, env, "git_commit", json.RawMessage(`{"message":"feat: branch commit"}`))
+
+	// git_branches lists both branches and marks feat/llm-branch current.
+	res, _ = reg.Execute(ctx, env, "git_branches", json.RawMessage(`{}`))
+	if res.IsError || !strings.Contains(res.Content, "* feat/llm-branch") {
+		t.Fatalf("git_branches unexpected: %+v", res)
+	}
+	// Determine original main branch name.
+	origBranch := "main"
+	if strings.Contains(res.Content, "master") && !strings.Contains(res.Content, "main") {
+		origBranch = "master"
+	}
+
+	// Switch back to main/master via git_branch_switch.
+	res, _ = reg.Execute(ctx, env, "git_branch_switch", json.RawMessage(`{"name":"`+origBranch+`"}`))
+	if res.IsError || !strings.Contains(res.Content, origBranch) {
+		t.Fatalf("git_branch_switch unexpected: %+v", res)
+	}
+
+	// Safe delete (-d) MUST refuse deleting unmerged feat/llm-branch!
+	res, _ = reg.Execute(ctx, env, "git_branch_delete", json.RawMessage(`{"name":"feat/llm-branch"}`))
+	if !res.IsError {
+		t.Fatalf("expected git_branch_delete (-d only) to refuse unmerged branch, got: %+v", res)
+	}
+
+	// Merge feat/llm-branch into origBranch via git_branch_merge!
+	res, _ = reg.Execute(ctx, env, "git_branch_merge", json.RawMessage(`{"branch":"feat/llm-branch"}`))
+	if res.IsError || !strings.Contains(res.Content, "Merged feat/llm-branch") {
+		t.Fatalf("git_branch_merge unexpected: %+v", res)
+	}
+
+	// Now safe delete succeeds!
+	res, _ = reg.Execute(ctx, env, "git_branch_delete", json.RawMessage(`{"name":"feat/llm-branch"}`))
+	if res.IsError || !strings.Contains(res.Content, "Deleted merged local branch feat/llm-branch") {
+		t.Fatalf("git_branch_delete after merge unexpected: %+v", res)
+	}
 }
 
 func TestOvalDocsToolAndDocDriftGuard(t *testing.T) {

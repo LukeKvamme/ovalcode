@@ -40,6 +40,9 @@ func (a *App) updateApprovalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case "a", "A":
+		if req.PerCallOnly {
+			return a, nil
+		}
 		a.eng.RespondApproval(req.ID, core.ApprovalAllowSession)
 		a.entries = append(a.entries, viewEntry{
 			kind: entryInfo,
@@ -96,11 +99,19 @@ func (a *App) renderApprovalBanner() string {
 			lines = append(lines, a.theme.metaMuted.Render(truncatePlain(l, innerW)))
 		}
 	}
-	actions := a.theme.statusRunning.Render("[y] Allow once") +
-		a.theme.metaMuted.Render("  •  ") +
-		a.theme.helpKey.Render("[a] Allow for session") +
-		a.theme.metaMuted.Render("  •  ") +
-		a.theme.errBanner.Render("[n / Esc] Deny")
+	var actions string
+	if req.PerCallOnly {
+		actions = a.theme.statusRunning.Render("[y] Allow once") +
+			a.theme.metaMuted.Render("  •  ") +
+			a.theme.errBanner.Render("[n / Esc] Deny") +
+			a.theme.metaMuted.Render("  (per-call approval required)")
+	} else {
+		actions = a.theme.statusRunning.Render("[y] Allow once") +
+			a.theme.metaMuted.Render("  •  ") +
+			a.theme.helpKey.Render("[a] Allow for session") +
+			a.theme.metaMuted.Render("  •  ") +
+			a.theme.errBanner.Render("[n / Esc] Deny")
+	}
 	lines = append(lines, actions)
 
 	return a.theme.approvalBox.Width(a.width).Render(strings.Join(lines, "\n"))

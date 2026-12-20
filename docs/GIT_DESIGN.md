@@ -117,7 +117,12 @@ Agents may request host-mediated Git operations through structured, constrained 
 | `git_commit` | Host | `git commit -m <msg>` on current branch/worktree | Prompt unless in `approved_tools` |
 | `git_fetch` | Host (remote read) | `git fetch --prune <remote>` | Prompt unless in `approved_tools` |
 | `git_pull` | Host (remote write) | `git pull --ff-only` | Prompt unless in `approved_tools` |
-| `git_push` | Host (remote write) | `git push <remote> <branch>` (no `--force`) | Prompt unless in `approved_tools` |
+| `git_push` | Host (remote write) | `git push <remote> <branch>` (no `--force`) | Prompt unless in `approved_tools` (protected branches ALWAYS prompt per-call) |
+| `git_branches` | Host (read-only) | List local branches, upstream ahead/behind, and linked worktree paths | Safe (auto-allowed) |
+| `git_branch_create` | Host (Direct Mode) | Create local branch from `HEAD` or validated `base_ref`, optionally switching | Prompt unless in `approved_tools` |
+| `git_branch_switch` | Host (Direct Mode) | In-place `git switch <name>` preserving workspace/session/sandbox (refuses dirty tracked tree & branches in other worktrees) | Prompt unless in `approved_tools` |
+| `git_branch_delete` | Host (Direct Mode) | Safe `git branch -d <name>` only (never `-D`; force delete is TUI-only) | Prompt unless in `approved_tools` |
+| `git_branch_merge` | Host (Direct Mode) | Non-destructive `git merge-tree` preflight + `git merge --no-edit <branch>` | **Per-call ONLY** (`AlwaysPrompt() == true` — cannot be bypassed by `[a]` or `approved_tools`) |
 
 ### Per-Agent `approved_tools` Schema (`~/.oval/agents.json`)
 To allow effortless opt-in auto-approval without per-command flags — and scale cleanly as future tools (MCP, deploy helpers, etc.) are added — `AgentConfig` gains an `approved_tools` array:
@@ -141,7 +146,7 @@ To allow effortless opt-in auto-approval without per-command flags — and scale
 - **`~/.oval/agents.json` (Global)**: Trusted. `approved_tools` entries here auto-approve matching tool requests (and are also editable in `/settings` or by editing `~/.oval/agents.json`).
 - **`<workspace>/.oval/agents.json` (Repo-local)**: **Untrusted**. Any `approved_tools` field in a repo-local `agents.json` MUST be **stripped and ignored with a security warning** during `config.Load`, matching `tools.host_allowlist` and `sandbox.network`. A cloned repository must NEVER be able to grant itself silent `git_push` or host tool auto-approval!
 - **Auditability**: Every auto-approved host Git invocation still writes a normal `tool_result` record to `~/.oval/sessions/<ws>/<id>.jsonl` and shows cleanly in the **Tools** side tile.
-- **Session Override**: When a non-approved tool triggers the interactive TUI approval modal (`[y] Allow once • [a] Allow for session • [n] Deny`), choosing `[a]` adds the tool to an in-memory session allowlist without modifying `agents.json`.
+- **Session Override & Per-Call Guard**: When a non-approved tool triggers the interactive TUI approval banner (`[y] Allow once • [a] Allow for session • [n] Deny`), choosing `[a]` adds the tool to an in-memory session allowlist without modifying `agents.json`. High-impact actions implementing `PerCallApprovalTool` (`git_branch_merge`, plus `git_push` to protected branches) set `PerCallOnly: true`: they ignore both `[a]` session allowlists and global `approved_tools`, hiding `[a]` in the approval banner so every invocation requires explicit `[y]` confirmation.
 
 ---
 
@@ -154,19 +159,22 @@ Upgrade the existing `(main*)` badge in `internal/tui/model.go`:
 - Active worktree / Clone Mode: `CLONE RO   (wt:feat-auth • 2 pending)`
 - Refreshed automatically on startup, after each turn finishes, and after any `/git` operation.
 
-### 5.2 Unified Right-Side `/git` Drawer (4 Tabs)
-One top-level slash command (`/git`, with optional shortcuts `/git diff`, `/git sync`, `/git worktrees`, `/git review`) opens a tabbed right-side drawer matching `/help` and `/sessions`:
+### 5.2 Unified Right-Side `/git` Drawer
+One top-level slash command (`/git`, with optional shortcuts `/git changes`, `/git sync`, `/git branches`, `/git worktrees`) opens a tabbed right-side drawer matching `/help` and `/sessions`:
 
 1. **`Changes` (Local Staging & Commit)**
    - Grouped list: Staged (`+`), Modified (`M`), Deleted (`D`), Untracked (`?`).
-   - Keys: `Space` stage/unstage • `a` stage/unstage all • `Enter` toggle colored inline diff • `x` discard/remove (`[y/N]`) • `c` commit input (`g` asks active LLM to draft commit message from staged diff).
+   - Keys: `Space` stage/unstage • `a` stage all • `u` unstage all • `Enter`/`d` toggle colored inline diff • `x` discard/remove (`[y/N]`) • `c` commit input (`Ctrl+G` asks active LLM to draft commit message from staged diff).
 2. **`Sync` (Local vs. Remote)**
    - Shows branch, upstream (`origin/main`), ahead/behind counts, and last 20 commits (`git log --oneline`).
    - Keys: `f` `git fetch --prune` • `l` `git pull --ff-only` • `p` `git push` (shows exact commits + target ref, requires `[y/N]` confirmation).
-3. **`Worktrees` (`~/.oval/worktrees/<repo>/<branch>`)**
+3. **`Branches` (Workspace-Local Branch Management)**
+   - Lists local branches (`git for-each-ref` joined with `WorktreeList`): current marker, short SHA, upstream `↑/↓`, commit subject, and `[wt]` badge if checked out in another worktree.
+   - Keys: `Enter` in-place `git switch` preserving workspace/session/sandbox (or offers `[y]` jump to that worktree if checked out elsewhere) • `n` create & switch from `HEAD` • `N` create & switch from explicit base ref • `d` view branch diff (`HEAD...<branch>`) • `m` dry-run `BranchMergePreview` (fast-forward / merge commit / up-to-date / conflicts) → `[y]` merge • `D` delete (`[y]` safe `-d` / `[F]` force `-D`) • `f` fetch.
+4. **`Worktrees` (`~/.oval/worktrees/<repo>/<branch>`)**
    - Lists all worktrees (`git worktree list --porcelain`): branch, path, dirty badge, active `oval` agent/VM badge.
    - Keys: `n` create new worktree + branch • `Enter` switch workspace / launch session in worktree • `m` dry-run `git merge-tree` check → diff review → merge into main • `D` remove clean/merged worktree.
-4. **`Review` (Clone Mode & Multi-Agent Inbox)**
+5. **`Review` (Phase 2B Clone Mode & Multi-Agent Inbox — Planned)**
    - Shows pending incoming commit bundles from Clone Mode / parallel worktree agents with colored unified diff and `[m] Merge • [b] Keep Branch/Worktree • [r] Revise • [x] Reject`.
 
 ---

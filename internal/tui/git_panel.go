@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 type gitStatusLoadedMsg struct {
 	status    *git.StatusReport
+	branches  []git.Branch
 	worktrees []git.Worktree
 	err       error
 }
@@ -44,6 +46,16 @@ type gitMergeCheckMsg struct {
 	err       error
 }
 
+type gitBranchMergePreviewMsg struct {
+	preview *git.MergePreview
+	err     error
+}
+
+type gitBranchJumpWTPromptMsg struct {
+	branch       string
+	worktreePath string
+}
+
 type gitCommitDraftMsg struct {
 	message string
 	err     error
@@ -57,7 +69,7 @@ func (a *App) openGitPanel(tab int) tea.Cmd {
 	a.setTileFocus("")
 	a.composer.Blur()
 	a.gitOpen = true
-	if tab >= 0 && tab <= 2 {
+	if tab >= 0 && tab <= 3 {
 		a.gitTab = tab
 	}
 	a.gitMode = ""
@@ -88,11 +100,15 @@ func (a *App) reloadGitCmd() tea.Cmd {
 		if err != nil {
 			return gitStatusLoadedMsg{err: err}
 		}
-		var wts []git.Worktree
+		var (
+			branches []git.Branch
+			wts      []git.Worktree
+		)
 		if st != nil && st.Repo.IsGitRepo {
+			branches, _ = a.eng.GitBranches(ctx)
 			wts, _ = a.eng.GitWorktreeList(ctx)
 		}
-		return gitStatusLoadedMsg{status: st, worktrees: wts}
+		return gitStatusLoadedMsg{status: st, branches: branches, worktrees: wts}
 	}
 }
 
@@ -103,12 +119,16 @@ func (a *App) handleGitLoaded(m gitStatusLoadedMsg) {
 		return
 	}
 	a.gitStatus = m.status
+	a.gitBranches = m.branches
 	a.gitWorktrees = m.worktrees
 	if a.gitStatus != nil {
 		a.applyGitRepoInfo(a.gitStatus.Repo)
 		if a.gitFileIdx >= len(a.gitStatus.Files) {
 			a.gitFileIdx = max(0, len(a.gitStatus.Files)-1)
 		}
+	}
+	if a.gitBranchIdx >= len(a.gitBranches) {
+		a.gitBranchIdx = max(0, len(a.gitBranches)-1)
 	}
 	if a.gitWTIdx >= len(a.gitWorktrees) {
 		a.gitWTIdx = max(0, len(a.gitWorktrees)-1)
@@ -136,8 +156,8 @@ func (a *App) applyGitRepoInfo(info git.RepoInfo) {
 func (a *App) updateGitPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
-	// 1. Sub-mode: commit message input or new worktree branch input.
-	if a.gitMode == "commit" || a.gitMode == "wt_add" {
+	// 1. Sub-mode: text input (commit message, new branch, or new worktree).
+	if a.gitMode == "commit" || a.gitMode == "wt_add" || a.gitMode == "branch_add" || a.gitMode == "branch_add_base" {
 		switch key {
 		case "esc":
 			a.gitMode = ""
@@ -164,7 +184,8 @@ func (a *App) updateGitPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			a.gitMode = ""
 			a.gitInput.Blur()
 			a.gitLoading = true
-			if mode == "commit" {
+			switch mode {
+			case "commit":
 				a.gitMsg = "Committing staged changes..."
 				return a, func() tea.Msg {
 					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -175,16 +196,37 @@ func (a *App) updateGitPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 					}
 					return gitActionResultMsg{msg: fmt.Sprintf("✓ Committed %s: %s", res.ShortSHA, res.Subject)}
 				}
-			}
-			a.gitMsg = fmt.Sprintf("Creating worktree %s...", val)
-			return a, func() tea.Msg {
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				defer cancel()
-				wt, err := a.eng.GitWorktreeAdd(ctx, val, "")
-				if err != nil {
-					return gitActionResultMsg{err: err}
+			case "branch_add", "branch_add_base":
+				fields := strings.Fields(val)
+				name := fields[0]
+				baseRef := ""
+				if len(fields) >= 2 {
+					baseRef = fields[1]
+				} else if mode == "branch_add_base" {
+					a.gitLoading = false
+					a.gitMsg = "✖ Enter `<branch> <base-ref>` (e.g. feat/x main)"
+					return a, nil
 				}
-				return gitActionResultMsg{msg: fmt.Sprintf("✓ Created worktree %s — press Enter to switch into it", wt.Branch)}
+				a.gitMsg = fmt.Sprintf("Creating and switching to %s...", name)
+				return a, func() tea.Msg {
+					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+					defer cancel()
+					if err := a.eng.GitBranchCreate(ctx, name, baseRef, true); err != nil {
+						return gitActionResultMsg{err: err}
+					}
+					return gitActionResultMsg{msg: fmt.Sprintf("✓ Created & switched to branch %s", name)}
+				}
+			default: // wt_add
+				a.gitMsg = fmt.Sprintf("Creating worktree %s...", val)
+				return a, func() tea.Msg {
+					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					wt, err := a.eng.GitWorktreeAdd(ctx, val, "")
+					if err != nil {
+						return gitActionResultMsg{err: err}
+					}
+					return gitActionResultMsg{msg: fmt.Sprintf("✓ Created worktree %s — press Enter to switch into it", wt.Branch)}
+				}
 			}
 		}
 		var cmd tea.Cmd
@@ -275,6 +317,113 @@ func (a *App) updateGitPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return a, nil
 
+	case "confirm_branch_merge":
+		switch key {
+		case "y", "Y", "enter":
+			prev := a.gitMergePreview
+			a.gitMode = ""
+			a.gitMergePreview = nil
+			if prev == nil || !prev.Clean {
+				a.gitMsg = "✖ Cannot merge automatically: resolve conflicts first"
+				return a, nil
+			}
+			if prev.UpToDate {
+				a.gitMsg = fmt.Sprintf("Already up to date (%s is already merged into %s)", prev.Incoming, prev.BaseBranch)
+				return a, nil
+			}
+			br := prev.Incoming
+			a.gitLoading = true
+			a.gitMsg = fmt.Sprintf("Merging %s...", br)
+			return a, func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				if _, err := a.eng.GitMergeBranch(ctx, br); err != nil {
+					return gitActionResultMsg{err: err}
+				}
+				return gitActionResultMsg{msg: fmt.Sprintf("✓ Merged %s into %s", br, prev.BaseBranch)}
+			}
+		case "n", "N", "esc":
+			a.gitMode = ""
+			a.gitMergePreview = nil
+			a.gitMsg = "Merge cancelled."
+			return a, nil
+		}
+		return a, nil
+
+	case "confirm_branch_delete":
+		switch key {
+		case "y", "Y", "enter":
+			br := a.gitBranchDel
+			a.gitMode = ""
+			a.gitBranchDel = nil
+			if br == nil {
+				return a, nil
+			}
+			name := br.Name
+			a.gitLoading = true
+			return a, func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if err := a.eng.GitBranchDelete(ctx, name, false); err != nil {
+					return gitActionResultMsg{err: err}
+				}
+				return gitActionResultMsg{msg: "✓ Deleted branch " + name}
+			}
+		case "F":
+			br := a.gitBranchDel
+			a.gitMode = ""
+			a.gitBranchDel = nil
+			if br == nil {
+				return a, nil
+			}
+			name := br.Name
+			a.gitLoading = true
+			return a, func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if err := a.eng.GitBranchDelete(ctx, name, true); err != nil {
+					return gitActionResultMsg{err: err}
+				}
+				return gitActionResultMsg{msg: "✓ Force-deleted branch " + name}
+			}
+		case "n", "N", "esc":
+			a.gitMode = ""
+			a.gitBranchDel = nil
+			a.gitMsg = "Branch deletion cancelled."
+			return a, nil
+		}
+		return a, nil
+
+	case "confirm_branch_jump_wt":
+		switch key {
+		case "y", "Y", "enter":
+			targetPath := a.gitBranchJumpWT
+			targetBranch := a.gitBranchJumpName
+			a.gitMode = ""
+			a.gitBranchJumpWT = ""
+			a.gitBranchJumpName = ""
+			if targetPath == "" {
+				return a, nil
+			}
+			a.gitLoading = true
+			a.gitMsg = fmt.Sprintf("Switching workspace to worktree %s...", targetBranch)
+			return a, func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+				defer cancel()
+				if err := a.eng.SwitchWorkspace(ctx, targetPath); err != nil {
+					return gitActionResultMsg{err: err}
+				}
+				return gitActionResultMsg{msg: "✓ Switched to worktree " + targetBranch, closePanel: true}
+			}
+		case "n", "N", "esc":
+			a.gitMode = ""
+			a.gitBranchJumpWT = ""
+			a.gitBranchJumpName = ""
+			a.gitMsg = "Branch switch cancelled."
+			return a, nil
+		}
+		return a, nil
+
 	case "confirm_wt_remove":
 		switch key {
 		case "y", "Y", "enter":
@@ -331,11 +480,11 @@ func (a *App) updateGitPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.refreshViewport()
 		return a, nil
 	case "tab":
-		a.gitTab = (a.gitTab + 1) % 3
+		a.gitTab = (a.gitTab + 1) % 4
 		a.gitMsg = ""
 		return a, nil
 	case "shift+tab":
-		a.gitTab = (a.gitTab + 2) % 3
+		a.gitTab = (a.gitTab + 3) % 4
 		a.gitMsg = ""
 		return a, nil
 	case "r":
@@ -366,7 +515,9 @@ func (a *App) updateGitPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a.updateGitChangesKey(key)
 	case 1: // Sync tab
 		return a.updateGitSyncKey(key)
-	case 2: // Worktrees tab
+	case 2: // Branches tab
+		return a.updateGitBranchesKey(key)
+	case 3: // Worktrees tab
 		return a.updateGitWorktreesKey(key)
 	}
 	return a, nil
@@ -504,6 +655,126 @@ func (a *App) updateGitSyncKey(key string) (tea.Model, tea.Cmd) {
 	return a, nil
 }
 
+func (a *App) updateGitBranchesKey(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "up", "k":
+		if len(a.gitBranches) > 0 {
+			a.gitBranchIdx = (a.gitBranchIdx - 1 + len(a.gitBranches)) % len(a.gitBranches)
+		}
+	case "down", "j":
+		if len(a.gitBranches) > 0 {
+			a.gitBranchIdx = (a.gitBranchIdx + 1) % len(a.gitBranches)
+		}
+	case "enter":
+		if len(a.gitBranches) == 0 {
+			return a, nil
+		}
+		br := a.gitBranches[a.gitBranchIdx]
+		if br.Current {
+			a.gitMsg = "Already on branch " + br.Name
+			return a, nil
+		}
+		if br.WorktreePath != "" {
+			a.gitBranchJumpName = br.Name
+			a.gitBranchJumpWT = br.WorktreePath
+			a.gitMode = "confirm_branch_jump_wt"
+			a.gitMsg = ""
+			return a, nil
+		}
+		name := br.Name
+		a.gitLoading = true
+		a.gitMsg = fmt.Sprintf("Switching to branch %s...", name)
+		return a, func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if err := a.eng.GitBranchSwitch(ctx, name); err != nil {
+				var elsewhere *git.BranchCheckedOutElsewhereError
+				if errors.As(err, &elsewhere) {
+					return gitBranchJumpWTPromptMsg{branch: elsewhere.Branch, worktreePath: elsewhere.WorktreePath}
+				}
+				return gitActionResultMsg{err: err}
+			}
+			return gitActionResultMsg{msg: "✓ Switched to branch " + name}
+		}
+	case "n":
+		a.gitMode = "branch_add"
+		a.gitInput.Placeholder = "new branch name (or: name base-ref)"
+		a.gitInput.SetValue("")
+		a.gitInput.Focus()
+		a.gitMsg = ""
+	case "N":
+		a.gitMode = "branch_add_base"
+		a.gitInput.Placeholder = "new-branch base-ref (e.g. feat/x main)"
+		a.gitInput.SetValue("")
+		a.gitInput.Focus()
+		a.gitMsg = ""
+	case "d":
+		if len(a.gitBranches) == 0 {
+			return a, nil
+		}
+		br := a.gitBranches[a.gitBranchIdx]
+		if br.Current {
+			a.gitMsg = "✖ Select another branch to diff against " + br.Name
+			return a, nil
+		}
+		name := br.Name
+		a.gitLoading = true
+		return a, func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			out, err := a.eng.GitBranchDiff(ctx, name)
+			return gitDiffLoadedMsg{title: "HEAD..." + name, diff: out, err: err}
+		}
+	case "m":
+		if len(a.gitBranches) == 0 {
+			return a, nil
+		}
+		br := a.gitBranches[a.gitBranchIdx]
+		if br.Current {
+			a.gitMsg = "✖ Select another branch to merge into " + br.Name
+			return a, nil
+		}
+		name := br.Name
+		a.gitLoading = true
+		a.gitMsg = fmt.Sprintf("Checking merge preview for %s...", name)
+		return a, func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			prev, err := a.eng.GitBranchMergePreview(ctx, name)
+			return gitBranchMergePreviewMsg{preview: prev, err: err}
+		}
+	case "D":
+		if len(a.gitBranches) == 0 {
+			return a, nil
+		}
+		br := a.gitBranches[a.gitBranchIdx]
+		if br.Current {
+			a.gitMsg = "✖ Cannot delete the currently checked-out branch"
+			return a, nil
+		}
+		if br.WorktreePath != "" {
+			a.gitMsg = "✖ Branch is checked out in worktree " + filepath.Base(br.WorktreePath) + " (remove worktree first)"
+			return a, nil
+		}
+		a.gitBranchDel = &br
+		a.gitMode = "confirm_branch_delete"
+		a.gitMsg = ""
+	case "f":
+		a.gitLoading = true
+		a.gitMsg = "Fetching remotes (--prune)..."
+		return a, func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			out, err := a.eng.GitFetch(ctx, "")
+			if err != nil {
+				return gitActionResultMsg{err: err}
+			}
+			return gitActionResultMsg{msg: "✓ " + out}
+		}
+	}
+	return a, nil
+}
+
 func (a *App) updateGitWorktreesKey(key string) (tea.Model, tea.Cmd) {
 	switch key {
 	case "up", "k":
@@ -583,7 +854,7 @@ func (a *App) updateGitWorktreesKey(key string) (tea.Model, tea.Cmd) {
 
 func (a *App) renderGitPanel(width, height int) string {
 	innerW := max(22, width-4)
-	tabNames := []string{"Changes", "Sync", "Worktrees"}
+	tabNames := []string{"Changes", "Sync", "Branches", "Worktrees"}
 	var tabs []string
 	for i, name := range tabNames {
 		if i == a.gitTab {
@@ -629,6 +900,8 @@ func (a *App) renderGitPanel(width, height int) string {
 	case a.gitTab == 1:
 		body = a.renderGitSyncTab(innerW, height-8)
 	case a.gitTab == 2:
+		body = a.renderGitBranchesTab(innerW, height-8)
+	case a.gitTab == 3:
 		body = a.renderGitWorktreesTab(innerW, height-8)
 	}
 
@@ -748,6 +1021,104 @@ func (a *App) renderGitSyncTab(innerW, availH int) string {
 		lines = append(lines, a.theme.statusRunning.Render("[y] Confirm push")+"  •  "+a.theme.metaMuted.Render("[n] Cancel"))
 	} else {
 		lines = append(lines, "", a.theme.metaMuted.Width(innerW).Render("f fetch --prune • l pull --ff-only • p push (uses host SSH)"))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (a *App) renderGitBranchesTab(innerW, availH int) string {
+	var lines []string
+	if len(a.gitBranches) == 0 {
+		lines = append(lines, a.theme.metaMuted.Render("No local branches found."))
+	} else {
+		maxRows := max(3, (availH-6)/2)
+		if a.gitBranchIdx < a.gitBranchScroll {
+			a.gitBranchScroll = a.gitBranchIdx
+		}
+		if a.gitBranchIdx >= a.gitBranchScroll+maxRows {
+			a.gitBranchScroll = a.gitBranchIdx - maxRows + 1
+		}
+		endIdx := min(len(a.gitBranches), a.gitBranchScroll+maxRows)
+		for i := a.gitBranchScroll; i < endIdx; i++ {
+			br := a.gitBranches[i]
+			cursor := "  "
+			if i == a.gitBranchIdx {
+				cursor = a.theme.suggestSel.Render("▸ ")
+			}
+			name := br.Name
+			if i == a.gitBranchIdx {
+				name = a.theme.suggestSel.Render(name)
+			} else {
+				name = a.theme.suggestItem.Render(name)
+			}
+			var badges []string
+			if br.Current {
+				badges = append(badges, a.theme.statusRunning.Render("● current"))
+			}
+			if br.Ahead > 0 || br.Behind > 0 {
+				badges = append(badges, a.theme.effortPill.Render(fmt.Sprintf("↑%d ↓%d", br.Ahead, br.Behind)))
+			}
+			if br.WorktreePath != "" {
+				badges = append(badges, a.theme.warnBanner.Render("[wt]"))
+			}
+			row := cursor + name
+			if len(badges) > 0 {
+				row += " " + strings.Join(badges, " ")
+			}
+			lines = append(lines, row)
+			meta := br.HeadSHA
+			if br.Subject != "" {
+				if meta != "" {
+					meta += "  "
+				}
+				meta += br.Subject
+			}
+			if br.WorktreePath != "" {
+				meta += "  (" + filepath.Base(br.WorktreePath) + ")"
+			}
+			lines = append(lines, "    "+a.theme.metaMuted.Render(truncatePlain(meta, max(12, innerW-6))))
+		}
+	}
+
+	switch a.gitMode {
+	case "branch_add":
+		lines = append(lines, "", a.theme.helpKey.Render("New branch from HEAD (or `<name> <base>`):"))
+		lines = append(lines, a.gitInput.View())
+	case "branch_add_base":
+		lines = append(lines, "", a.theme.helpKey.Render("New branch from base ref (`<name> <base-ref>`):"))
+		lines = append(lines, a.gitInput.View())
+	case "confirm_branch_jump_wt":
+		lines = append(lines, "",
+			a.theme.warnBanner.Width(innerW).Render(fmt.Sprintf("Branch %q is checked out in worktree %s", a.gitBranchJumpName, a.gitBranchJumpWT)),
+			a.theme.statusRunning.Render("[y] Switch to that worktree")+"  •  "+a.theme.metaMuted.Render("[n] Cancel"))
+	case "confirm_branch_merge":
+		if p := a.gitMergePreview; p != nil {
+			lines = append(lines, "")
+			if p.UpToDate {
+				lines = append(lines, a.theme.statusRunning.Width(innerW).Render(fmt.Sprintf("✓ Already up to date (%s in %s)", p.Incoming, p.BaseBranch)))
+				lines = append(lines, a.theme.metaMuted.Render("[Esc] Dismiss"))
+			} else if p.Clean {
+				mode := "merge commit"
+				if p.FastForward {
+					mode = "fast-forward"
+				}
+				lines = append(lines, a.theme.statusRunning.Width(innerW).Render(fmt.Sprintf("✓ Clean %s: %s -> %s (%d commit(s))", mode, p.Incoming, p.BaseBranch, len(p.Commits))))
+				if p.DiffStat != "" {
+					lines = append(lines, a.theme.metaMuted.Width(innerW).Render(truncatePlain(p.DiffStat, innerW*2)))
+				}
+				lines = append(lines, a.theme.statusRunning.Render("[y] Merge now")+"  •  "+a.theme.metaMuted.Render("[n] Cancel"))
+			} else {
+				lines = append(lines, a.theme.errBanner.Width(innerW).Render("✖ Merge conflicts detected:\n"+truncatePlain(strings.Join(p.Conflicts, "\n"), innerW*3)))
+				lines = append(lines, a.theme.metaMuted.Render("[Esc] Dismiss"))
+			}
+		}
+	case "confirm_branch_delete":
+		if a.gitBranchDel != nil {
+			lines = append(lines, "",
+				a.theme.errBanner.Width(innerW).Render(fmt.Sprintf("Delete local branch %q?", a.gitBranchDel.Name)),
+				a.theme.statusRunning.Render("[y] Safe delete (-d)")+"  •  "+a.theme.errBanner.Render("[F] Force (-D)")+"  •  "+a.theme.metaMuted.Render("[n] Cancel"))
+		}
+	default:
+		lines = append(lines, "", a.theme.metaMuted.Width(innerW).Render("Enter switch • n new • N from base • d diff • m merge • D del • f fetch"))
 	}
 	return strings.Join(lines, "\n")
 }

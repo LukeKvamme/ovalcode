@@ -157,13 +157,14 @@ type UsageUpdatedEvent struct {
 }
 
 type ApprovalRequestedEvent struct {
-	ID       string
-	Kind     string
-	ToolName string
-	Target   tools.ExecutionTarget
-	Summary  string
-	Warning  string
-	Diff     string
+	ID          string
+	Kind        string
+	ToolName    string
+	Target      tools.ExecutionTarget
+	Summary     string
+	Warning     string
+	Diff        string
+	PerCallOnly bool // true = must confirm every invocation (hides/disables [a] Allow for session)
 }
 
 type GitStatusEvent struct {

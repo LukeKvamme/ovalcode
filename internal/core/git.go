@@ -377,10 +377,78 @@ func (e *Engine) GitCheckMerge(ctx context.Context, branch string) (clean bool, 
 
 // GitMergeBranch merges branch into the currently checked-out branch of the active workspace.
 func (e *Engine) GitMergeBranch(ctx context.Context, branch string) (string, error) {
-	out, err := git.MergeBranch(ctx, e.cfg.WorkspaceDir, branch)
+	e.mu.Lock()
+	active := e.turnActive
+	e.mu.Unlock()
+	if active {
+		return "", ErrTurnInProgress
+	}
+	out, err := git.BranchMerge(ctx, e.cfg.WorkspaceDir, branch)
 	if err != nil {
 		return "", err
 	}
+	e.reloadRepoPromptsSilent()
 	e.refreshGitStatus(ctx)
 	return out, nil
+}
+
+// GitBranches lists all local Git branches in the active workspace repository.
+func (e *Engine) GitBranches(ctx context.Context) ([]git.Branch, error) {
+	return git.BranchList(ctx, e.cfg.WorkspaceDir)
+}
+
+// GitBranchCreate creates a new local branch from baseRef (or HEAD) and optionally switches to it.
+func (e *Engine) GitBranchCreate(ctx context.Context, name, baseRef string, switchNow bool) error {
+	if switchNow {
+		e.mu.Lock()
+		active := e.turnActive
+		e.mu.Unlock()
+		if active {
+			return ErrTurnInProgress
+		}
+	}
+	if err := git.BranchCreate(ctx, e.cfg.WorkspaceDir, name, baseRef, switchNow); err != nil {
+		return err
+	}
+	if switchNow {
+		e.reloadRepoPromptsSilent()
+	}
+	e.refreshGitStatus(ctx)
+	return nil
+}
+
+// GitBranchSwitch switches the active workspace in-place to an existing local branch,
+// preserving the current workspace, sandbox, and JSONL session (emits GitStatusEvent only).
+func (e *Engine) GitBranchSwitch(ctx context.Context, name string) error {
+	e.mu.Lock()
+	active := e.turnActive
+	e.mu.Unlock()
+	if active {
+		return ErrTurnInProgress
+	}
+	if err := git.BranchSwitch(ctx, e.cfg.WorkspaceDir, name); err != nil {
+		return err
+	}
+	e.reloadRepoPromptsSilent()
+	e.refreshGitStatus(ctx)
+	return nil
+}
+
+// GitBranchDelete deletes a local branch (safe `-d` unless force=true).
+func (e *Engine) GitBranchDelete(ctx context.Context, name string, force bool) error {
+	if err := git.BranchDelete(ctx, e.cfg.WorkspaceDir, name, force); err != nil {
+		return err
+	}
+	e.refreshGitStatus(ctx)
+	return nil
+}
+
+// GitBranchDiff returns the unified diff of changes on branch relative to HEAD (`HEAD...branch`).
+func (e *Engine) GitBranchDiff(ctx context.Context, branch string) (string, error) {
+	return git.BranchDiff(ctx, e.cfg.WorkspaceDir, branch)
+}
+
+// GitBranchMergePreview runs a non-destructive preflight preview for merging branch into HEAD.
+func (e *Engine) GitBranchMergePreview(ctx context.Context, branch string) (*git.MergePreview, error) {
+	return git.BranchMergePreview(ctx, e.cfg.WorkspaceDir, branch)
 }

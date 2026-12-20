@@ -79,6 +79,12 @@ type EngineClient interface {
 	GitWorktreeRemove(ctx context.Context, wtPath string, force bool) error
 	GitCheckMerge(ctx context.Context, branch string) (clean bool, conflicts []string, diffStat string, err error)
 	GitMergeBranch(ctx context.Context, branch string) (string, error)
+	GitBranches(ctx context.Context) ([]git.Branch, error)
+	GitBranchCreate(ctx context.Context, name, baseRef string, switchNow bool) error
+	GitBranchSwitch(ctx context.Context, name string) error
+	GitBranchDelete(ctx context.Context, name string, force bool) error
+	GitBranchDiff(ctx context.Context, branch string) (string, error)
+	GitBranchMergePreview(ctx context.Context, branch string) (*git.MergePreview, error)
 	SwitchWorkspace(ctx context.Context, targetDir string) error
 }
 
@@ -232,26 +238,33 @@ type App struct {
 	sessionPickerIdx  int
 	sessionScrollTop  int
 
-	gitOpen         bool
-	gitTab          int // 0=Changes, 1=Sync, 2=Worktrees
-	gitLoading      bool
-	gitStatus       *git.StatusReport
-	gitWorktrees    []git.Worktree
-	gitFileIdx      int
-	gitFileScroll   int
-	gitWTIdx        int
-	gitMsg          string
-	gitDiffOpen     bool
-	gitDiffTitle    string
-	gitDiffVP       viewport.Model
-	gitMode         string
-	gitInput        textinput.Model
-	gitPushPlan     *git.PushPlan
-	gitMergeBranch  string
-	gitMergeSummary string
-	gitMergeClean   bool
-	gitDiscardFile  *git.FileChange
-	gitRemoveWT     *git.Worktree
+	gitOpen           bool
+	gitTab            int // 0=Changes, 1=Sync, 2=Branches, 3=Worktrees
+	gitLoading        bool
+	gitStatus         *git.StatusReport
+	gitBranches       []git.Branch
+	gitWorktrees      []git.Worktree
+	gitFileIdx        int
+	gitFileScroll     int
+	gitBranchIdx      int
+	gitBranchScroll   int
+	gitWTIdx          int
+	gitMsg            string
+	gitDiffOpen       bool
+	gitDiffTitle      string
+	gitDiffVP         viewport.Model
+	gitMode           string
+	gitInput          textinput.Model
+	gitPushPlan       *git.PushPlan
+	gitMergeBranch    string
+	gitMergeSummary   string
+	gitMergeClean     bool
+	gitMergePreview   *git.MergePreview
+	gitDiscardFile    *git.FileChange
+	gitRemoveWT       *git.Worktree
+	gitBranchDel      *git.Branch
+	gitBranchJumpName string
+	gitBranchJumpWT   string
 
 	pendingApproval *core.ApprovalRequestedEvent
 
@@ -492,12 +505,34 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a.gitMergeBranch = m.branch
 		a.gitMergeClean = m.clean
+		a.gitMergePreview = nil
 		if m.clean {
 			a.gitMergeSummary = m.diffStat
 		} else {
 			a.gitMergeSummary = strings.Join(m.conflicts, "\n")
 		}
 		a.gitMode = "confirm_wt_merge"
+		a.gitMsg = ""
+		return a, nil
+
+	case gitBranchMergePreviewMsg:
+		a.gitLoading = false
+		if m.err != nil {
+			a.gitMsg = "✖ " + m.err.Error()
+			return a, nil
+		}
+		a.gitMergePreview = m.preview
+		a.gitMergeBranch = m.preview.Incoming
+		a.gitMergeClean = m.preview.Clean
+		a.gitMode = "confirm_branch_merge"
+		a.gitMsg = ""
+		return a, nil
+
+	case gitBranchJumpWTPromptMsg:
+		a.gitLoading = false
+		a.gitBranchJumpName = m.branch
+		a.gitBranchJumpWT = m.worktreePath
+		a.gitMode = "confirm_branch_jump_wt"
 		a.gitMsg = ""
 		return a, nil
 
@@ -868,7 +903,7 @@ var slashCommands = []slashCmdMeta{
 	{name: "/resume", desc: "alias for /sessions", insertText: "/resume", primary: false},
 	{name: "/settings", desc: "toggle tiles, auto-resume, defaults & sandbox lifecycle", insertText: "/settings", primary: true},
 	{name: "/stats", desc: "cumulative session, project, sandbox & global cost/tokens", insertText: "/stats", primary: true},
-	{name: "/git", desc: "stage, diff, commit, sync (fetch/pull/push) & worktrees", insertText: "/git", primary: true},
+	{name: "/git", desc: "stage, diff, commit, sync, branches & worktrees", insertText: "/git", primary: true},
 	{name: "/sandbox", desc: "manage workspace microVM (status, reset, stop)", insertText: "/sandbox ", primary: true},
 	{name: "/copy", desc: "copy last agent turn output (/copy, /copy code, /copy all)", insertText: "/copy", primary: true},
 	{name: "/compact", desc: "compact now, or set auto-compact limit (e.g. /compact 70%)", insertText: "/compact", primary: true},
@@ -1070,6 +1105,7 @@ func (a *App) computeSuggestions() []suggestion {
 		subs := []struct{ name, desc string }{
 			{"changes", "stage, unstage, diff, discard & commit local changes"},
 			{"sync", "fetch, pull --ff-only, push & recent commit log"},
+			{"branches", "list, create, switch, diff, merge & delete local branches"},
 			{"worktrees", "create, merge-check & manage ~/.oval/worktrees"},
 		}
 		var out []suggestion
@@ -1586,10 +1622,12 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 			return a.openGitPanel(0)
 		case "sync", "remote", "push", "pull", "fetch":
 			return a.openGitPanel(1)
-		case "worktrees", "worktree", "wt":
+		case "branches", "branch", "br":
 			return a.openGitPanel(2)
+		case "worktrees", "worktree", "wt":
+			return a.openGitPanel(3)
 		default:
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Usage: /git [changes|sync|worktrees]"})
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Usage: /git [changes|sync|branches|worktrees]"})
 			return nil
 		}
 
@@ -2013,7 +2051,7 @@ func (a *App) refreshHelpContent() {
 			row("/thinking [lvl] or /effort [lvl]", "Set thinking/effort level (auto, off, low, medium, high, max)"),
 			row("/sessions [query]  (or /resume)", "Search & switch between past sessions for this project"),
 			row("/settings", "Toggle Thinking/Tools tiles, auto-resume, defaults & sandbox lifecycle"),
-			row("/git [changes|sync|worktrees]", "Stage, diff, commit, fetch/pull/push & manage worktrees"),
+			row("/git [changes|sync|branches|worktrees]", "Stage, diff, commit, fetch/pull/push, branches & worktrees"),
 			row("/sandbox [status|reset|stop]", "Inspect, recreate, or stop workspace microVM"),
 			row("/copy [code|all]", "Copy all assistant output since your last prompt (or last code block / transcript)"),
 			row("/stats", "Cumulative Session / Project / Sandbox / Global cost & tokens"),

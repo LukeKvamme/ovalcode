@@ -50,7 +50,7 @@ Do **not** violate these invariants when adding features or refactoring:
 3. **Sandbox-by-Default Tooling (Host Allowlist)**:
    - Every agent-callable tool in `internal/tools` defaults to `TargetSandbox`.
    - `Registry.Register` MUST reject any `TargetHost` tool whose name is not explicitly present in the trusted global `tools.host_allowlist` (empty in MVP).
-   - Never expose privileged host lifecycle actions (e.g., Phase 2 host git merge) as agent-callable tools; they must be harness-controlled flows gated by explicit user approval.
+   - High-impact host lifecycle operations (such as `git_branch_merge`, protected-branch `git_push`, and future Phase 2B Clone Mode merges) MUST NEVER be blanket auto-approved via `[a] Allow for session` or `approved_tools`: they enforce `PerCallOnly` (`PerCallApprovalTool`) or stay strictly human-initiated in the TUI (e.g. force-delete `git branch -D`).
 4. **Global vs. Repo `.oval/` Trust Boundary**:
    - `<repo>/.oval/settings.json` is treated as **untrusted input**.
    - `internal/config.mergeRepoSettings` MUST ignore repo-defined `models`, `sandbox.network`, `sandbox.socket_path`, `tools.host_allowlist`, and MUST NEVER allow a repo to weaken `approval_policy` or exceed global `cpus`/`memory_mib` caps.
@@ -71,7 +71,7 @@ Do **not** violate these invariants when adding features or refactoring:
 | `internal/llm` | Unified streaming `Provider` & `ModelDiscoverer` across OpenAI-compat/OpenRouter, Anthropic Messages, Ollama Native | `types.go`, `http.go`, `openai_compat.go`, `anthropic.go`, `ollama.go` |
 | `internal/sandbox` | `Provider`, `Instance`, `WorkspaceStrategy` (`DirectStrategy`, Phase 2 `CloneStrategy` seam), Go SDK wrapper, host KVM/policy diagnostics, `MockProvider` | `sandbox.go`, `sdk.go`, `mock.go` |
 | `internal/tools` | Sandbox-default `Registry`, host allowlist guard, output truncation, workspace escape check, 6 built-in tools | `registry.go`, `builtins.go` |
-| `internal/git` | Host read-only repo inspection (branch, HEAD, dirty state); future Phase 2 bundle/fetch/diff/merge | `git.go` |
+| `internal/git` | Host Git inspection, diff/stage/commit/sync, local branches (`branch.go`), worktrees & `git merge-tree` conflict checks | `git.go`, `ops.go`, `branch.go`, `worktree.go` |
 | `internal/core` | Frontend-agnostic `Engine`, agent tool loop, event bus, multi-provider model discovery, compaction, live session switching, settings persistence | `engine.go`, `events.go` |
 | `internal/setup` | Bubble Tea v2 interactive `oval setup` wizard + OS-aware `sbx`/KVM/policy provisioning via `tea.ExecProcess` | `setup.go`, `provision.go` |
 | `internal/tui` | Bubble Tea v2 tiled UI (Chat + Thinking/Tools/Help/Models/Sessions/Settings right rail, predictive `/` popup, telemetry footer) | `model.go`, `styles.go` |

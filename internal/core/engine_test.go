@@ -801,6 +801,157 @@ turnDone:
 	if filepath.Clean(eng.Config().WorkspaceDir) != filepath.Clean(ws) {
 		t.Errorf("expected WorkspaceDir back to %s, got %s", ws, eng.Config().WorkspaceDir)
 	}
+
+	// Verify system prompt STILL includes host git_* tools even on the main repo (outside IsWorktree)!
+	eng.mu.Lock()
+	spMain := eng.buildSystemPromptLocked()
+	eng.mu.Unlock()
+	if !strings.Contains(spMain, "git_branch_switch") || !strings.Contains(spMain, "git_branch_merge") {
+		t.Errorf("expected host git_* branch tools guidance on main repo checkout:\n%s", spMain)
+	}
+
+	// Verify GitBranchCreate + GitBranchSwitch preserves workspace & session (emits GitStatusEvent, NOT WorkspaceSwitchedEvent)!
+	origSessionID, _, _ := eng.SessionInfo()
+	if err := eng.GitBranchCreate(ctx, "feat/in-place", "", false); err != nil {
+		t.Fatalf("GitBranchCreate: %v", err)
+	}
+	if err := eng.GitStage(ctx, "c.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.GitCommit(ctx, "commit c.txt"); err != nil {
+		t.Fatal(err)
+	}
+	for len(eng.Events()) > 0 {
+		<-eng.Events()
+	}
+	if err := eng.GitBranchSwitch(ctx, "feat/in-place"); err != nil {
+		t.Fatalf("GitBranchSwitch: %v", err)
+	}
+	newSessionID, _, _ := eng.SessionInfo()
+	if newSessionID != origSessionID {
+		t.Fatalf("GitBranchSwitch changed session ID from %q to %q", origSessionID, newSessionID)
+	}
+	sawGitStatus := false
+	for len(eng.Events()) > 0 {
+		switch ev := (<-eng.Events()).(type) {
+		case WorkspaceSwitchedEvent:
+			t.Fatalf("GitBranchSwitch must NOT emit WorkspaceSwitchedEvent: %+v", ev)
+		case GitStatusEvent:
+			if ev.Info.Branch == "feat/in-place" {
+				sawGitStatus = true
+			}
+		}
+	}
+	if !sawGitStatus {
+		t.Fatal("expected GitStatusEvent with Branch=feat/in-place after GitBranchSwitch")
+	}
+}
+
+func TestEngineGitBranchMergeAlwaysPromptsPerCall(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = ws
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@ovalcode.dev")
+	runGit("config", "user.name", "Oval Test")
+	if err := os.WriteFile(filepath.Join(ws, "base.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "-A")
+	runGit("commit", "-m", "init")
+
+	for _, br := range []string{"feat/one", "feat/two"} {
+		runGit("switch", "-c", br, "main")
+		if err := os.WriteFile(filepath.Join(ws, strings.ReplaceAll(br, "/", "_")+".txt"), []byte(br+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", "-A")
+		runGit("commit", "-m", "commit "+br)
+		runGit("switch", "main")
+	}
+
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.ApprovalPolicy = config.ApprovalAuto
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {Dialect: config.DialectOpenAICompat, BaseURL: "http://localhost:9999/v1", Model: "test-llm"},
+	}
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	// Even if git_branch_merge is explicitly placed in global approved_tools, AlwaysPrompt MUST ignore it!
+	agentsJSON := `{"agents":{"default":{"description":"test","approved_tools":["git_branch_merge"]}}}`
+	if err := os.WriteFile(filepath.Join(globalDir, "agents.json"), []byte(agentsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	llmProv := &scriptedProvider{
+		profile: cfg.Settings.Models["test-model"],
+		turns: [][]llm.StreamEvent{
+			{
+				{Type: llm.EventToolCall, ToolCall: &llm.ToolCall{ID: "m1", Name: "git_branch_merge", Arguments: json.RawMessage(`{"branch":"feat/one"}`)}},
+				{Type: llm.EventToolCall, ToolCall: &llm.ToolCall{ID: "m2", Name: "git_branch_merge", Arguments: json.RawMessage(`{"branch":"feat/two"}`)}},
+				{Type: llm.EventDone, StopReason: "tool_calls"},
+			},
+			{
+				{Type: llm.EventTextDelta, Text: "Both branches merged."},
+				{Type: llm.EventDone, StopReason: "stop"},
+			},
+		},
+	}
+
+	eng, err := NewEngine(Options{
+		Config:          cfg,
+		SandboxProvider: sandbox.NewMockProvider(),
+		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
+			return llmProv, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+	<-eng.Events() // SessionReadyEvent
+
+	if err := eng.SendMessage("merge feat/one and feat/two"); err != nil {
+		t.Fatal(err)
+	}
+
+	prompts := 0
+	for ev := range eng.Events() {
+		switch e := ev.(type) {
+		case ApprovalRequestedEvent:
+			prompts++
+			if !e.PerCallOnly {
+				t.Fatalf("expected PerCallOnly=true for git_branch_merge approval: %+v", e)
+			}
+			// Send ApprovalAllowSession on first merge — Engine MUST treat it as one-time and STILL prompt on m2!
+			eng.RespondApproval(e.ID, ApprovalAllowSession)
+		case TurnFinishedEvent:
+			goto done
+		}
+	}
+done:
+	if prompts != 2 {
+		t.Fatalf("expected 2 per-call approval prompts (ignoring approved_tools & ApprovalAllowSession), got %d", prompts)
+	}
 }
 
 func TestEngineOvalDocsToolRunsWithoutApproval(t *testing.T) {

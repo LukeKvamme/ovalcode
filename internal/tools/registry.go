@@ -29,8 +29,9 @@ var (
 // ExecEnv provides execution capabilities and limits for a tool invocation.
 type ExecEnv struct {
 	Sandbox        sandbox.Instance
-	WorkspaceDir   string // Host workspace directory (used only by audited host-mediated tools such as git_*)
-	GlobalDir      string // Host ~/.oval directory (used only by audited read-only tools such as oval_docs)
+	SandboxMode    sandbox.Mode // Direct vs future Clone mode (guards host-side branch mutations)
+	WorkspaceDir   string                // Host workspace directory (used only by audited host-mediated tools such as git_*)
+	GlobalDir      string                // Host ~/.oval directory (used only by audited read-only tools such as oval_docs)
 	MaxOutputBytes int
 	DefaultTimeout time.Duration
 	OnOutput       func(stream string, chunk []byte)
@@ -73,6 +74,13 @@ type Tool interface {
 // even when global approval_policy is "auto".
 type ApprovalAwareTool interface {
 	NeedsApproval() bool
+}
+
+// PerCallApprovalTool is implemented by high-impact tools (such as git_branch_merge) that
+// MUST prompt the user on every single invocation. Blanket bypasses (`[a] Allow for session`
+// and global `approved_tools`) are ignored when AlwaysPrompt() returns true.
+type PerCallApprovalTool interface {
+	AlwaysPrompt() bool
 }
 
 // Registry stores available tools and enforces the sandbox-by-default / host-allowlist boundary.

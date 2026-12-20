@@ -41,12 +41,18 @@ type stubEngine struct {
 	approvalID         string
 	approvalDecision   core.ApprovalDecision
 	gitStatus          *git.StatusReport
+	gitBranches        []git.Branch
 	gitWorktrees       []git.Worktree
 	gitDiffOut         string
 	gitCommitDraft     string
 	gitCommittedMsg    string
 	gitPushed          string
 	gitCreatedWT       string
+	gitSwitchedBranch  string
+	gitCreatedBranch   string
+	gitDeletedBranch   string
+	gitDeletedForce    bool
+	gitMergedBranch    string
 	switchedWorkspace  string
 }
 
@@ -209,7 +215,42 @@ func (s *stubEngine) GitWorktreeRemove(context.Context, string, bool) error { re
 func (s *stubEngine) GitCheckMerge(context.Context, string) (bool, []string, string, error) {
 	return true, nil, " enemy.gd | 10 ++++++++++", nil
 }
-func (s *stubEngine) GitMergeBranch(context.Context, string) (string, error) { return "Merged", nil }
+func (s *stubEngine) GitMergeBranch(_ context.Context, br string) (string, error) {
+	s.gitMergedBranch = br
+	return "Merged " + br, nil
+}
+func (s *stubEngine) GitBranches(context.Context) ([]git.Branch, error) {
+	return s.gitBranches, nil
+}
+func (s *stubEngine) GitBranchCreate(_ context.Context, name, _ string, _ bool) error {
+	s.gitCreatedBranch = name
+	return nil
+}
+func (s *stubEngine) GitBranchSwitch(_ context.Context, name string) error {
+	s.gitSwitchedBranch = name
+	return nil
+}
+func (s *stubEngine) GitBranchDelete(_ context.Context, name string, force bool) error {
+	s.gitDeletedBranch = name
+	s.gitDeletedForce = force
+	return nil
+}
+func (s *stubEngine) GitBranchDiff(_ context.Context, br string) (string, error) {
+	if s.gitDiffOut != "" {
+		return s.gitDiffOut, nil
+	}
+	return "diff --git a/a.go b/a.go\n+branch " + br + "\n", nil
+}
+func (s *stubEngine) GitBranchMergePreview(_ context.Context, br string) (*git.MergePreview, error) {
+	return &git.MergePreview{
+		BaseBranch:  "main",
+		Incoming:    br,
+		FastForward: true,
+		Clean:       true,
+		DiffStat:    " ai.go | 12 ++++++++++++",
+		Commits:     []git.CommitEntry{{ShortSHA: "abc1234", Subject: "feat: " + br}},
+	}, nil
+}
 func (s *stubEngine) SwitchWorkspace(_ context.Context, targetDir string) error {
 	s.switchedWorkspace = targetDir
 	return nil
@@ -1048,12 +1089,17 @@ func TestGitPanelHeaderTelemetryAndApprovalBanner(t *testing.T) {
 		t.Fatalf("expected confirmed push to origin/main, got %q", eng.gitPushed)
 	}
 
-	// Tab to Worktrees tab -> lists managed worktree -> Down selects enemy-ai -> Enter switches into it!
+	// Tab to Branches tab (2), then Tab to Worktrees tab (3) -> lists managed worktree -> Down selects enemy-ai -> Enter switches into it!
 	app.workspace = "/tmp/my-game"
 	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyTab})
 	app = m.(*App)
-	if app.gitTab != 2 || !strings.Contains(app.View().Content, "enemy-ai") || !strings.Contains(app.View().Content, "active") {
-		t.Fatalf("expected Worktrees tab (2) listing enemy-ai and active badge, tab=%d:\n%s", app.gitTab, app.View().Content)
+	if app.gitTab != 2 {
+		t.Fatalf("expected Branches tab (2) after Tab from Sync, got %d", app.gitTab)
+	}
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	app = m.(*App)
+	if app.gitTab != 3 || !strings.Contains(app.View().Content, "enemy-ai") || !strings.Contains(app.View().Content, "active") {
+		t.Fatalf("expected Worktrees tab (3) listing enemy-ai and active badge, tab=%d:\n%s", app.gitTab, app.View().Content)
 	}
 	// Move cursor to enemy-ai (index 1) and press Enter -> switches workspace & closes /git panel!
 	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyDown})
@@ -1084,5 +1130,131 @@ func TestGitPanelHeaderTelemetryAndApprovalBanner(t *testing.T) {
 	app = m.(*App)
 	if !strings.Contains(app.View().Content, "git:wt:enemy-ai") {
 		t.Fatalf("expected header to update to git:wt:enemy-ai after switch:\n%s", app.View().Content)
+	}
+}
+
+func TestTUIGitBranchesTabAndPerCallApprovalBanner(t *testing.T) {
+	cfg, err := config.Load(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &stubEngine{
+		cfg:    cfg,
+		events: make(chan core.Event, 8),
+		gitStatus: &git.StatusReport{
+			Repo: git.RepoInfo{IsGitRepo: true, Branch: "main", HeadSHA: "1111111"},
+		},
+		gitBranches: []git.Branch{
+			{Name: "main", HeadSHA: "1111111", Subject: "init", Current: true},
+			{Name: "feat/ai", HeadSHA: "abc1234", Subject: "add patrol", Ahead: 2},
+			{Name: "wt/shader", HeadSHA: "def5678", Subject: "shader pass", WorktreePath: "/tmp/wt/shader"},
+		},
+	}
+	app := NewApp(eng)
+	m, _ := app.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	app = m.(*App)
+
+	// 1. Open `/git branches` -> tab 2 lists all 3 branches.
+	cmd := app.openGitPanel(2)
+	m, _ = app.Update(cmd())
+	app = m.(*App)
+	view := stripANSI(app.View().Content)
+	if app.gitTab != 2 || !strings.Contains(view, "Branches") || !strings.Contains(view, "feat/ai") || !strings.Contains(view, "[wt]") {
+		t.Fatalf("expected Branches tab showing feat/ai and [wt] badge:\n%s", view)
+	}
+
+	// 2. Move down to feat/ai -> press `d` for branch diff!
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	app = m.(*App)
+	m, diffCmd := app.Update(tea.KeyPressMsg{Code: 'd', Text: "d"})
+	app = m.(*App)
+	if diffCmd == nil {
+		t.Fatal("expected `d` on non-current branch to load branch diff")
+	}
+	m, _ = app.Update(diffCmd())
+	app = m.(*App)
+	if !app.gitDiffOpen || app.gitDiffTitle != "HEAD...feat/ai" {
+		t.Fatalf("expected branch diff viewer open for HEAD...feat/ai, got open=%v title=%q", app.gitDiffOpen, app.gitDiffTitle)
+	}
+	// Close diff viewer with Esc.
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	app = m.(*App)
+
+	// 3. Press `m` -> merge preview -> confirm `y` calls GitMergeBranch!
+	m, prevCmd := app.Update(tea.KeyPressMsg{Code: 'm', Text: "m"})
+	app = m.(*App)
+	m, _ = app.Update(prevCmd())
+	app = m.(*App)
+	if app.gitMode != "confirm_branch_merge" || !strings.Contains(stripANSI(app.View().Content), "fast-forward") {
+		t.Fatalf("expected fast-forward merge preview confirm, mode=%q:\n%s", app.gitMode, stripANSI(app.View().Content))
+	}
+	m, mergeCmd := app.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	app = m.(*App)
+	m, _ = app.Update(mergeCmd())
+	app = m.(*App)
+	if eng.gitMergedBranch != "feat/ai" {
+		t.Fatalf("expected GitMergeBranch(feat/ai), got %q", eng.gitMergedBranch)
+	}
+
+	// 4. Press `D` -> delete confirm -> `y` calls safe delete (force=false)!
+	m, _ = app.Update(tea.KeyPressMsg{Code: 'D', Text: "D"})
+	app = m.(*App)
+	if app.gitMode != "confirm_branch_delete" {
+		t.Fatalf("expected confirm_branch_delete, got %q", app.gitMode)
+	}
+	m, delCmd := app.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	app = m.(*App)
+	m, _ = app.Update(delCmd())
+	app = m.(*App)
+	if eng.gitDeletedBranch != "feat/ai" || eng.gitDeletedForce {
+		t.Fatalf("expected safe delete (force=false) of feat/ai, got name=%q force=%v", eng.gitDeletedBranch, eng.gitDeletedForce)
+	}
+
+	// 5. Move down to wt/shader (checked out in another worktree) -> Enter offers jump-to-worktree prompt!
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	app = m.(*App)
+	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	app = m.(*App)
+	if app.gitMode != "confirm_branch_jump_wt" {
+		t.Fatalf("expected confirm_branch_jump_wt for branch checked out in worktree, got %q", app.gitMode)
+	}
+	m, jumpCmd := app.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	app = m.(*App)
+	m, _ = app.Update(jumpCmd())
+	app = m.(*App)
+	if eng.switchedWorkspace != "/tmp/wt/shader" {
+		t.Fatalf("expected jump-to-worktree to switch workspace to /tmp/wt/shader, got %q", eng.switchedWorkspace)
+	}
+
+	// 6. PerCallOnly approval banner hides `[a] Allow for session` and ignores `a` keypress!
+	m, _ = app.Update(coreEventMsg{
+		ev: core.ApprovalRequestedEvent{
+			ID:          "merge-1",
+			ToolName:    "git_branch_merge",
+			Target:      "host",
+			Summary:     "Host git merge: feat/ai -> main (fast-forward, 2 commit(s))",
+			PerCallOnly: true,
+		},
+		ok: true,
+	})
+	app = m.(*App)
+	bannerView := stripANSI(app.View().Content)
+	if strings.Contains(bannerView, "Allow for session") {
+		t.Fatalf("PerCallOnly banner MUST NOT show Allow for session:\n%s", bannerView)
+	}
+	if !strings.Contains(bannerView, "per-call approval required") {
+		t.Fatalf("expected per-call approval notice in banner:\n%s", bannerView)
+	}
+	// Pressing `a` MUST be ignored (approval stays pending!).
+	m, _ = app.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
+	app = m.(*App)
+	if app.pendingApproval == nil || eng.approvalID != "" {
+		t.Fatalf("PerCallOnly banner MUST ignore `a` keypress, pending=%v approvalID=%q", app.pendingApproval, eng.approvalID)
+	}
+	// Pressing `y` approves once!
+	m, _ = app.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	app = m.(*App)
+	if eng.approvalID != "merge-1" || eng.approvalDecision != core.ApprovalApprove {
+		t.Fatalf("expected `y` to approve merge-1 once, got id=%q dec=%v", eng.approvalID, eng.approvalDecision)
 	}
 }

@@ -1666,6 +1666,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 			callID := tc.ID
 			res, actualTarget := e.registry.Execute(ctx, tools.ExecEnv{
 				Sandbox:        inst,
+				SandboxMode:    e.sbxMode,
 				WorkspaceDir:   e.cfg.WorkspaceDir,
 				GlobalDir:      e.cfg.GlobalDir,
 				MaxOutputBytes: e.cfg.Settings.Tools.MaxOutputBytes,
@@ -1693,6 +1694,9 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 
 			e.appendToolResult(tc, actualTarget, res, dur)
 			if strings.HasPrefix(tc.Name, "git_") && !res.IsError {
+				if tc.Name == "git_branch_switch" || tc.Name == "git_branch_create" || tc.Name == "git_branch_merge" {
+					e.reloadRepoPromptsSilent()
+				}
 				e.refreshGitStatus(ctx)
 			}
 		}
@@ -1712,9 +1716,14 @@ func (e *Engine) checkApproval(ctx context.Context, tc llm.ToolCall, target tool
 	// Determine whether approval is required by the tool itself (e.g. host-mediated git write tools)
 	// or by the configured global approval_policy.
 	needsApproval := false
+	alwaysPrompt := false
 	if hasReg {
 		if aa, ok := registered.(tools.ApprovalAwareTool); ok && aa.NeedsApproval() {
 			needsApproval = true
+		}
+		if pc, ok := registered.(tools.PerCallApprovalTool); ok && pc.AlwaysPrompt() {
+			needsApproval = true
+			alwaysPrompt = true
 		}
 	}
 	policy := e.cfg.Settings.ApprovalPolicy
@@ -1730,19 +1739,35 @@ func (e *Engine) checkApproval(ctx context.Context, tc llm.ToolCall, target tool
 		return true
 	}
 
-	// Honor explicit per-session allows and trusted global agent approved_tools.
-	e.mu.Lock()
-	if e.sessionApproved[tc.Name] {
-		e.mu.Unlock()
-		return true
+	// Protected-branch pushes also require per-call confirmation regardless of session/agent allowlists.
+	if tc.Name == "git_push" {
+		var args struct {
+			Remote string `json:"remote"`
+			Branch string `json:"branch"`
+		}
+		_ = json.Unmarshal(tc.Arguments, &args)
+		if plan, err := git.PushPreview(ctx, e.cfg.WorkspaceDir, args.Remote, args.Branch); err == nil && plan.IsProtected {
+			alwaysPrompt = true
+		}
 	}
-	activeAgent := e.activeAgent
-	e.mu.Unlock()
-	if agentCfg, ok := e.cfg.Agent(activeAgent); ok && agentCfg.IsToolApproved(tc.Name) {
-		return true
+
+	// Honor explicit per-session allows and trusted global agent approved_tools ONLY when
+	// per-call confirmation is not mandatory.
+	if !alwaysPrompt {
+		e.mu.Lock()
+		if e.sessionApproved[tc.Name] {
+			e.mu.Unlock()
+			return true
+		}
+		activeAgent := e.activeAgent
+		e.mu.Unlock()
+		if agentCfg, ok := e.cfg.Agent(activeAgent); ok && agentCfg.IsToolApproved(tc.Name) {
+			return true
+		}
 	}
 
 	reqEv := e.buildApprovalEvent(ctx, tc, target)
+	reqEv.PerCallOnly = alwaysPrompt
 
 	ch := make(chan ApprovalDecision, 1)
 	e.mu.Lock()
@@ -1754,9 +1779,11 @@ func (e *Engine) checkApproval(ctx context.Context, tc llm.ToolCall, target tool
 	select {
 	case dec := <-ch:
 		if dec == ApprovalAllowSession {
-			e.mu.Lock()
-			e.sessionApproved[tc.Name] = true
-			e.mu.Unlock()
+			if !alwaysPrompt {
+				e.mu.Lock()
+				e.sessionApproved[tc.Name] = true
+				e.mu.Unlock()
+			}
 			return true
 		}
 		return dec == ApprovalApprove
@@ -1816,6 +1843,84 @@ func (e *Engine) buildApprovalEvent(ctx context.Context, tc llm.ToolCall, target
 				ev.Diff = "Staged files:\n" + strings.Join(staged, "\n")
 			}
 		}
+	case "git_branch_create":
+		var args struct {
+			Name    string `json:"name"`
+			BaseRef string `json:"base_ref"`
+			Switch  bool   `json:"switch"`
+		}
+		_ = json.Unmarshal(tc.Arguments, &args)
+		base := strings.TrimSpace(args.BaseRef)
+		if base == "" {
+			base = "HEAD"
+		}
+		action := "Create branch"
+		if args.Switch {
+			action = "Create and switch to branch"
+		}
+		ev.Summary = fmt.Sprintf("Host git: %s %q from %s", action, strings.TrimSpace(args.Name), base)
+	case "git_branch_switch":
+		var args struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(tc.Arguments, &args)
+		targetBr := strings.TrimSpace(args.Name)
+		curBr := "HEAD"
+		if rep, err := git.Status(ctx, e.cfg.WorkspaceDir); err == nil && rep.Repo.IsGitRepo {
+			if rep.Repo.Branch != "" {
+				curBr = rep.Repo.Branch
+			}
+			if rep.Repo.StagedCount > 0 || rep.Repo.UnstagedCount > 0 {
+				ev.Warning = fmt.Sprintf("Workspace has %d tracked modified file(s); switch will be refused until committed or discarded.", rep.Repo.StagedCount+rep.Repo.UnstagedCount)
+			}
+		}
+		ev.Summary = fmt.Sprintf("Host git switch (in-place): %s -> %s", curBr, targetBr)
+	case "git_branch_delete":
+		var args struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(tc.Arguments, &args)
+		ev.Summary = fmt.Sprintf("Host git delete local branch (safe -d): %q", strings.TrimSpace(args.Name))
+	case "git_branch_merge":
+		var args struct {
+			Branch string `json:"branch"`
+		}
+		_ = json.Unmarshal(tc.Arguments, &args)
+		inc := strings.TrimSpace(args.Branch)
+		ev.Summary = fmt.Sprintf("Host git merge: %s -> current branch", inc)
+		if rep, err := git.Status(ctx, e.cfg.WorkspaceDir); err == nil && rep.Repo.IsGitRepo {
+			if rep.Repo.StagedCount > 0 || rep.Repo.UnstagedCount > 0 {
+				ev.Warning = "Working tree has uncommitted tracked changes; merge will be refused."
+			}
+		}
+		if prev, err := git.BranchMergePreview(ctx, e.cfg.WorkspaceDir, inc); err == nil {
+			mode := "merge commit"
+			if prev.UpToDate {
+				mode = "already up to date"
+			} else if prev.FastForward {
+				mode = "fast-forward"
+			}
+			ev.Summary = fmt.Sprintf("Host git merge: %s -> %s (%s, %d commit(s))", prev.Incoming, prev.BaseBranch, mode, len(prev.Commits))
+			if !prev.Clean {
+				ev.Warning = fmt.Sprintf("Merge conflicts detected (%d): %s", len(prev.Conflicts), strings.Join(prev.Conflicts, "; "))
+			}
+			var lines []string
+			for i, c := range prev.Commits {
+				if i >= 4 {
+					lines = append(lines, fmt.Sprintf("… (+%d more commits)", len(prev.Commits)-i))
+					break
+				}
+				lines = append(lines, fmt.Sprintf("%s  %s (%s)", c.ShortSHA, c.Subject, c.RelTime))
+			}
+			if prev.DiffStat != "" {
+				lines = append(lines, prev.DiffStat)
+			}
+			if len(lines) > 0 {
+				ev.Diff = strings.Join(lines, "\n")
+			}
+		} else if err != nil {
+			ev.Warning = err.Error()
+		}
 	}
 	return ev
 }
@@ -1867,6 +1972,21 @@ func (e *Engine) ReloadPrompts() (string, error) {
 	return summary, nil
 }
 
+// reloadRepoPromptsSilent re-reads prompt files quietly after an in-place branch change
+// so any branch-specific AGENTS.md or .oval/SYSTEM_PROMPT.md takes effect immediately.
+func (e *Engine) reloadRepoPromptsSilent() {
+	globalPrompt, repoPrompt, agentsMD, projInstr, err := config.LoadPromptFiles(e.cfg.GlobalDir, e.cfg.WorkspaceDir)
+	if err != nil {
+		return
+	}
+	e.mu.Lock()
+	e.cfg.GlobalSystemPrompt = globalPrompt
+	e.cfg.RepoSystemPrompt = repoPrompt
+	e.cfg.AgentsMD = agentsMD
+	e.cfg.ProjectInstructions = projInstr
+	e.mu.Unlock()
+}
+
 func (e *Engine) buildSystemPromptLocked() string {
 	var parts []string
 	basePrompt, _ := e.cfg.EffectiveBaseSystemPrompt(e.activeAgent)
@@ -1891,8 +2011,11 @@ func (e *Engine) buildSystemPromptLocked() string {
 		"- All file/shell tools execute inside the isolated microVM.",
 		"- ovalcode self-documentation: Use the read-only `oval_docs` tool (`list` / `read` / `search`) to look up ovalcode's own architecture, settings, Git/worktrees, kits, slash commands, or APIs when asked.",
 	}
-	if e.gitInfo != nil && e.gitInfo.IsWorktree {
-		envLines = append(envLines, "- Git worktree note: This workspace is a linked Git worktree. Always use the host git_* tools (git_status, git_diff, git_stage, git_commit, git_fetch, git_pull, git_push) for Git operations rather than running raw `git` inside bash.")
+	if e.gitInfo != nil && e.gitInfo.IsGitRepo {
+		envLines = append(envLines, "- Host Git tools: Always prefer the constrained host git_* tools (`git_status`, `git_diff`, `git_stage`, `git_commit`, `git_fetch`, `git_pull`, `git_push`, `git_branches`, `git_branch_create`, `git_branch_switch`, `git_branch_delete`, `git_branch_merge`) instead of running raw `git` commands inside bash. Use `git_branch_switch` for in-place branch switches (preserving this workspace/session), avoid switching branches while uncommitted edits exist unless requested, and use `/git` Worktrees when work needs an isolated directory/session.")
+		if e.gitInfo.IsWorktree {
+			envLines = append(envLines, "- Linked Git worktree note: This workspace is a linked Git worktree whose parent `.git/` directory is outside the microVM, so raw `git` inside bash will not work; use the host git_* tools exclusively.")
+		}
 	}
 	parts = append(parts, strings.Join(envLines, "\n"))
 	return strings.Join(parts, "\n\n")

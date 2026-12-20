@@ -147,7 +147,7 @@ type Tool interface {
 
 - `NewRegistry(hostAllowlist []string) *Registry` — enforces explicit allowlist on `Register(t)` (rejects unlisted `TargetHost` tools with `ErrHostToolNotAllowed`).
 - `RegisterBuiltins(reg *Registry) error` — registers 6 sandbox tools (`bash`, `read_file`, `write_file`, `edit_file`, `list_files`, `grep`).
-- `RegisterBuiltinGitTools(reg *Registry) error` — registers 7 audited host-mediated Git tools (`git_status`, `git_diff` read-only; `git_stage`, `git_commit`, `git_fetch`, `git_pull`, `git_push` implementing `ApprovalAwareTool` so they prompt unless listed in global `~/.oval/agents.json` `approved_tools`).
+- `RegisterBuiltinGitTools(reg *Registry) error` — registers 12 audited host-mediated Git tools (`git_status`, `git_diff`, `git_branches` read-only; `git_stage`, `git_commit`, `git_fetch`, `git_pull`, `git_push`, `git_branch_create`, `git_branch_switch`, `git_branch_delete` implementing `ApprovalAwareTool` so they prompt unless listed in global `~/.oval/agents.json` `approved_tools`; and `git_branch_merge` implementing `PerCallApprovalTool` with `AlwaysPrompt() == true` so it ALWAYS prompts per call).
 - `RegisterBuiltinDocsTool(reg *Registry) error` — registers the strictly read-only `oval_docs` tool (`ReadOnly: true`, `NeedsApproval: false`), jailed exclusively to `~/.oval/documentation/*.md` (actions: `list`, `read`, `search`).
 
 ### 1.5b `internal/selfdocs` & `docsembed.go`
@@ -179,7 +179,7 @@ type Tool interface {
 - Agents: `SwitchAgent(agentName string) error`
 - Sessions & Stats: `SessionInfo() (id, path string, msgCount int)`, `ListSessions() ([]session.Summary, error)`, `SwitchSession(path string) error`, `WorkspaceStats() (*session.StatsReport, error)`, `GlobalStats() (*session.StatsReport, error)`
 - Sandbox: `ResetSandbox(ctx) error`, `StopSandbox(ctx) error`, `SandboxStatus(ctx) (SandboxStatusEvent, error)`
-- Git Operations (`internal/core/git.go`): `GitStatus`, `GitInit`, `GitDiff`, `GitStage`, `GitStageAll`, `GitUnstage`, `GitUnstageAll`, `GitDiscard`, `GitCommit`, `GitGenerateCommitMessage`, `GitFetch`, `GitPullFF`, `GitPushPreview`, `GitPush`, `GitWorktreeList`, `GitWorktreeAdd`, `GitWorktreeRemove`, `GitCheckMerge`, `GitMergeBranch`
+- Git Operations (`internal/core/git.go`): `GitStatus`, `GitInit`, `GitDiff`, `GitStage`, `GitStageAll`, `GitUnstage`, `GitUnstageAll`, `GitDiscard`, `GitCommit`, `GitGenerateCommitMessage`, `GitFetch`, `GitPullFF`, `GitPushPreview`, `GitPush`, `GitBranches`, `GitBranchCreate`, `GitBranchSwitch`, `GitBranchDelete`, `GitBranchDiff`, `GitBranchMergePreview`, `GitWorktreeList`, `GitWorktreeAdd`, `GitWorktreeRemove`, `GitCheckMerge`, `GitMergeBranch`, `SwitchWorkspace`
 - Settings Persistence: `SaveDefaultModel() (string, error)`, `SaveDefaultThinking() (string, error)`, `SaveDefaults() (string, error)`, `SetAutoResume(enabled bool) error`, `SetAutoCompactPercent(pct int) error`, `SetUIPrefs(showThinking, showTools bool) error`, `SetUITheme(themeName string) error`, `SetSandboxLifecycle(lifecycle string) error`, `ReloadPrompts() (string, error)`
 
 **Complete Outbound `core.Event` Catalog**:
@@ -319,5 +319,10 @@ All 6 built-ins have `Target() == TargetSandbox`. File tools validate paths via 
 | `git_commit` | `false` | `true` | **`message`** | Local host commit; auto-approvable via global `approved_tools` |
 | `git_fetch` | `false` | `true` | `remote` | Host `git fetch --prune` (configured named remotes only) |
 | `git_pull` | `false` | `true` | `remote` | Host `git pull --ff-only` |
-| `git_push` | `false` | `true` | `remote`, `branch` | Host `git push` (never `--force`; configured named remotes only; warns on `main`/`master`) |
+| `git_push` | `false` | `true` | `remote`, `branch` | Host `git push` (never `--force`; configured named remotes only; protected branches enforce per-call confirmation) |
+| `git_branches` | `true` | `false` | _(none)_ | Read-only local branch list with current marker, SHA, upstream `↑/↓`, subject, and linked worktree path |
+| `git_branch_create` | `false` | `true` | **`name`**, `base_ref`, `switch` | Create local branch from `HEAD` or validated commit ref; Direct Mode only; rejects flag injection |
+| `git_branch_switch` | `false` | `true` | **`name`** | In-place `git switch` preserving workspace/session/sandbox; refuses dirty tracked tree or branch checked out in another worktree |
+| `git_branch_delete` | `false` | `true` | **`name`** | Safe delete (`git branch -d` only — never `-D`); refuses current branch, unmerged branches, or branches checked out in another worktree |
+| `git_branch_merge` | `false` | **`per-call`** | **`branch`** | Runs non-destructive `git merge-tree` preflight; implements `PerCallApprovalTool` (`AlwaysPrompt() == true` — ignores `[a]` session allow and global `approved_tools`) |
 | `oval_docs` | `true` | `false` | **`action`** (`list`/`read`/`search`), `doc`, `query`, `offset`, `limit` | Strictly jailed to `~/.oval/documentation/*.md` (blocks traversal & escaping symlinks) |
