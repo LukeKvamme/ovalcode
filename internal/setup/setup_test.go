@@ -10,8 +10,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"ovalcode/internal/config"
-	"ovalcode/internal/sandbox"
+	"github.com/LukeKvamme/ovalcode/internal/config"
+	"github.com/LukeKvamme/ovalcode/internal/sandbox"
 )
 
 func TestSetupWizardOllamaFlowAndSave(t *testing.T) {

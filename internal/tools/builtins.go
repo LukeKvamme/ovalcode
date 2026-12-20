@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"ovalcode/internal/sandbox"
+	"github.com/LukeKvamme/ovalcode/internal/sandbox"
 )
 
 // RegisterBuiltins registers the standard sandbox-only MVP toolset.

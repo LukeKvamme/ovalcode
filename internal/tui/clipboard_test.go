@@ -7,7 +7,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"ovalcode/internal/core"
+	"github.com/LukeKvamme/ovalcode/internal/core"
 )
 
 func TestExtractLastTurnAssistantMultiStep(t *testing.T) {

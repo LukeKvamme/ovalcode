@@ -6,8 +6,8 @@ import (
 	"runtime"
 	"strings"
 
-	"ovalcode/internal/config"
-	"ovalcode/internal/sandbox"
+	"github.com/LukeKvamme/ovalcode/internal/config"
+	"github.com/LukeKvamme/ovalcode/internal/sandbox"
 )
 
 // ProvisionStep describes one host setup action for Docker Sandboxes (sbx) / KVM.

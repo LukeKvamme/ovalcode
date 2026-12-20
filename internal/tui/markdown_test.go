@@ -7,8 +7,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"ovalcode/internal/config"
-	"ovalcode/internal/core"
+	"github.com/LukeKvamme/ovalcode/internal/config"
+	"github.com/LukeKvamme/ovalcode/internal/core"
 )
 
 func assertMaxWidth(t *testing.T, rendered string, maxW int) {

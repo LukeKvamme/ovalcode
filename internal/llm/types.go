@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"ovalcode/internal/config"
+	"github.com/LukeKvamme/ovalcode/internal/config"
 )
 
 type Role string

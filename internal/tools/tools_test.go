@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"ovalcode/internal/sandbox"
-	"ovalcode/internal/selfdocs"
+	"github.com/LukeKvamme/ovalcode/internal/sandbox"
+	"github.com/LukeKvamme/ovalcode/internal/selfdocs"
 )
 
 type fakeHostTool struct {

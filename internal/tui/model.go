@@ -17,12 +17,13 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"ovalcode/internal/config"
-	"ovalcode/internal/core"
-	"ovalcode/internal/git"
-	"ovalcode/internal/llm"
-	"ovalcode/internal/sandbox"
-	"ovalcode/internal/session"
+	"github.com/LukeKvamme/ovalcode/internal/config"
+	"github.com/LukeKvamme/ovalcode/internal/core"
+	"github.com/LukeKvamme/ovalcode/internal/git"
+	"github.com/LukeKvamme/ovalcode/internal/llm"
+	"github.com/LukeKvamme/ovalcode/internal/sandbox"
+	"github.com/LukeKvamme/ovalcode/internal/session"
+	"github.com/LukeKvamme/ovalcode/internal/version"
 )
 
 // EngineClient is the narrow frontend contract implemented by *core.Engine.
@@ -2024,7 +2025,7 @@ func (a *App) renderHelpDrawer(width, height int) string {
 
 	content := lipgloss.JoinVertical(
 		lipgloss.Left,
-		a.theme.helpTitle.Render("Help")+"  "+a.theme.metaMuted.Render("Tab switch • Esc close"),
+		a.theme.helpTitle.Render("Help")+"  "+a.theme.metaMuted.Render(version.Short()+" • Tab switch • Esc close"),
 		strings.Join(tabs, " "),
 		"",
 		a.helpVP.View(),

@@ -11,7 +11,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"ovalcode/internal/git"
+	"github.com/LukeKvamme/ovalcode/internal/git"
 )
 
 type gitStatusLoadedMsg struct {

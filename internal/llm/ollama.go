@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"ovalcode/internal/config"
+	"github.com/LukeKvamme/ovalcode/internal/config"
 )
 
 // OllamaProvider implements the native Ollama HTTP API (/api/chat, /api/tags),

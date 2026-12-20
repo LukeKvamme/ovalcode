@@ -12,13 +12,13 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"ovalcode/internal/config"
-	"ovalcode/internal/core"
-	"ovalcode/internal/git"
-	"ovalcode/internal/llm"
-	"ovalcode/internal/sandbox"
-	"ovalcode/internal/session"
-	"ovalcode/internal/tools"
+	"github.com/LukeKvamme/ovalcode/internal/config"
+	"github.com/LukeKvamme/ovalcode/internal/core"
+	"github.com/LukeKvamme/ovalcode/internal/git"
+	"github.com/LukeKvamme/ovalcode/internal/llm"
+	"github.com/LukeKvamme/ovalcode/internal/sandbox"
+	"github.com/LukeKvamme/ovalcode/internal/session"
+	"github.com/LukeKvamme/ovalcode/internal/tools"
 )
 
 type stubEngine struct {

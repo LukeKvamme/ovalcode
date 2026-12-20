@@ -6,7 +6,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"ovalcode/internal/core"
+	"github.com/LukeKvamme/ovalcode/internal/core"
 )
 
 func (a *App) approvalBannerHeight() int {

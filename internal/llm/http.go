@@ -13,7 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"ovalcode/internal/config"
+	"github.com/LukeKvamme/ovalcode/internal/config"
+	"github.com/LukeKvamme/ovalcode/internal/version"
 )
 
 // newStreamingHTTPClient builds an HTTP client suitable for local & cloud LLM streaming:
@@ -311,6 +312,9 @@ func compactErrorText(s string, maxLen int) string {
 }
 
 func applyExtraHeaders(req *http.Request, headers map[string]string) {
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", version.UserAgent())
+	}
 	for k, v := range headers {
 		if strings.TrimSpace(k) != "" {
 			req.Header.Set(k, v)

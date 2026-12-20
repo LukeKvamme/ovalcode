@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"ovalcode/internal/config"
-	"ovalcode/internal/llm"
-	"ovalcode/internal/sandbox"
+	"github.com/LukeKvamme/ovalcode/internal/config"
+	"github.com/LukeKvamme/ovalcode/internal/llm"
+	"github.com/LukeKvamme/ovalcode/internal/sandbox"
 )
 
 type ExecutionTarget string

@@ -3,10 +3,10 @@ package core
 import (
 	"time"
 
-	"ovalcode/internal/git"
-	"ovalcode/internal/sandbox"
-	"ovalcode/internal/session"
-	"ovalcode/internal/tools"
+	"github.com/LukeKvamme/ovalcode/internal/git"
+	"github.com/LukeKvamme/ovalcode/internal/sandbox"
+	"github.com/LukeKvamme/ovalcode/internal/session"
+	"github.com/LukeKvamme/ovalcode/internal/tools"
 )
 
 // Event is the marker interface for all typed engine -> frontend events.

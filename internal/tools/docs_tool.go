@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"ovalcode/internal/selfdocs"
+	"github.com/LukeKvamme/ovalcode/internal/selfdocs"
 )
 
 // RegisterBuiltinDocsTool registers the strictly read-only `oval_docs` tool,

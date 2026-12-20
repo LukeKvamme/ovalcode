@@ -17,7 +17,7 @@ import (
 	"time"
 
 	dockersbx "github.com/docker/sandbox-sdk/go"
-	"ovalcode/internal/config"
+	"github.com/LukeKvamme/ovalcode/internal/config"
 )
 
 // SDKProvider implements Provider using the official Docker Sandboxes Go SDK.

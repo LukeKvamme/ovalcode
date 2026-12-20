@@ -23,11 +23,15 @@ Read this file first before making changes. Deeper engineering docs live in `doc
 ### Standard Commands
 
 ```bash
-make vet         # go vet ./...
-make test        # go test -race -count=1 ./... (all 9 internal packages; uses MockProvider)
-make build       # builds ./oval
-make install     # builds and installs ~/.local/bin/oval + symlink ~/.local/bin/ov
-make clean       # removes ./oval from repo root
+make vet           # go vet ./...
+make test          # go test -race -count=1 ./... (all 11 internal packages; uses MockProvider)
+make build         # builds ./oval with version/commit/date ldflags
+make install       # builds and installs ~/.local/bin/oval + symlink ~/.local/bin/ov
+make clean         # removes ./oval from repo root
+make deps-outdated # checks direct Go dependencies + Go toolchain for updates
+make vulncheck     # runs govulncheck ./... locally
+make tag-preview   # prints next Go-safe CalVer tag (v0.YYYYMM.N, UTC)
+make tag           # verifies clean tree + vet/test, creates annotated v0.YYYYMM.N tag
 
 # Opt-in live integration test against local Docker Sandboxes daemon (requires sbx + KVM):
 OVAL_LIVE_SBX=1 go test -v -run TestLiveSDKSandbox ./internal/sandbox/...
@@ -74,6 +78,7 @@ Do **not** violate these invariants when adding features or refactoring:
 | `internal/git` | Host Git inspection, diff/stage/commit/sync, local branches (`branch.go`), worktrees & `git merge-tree` conflict checks | `git.go`, `ops.go`, `branch.go`, `worktree.go` |
 | `internal/core` | Frontend-agnostic `Engine`, agent tool loop, event bus, multi-provider model discovery, compaction, live session switching, settings persistence | `engine.go`, `events.go` |
 | `internal/setup` | Bubble Tea v2 interactive `oval setup` wizard + OS-aware `sbx`/KVM/policy provisioning via `tea.ExecProcess` | `setup.go`, `provision.go` |
+| `internal/version` | Build metadata (`-ldflags` + `runtime/debug.ReadBuildInfo`), compiled Go deps, and host `git`/`sbx` version checks | `version.go` |
 | `internal/tui` | Bubble Tea v2 tiled UI (Chat + Thinking/Tools/Help/Models/Sessions/Settings right rail, predictive `/` popup, telemetry footer) | `model.go`, `styles.go` |
 
 ---

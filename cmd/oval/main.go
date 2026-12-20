@@ -14,13 +14,14 @@ import (
 	"syscall"
 	"time"
 
-	"ovalcode/internal/config"
-	"ovalcode/internal/core"
-	"ovalcode/internal/sandbox"
-	"ovalcode/internal/selfdocs"
-	"ovalcode/internal/session"
-	"ovalcode/internal/setup"
-	"ovalcode/internal/tui"
+	"github.com/LukeKvamme/ovalcode/internal/config"
+	"github.com/LukeKvamme/ovalcode/internal/core"
+	"github.com/LukeKvamme/ovalcode/internal/sandbox"
+	"github.com/LukeKvamme/ovalcode/internal/selfdocs"
+	"github.com/LukeKvamme/ovalcode/internal/session"
+	"github.com/LukeKvamme/ovalcode/internal/setup"
+	"github.com/LukeKvamme/ovalcode/internal/tui"
+	"github.com/LukeKvamme/ovalcode/internal/version"
 )
 
 func main() {
@@ -47,6 +48,8 @@ func run(args []string) error {
 			return runSessions(args[1:])
 		case "stats":
 			return runStats(args[1:])
+		case "version":
+			return runVersion(args[1:])
 		case "help":
 			printUsage()
 			return nil
@@ -66,6 +69,7 @@ func run(args []string) error {
 		continueLast bool
 		forceNew     bool
 		resumeID     string
+		showVersion  bool
 	)
 
 	fs.StringVar(&workspace, "workspace", ".", "Path to workspace directory")
@@ -83,12 +87,18 @@ func run(args []string) error {
 	fs.BoolVar(&forceNew, "n", false, "Shorthand for --new")
 	fs.StringVar(&resumeID, "resume", "", "Resume specific session ID or prefix")
 	fs.StringVar(&resumeID, "r", "", "Shorthand for --resume")
+	fs.BoolVar(&showVersion, "version", false, "Print ovalcode version and exit")
+	fs.BoolVar(&showVersion, "v", false, "Shorthand for --version")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
+	}
+	if showVersion {
+		fmt.Println(version.OneLine())
+		return nil
 	}
 
 	// Optional positional workspace path: `oval ./my-project`
@@ -459,11 +469,106 @@ func formatCompactTokens(n int) string {
 	return fmt.Sprintf("%d", n)
 }
 
+func runVersion(args []string) error {
+	fs := flag.NewFlagSet("oval version", flag.ContinueOnError)
+	var (
+		verbose bool
+		allDeps bool
+		asJSON  bool
+	)
+	fs.BoolVar(&verbose, "verbose", false, "Show build metadata, direct Go modules, and host tool versions")
+	fs.BoolVar(&verbose, "v", false, "Shorthand for --verbose")
+	fs.BoolVar(&allDeps, "all", false, "Include all transitive Go module dependencies")
+	fs.BoolVar(&asJSON, "json", false, "Output version and dependency metadata as JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+
+	if !verbose && !allDeps && !asJSON {
+		fmt.Println(version.OneLine())
+		return nil
+	}
+
+	info := version.Current()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	info.HostTools = version.DetectHostTools(ctx)
+
+	if asJSON {
+		if !allDeps {
+			info.AllDeps = nil
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(info)
+	}
+
+	fmt.Printf("ovalcode %s\n", version.Short())
+	if info.Commit != "" {
+		commitLine := info.Commit
+		if info.Dirty {
+			commitLine += " (dirty)"
+		}
+		fmt.Printf("  Commit:     %s\n", commitLine)
+	}
+	if info.BuildDate != "" {
+		fmt.Printf("  Built:      %s\n", info.BuildDate)
+	}
+	fmt.Printf("  Go:         %s (%s/%s)\n", info.GoVersion, info.OS, info.Arch)
+
+	if len(info.DirectDeps) > 0 {
+		fmt.Println("\nDirect Go dependencies (compiled-in):")
+		for _, d := range info.DirectDeps {
+			fmt.Printf("  %-38s %s\n", d.Path, d.Version)
+		}
+	}
+	if allDeps && len(info.AllDeps) > 0 {
+		fmt.Printf("\nAll Go modules (%d compiled-in):\n", len(info.AllDeps))
+		for _, d := range info.AllDeps {
+			extra := ""
+			if d.Replace != "" {
+				extra = " => " + d.Replace
+			}
+			fmt.Printf("  %-46s %s%s\n", d.Path, d.Version, extra)
+		}
+	}
+	if len(info.HostTools) > 0 {
+		fmt.Println("\nHost runtime tools:")
+		for _, tool := range info.HostTools {
+			switch {
+			case tool.Error != "":
+				fmt.Printf("  %-6s %s\n", tool.Name+":", tool.Error)
+			case tool.Version != "":
+				status := ""
+				if tool.MinVersion != "" {
+					if tool.MeetsMin {
+						status = fmt.Sprintf(" (min %s ✓)", tool.MinVersion)
+					} else {
+						status = fmt.Sprintf(" (older than tested min %s !)", tool.MinVersion)
+					}
+				}
+				fmt.Printf("  %-6s %s (%s)%s\n", tool.Name+":", tool.Version, tool.Path, status)
+			default:
+				fmt.Printf("  %-6s %s (%s)\n", tool.Name+":", tool.RawOutput, tool.Path)
+			}
+		}
+	}
+	return nil
+}
+
 func runDoctor(args []string) error {
 	fs := flag.NewFlagSet("oval doctor", flag.ContinueOnError)
-	var workspace string
+	var (
+		workspace string
+		verbose   bool
+	)
 	fs.StringVar(&workspace, "workspace", ".", "Workspace directory")
 	fs.StringVar(&workspace, "w", ".", "Shorthand for --workspace")
+	fs.BoolVar(&verbose, "verbose", false, "Also show compiled-in Go module dependency versions")
+	fs.BoolVar(&verbose, "v", false, "Shorthand for --verbose")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -486,7 +591,9 @@ func runDoctor(args []string) error {
 		return errAlreadyReported
 	}
 
+	verInfo := version.Current()
 	fmt.Printf("ovalcode doctor (%s)\n\n", cfg.WorkspaceDir)
+	fmt.Printf("✓ ovalcode:    %s\n", strings.TrimPrefix(version.OneLine(), "ovalcode "))
 	fmt.Printf("✓ Config:      %s (mode=%s, lifecycle=%s, auto_resume=%v, auto_compact=%s, host_allowlist=%v)\n",
 		cfg.GlobalDir, cfg.Settings.Sandbox.Mode, cfg.Settings.Sandbox.Lifecycle, cfg.Settings.Sessions.AutoResume, config.FormatAutoCompactPercent(cfg.Settings.Sessions.AutoCompactPercent), cfg.Settings.Tools.HostAllowlist)
 	fmt.Printf("✓ Prompt:      %s\n", cfg.PromptSummary(cfg.Settings.DefaultAgent))
@@ -500,6 +607,22 @@ func runDoctor(args []string) error {
 	// Check active LLM profile readiness (API key or local server ping).
 	prof, _ := cfg.Model(cfg.Settings.DefaultModel)
 	checkLLMProfile(cfg.Settings.DefaultModel, prof)
+
+	// Check host Git binary and minimum version (>= 2.38.0 for merge-tree --write-tree).
+	toolCtx, toolCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	gitTool := version.DetectTool(toolCtx, "git", []string{"--version"}, version.TestedMinGit)
+	sbxTool := version.DetectTool(toolCtx, "sbx", []string{"--version"}, version.TestedMinSBX)
+	toolCancel()
+	switch {
+	case gitTool.Error != "":
+		fmt.Printf("! Git:         %s (host Git features require git >= %s)\n", gitTool.Error, version.TestedMinGit)
+	case gitTool.Version != "" && !gitTool.MeetsMin:
+		fmt.Printf("! Git:         %s (v%s — older than tested min v%s needed for merge-tree preview)\n", gitTool.Path, gitTool.Version, version.TestedMinGit)
+	case gitTool.Version != "":
+		fmt.Printf("✓ Git:         %s (v%s)\n", gitTool.Path, gitTool.Version)
+	default:
+		fmt.Printf("✓ Git:         %s\n", gitTool.Path)
+	}
 
 	// Check host virtualization + sbx CLI.
 	env := sandbox.InspectHostEnv()
@@ -516,7 +639,14 @@ func runDoctor(args []string) error {
 		}
 	}
 	if env.SBXInstalled {
-		fmt.Printf("✓ sbx CLI:     %s\n", env.SBXPath)
+		switch {
+		case sbxTool.Version != "" && !sbxTool.MeetsMin:
+			fmt.Printf("! sbx CLI:     %s (v%s — older than tested min v%s; upgrade recommended)\n", env.SBXPath, sbxTool.Version, version.TestedMinSBX)
+		case sbxTool.Version != "":
+			fmt.Printf("✓ sbx CLI:     %s (v%s)\n", env.SBXPath, sbxTool.Version)
+		default:
+			fmt.Printf("✓ sbx CLI:     %s\n", env.SBXPath)
+		}
 		if env.PolicyInitialized {
 			fmt.Printf("✓ SBX policy:  local policy initialized\n")
 		} else {
@@ -546,7 +676,19 @@ func runDoctor(args []string) error {
 		return errAlreadyReported
 	}
 
-	fmt.Printf("✓ SBX daemon:  ready (host_path=%v, policies=%v)\n", report.SupportsHostPath, report.SupportsPolicies)
+	sdkPart := ""
+	if sdkVer := version.SandboxSDKVersion(); sdkVer != "" {
+		sdkPart = "sdk=" + sdkVer + ", "
+	}
+	fmt.Printf("✓ SBX daemon:  ready (%shost_path=%v, policies=%v)\n", sdkPart, report.SupportsHostPath, report.SupportsPolicies)
+
+	if verbose && len(verInfo.DirectDeps) > 0 {
+		fmt.Printf("\nCompiled-in Go modules:\n")
+		for _, d := range verInfo.DirectDeps {
+			fmt.Printf("  %-38s %s\n", d.Path, d.Version)
+		}
+	}
+
 	fmt.Printf("\nEverything is ready. Run `oval` (or `ov`) to start!\n")
 	return nil
 }
@@ -597,12 +739,14 @@ func printUsage() {
 Usage:
   oval [flags] [workspace]       Launch TUI in current directory (auto-initializes ~/.oval/)
   oval setup [--sandbox]         Interactive setup wizard (LLM, models, sandbox, guided SBX/KVM install)
-  oval doctor                    Check config, LLM endpoint, KVM, sbx CLI, and daemon status
+  oval doctor [--verbose]        Check versions, config, LLM endpoint, git, KVM, sbx CLI, and daemon
+  oval version [--verbose|--json] Show ovalcode version, compiled Go modules, and host tool versions
   oval init [--project]          Create starter ~/.oval/ (or ./.oval/ with --project)
   oval sessions [query]          List or search saved JSONL sessions for the current workspace
   oval stats [--all] [--json]    Show cumulative token & cost stats per project, sandbox, and model
 
 Flags:
+  -v, --version                  Print ovalcode version and exit
   -c, --continue                 Resume the most recent session in this workspace
   -n, --new                      Start a fresh session (overrides sessions.auto_resume)
   -r, --resume <id>              Resume a specific session ID (or unique prefix)

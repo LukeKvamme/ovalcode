@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strings"
 
-	"ovalcode/internal/git"
-	"ovalcode/internal/sandbox"
+	"github.com/LukeKvamme/ovalcode/internal/git"
+	"github.com/LukeKvamme/ovalcode/internal/sandbox"
 )
 
 // RegisterBuiltinGitTools registers ovalcode's 12 constrained host-mediated Git tools.

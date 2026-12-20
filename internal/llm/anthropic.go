@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"ovalcode/internal/config"
+	"github.com/LukeKvamme/ovalcode/internal/config"
 )
 
 const anthropicAPIVersion = "2023-06-01"

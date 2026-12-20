@@ -1,4 +1,4 @@
-module ovalcode
+module github.com/LukeKvamme/ovalcode
 
 go 1.27.0
 

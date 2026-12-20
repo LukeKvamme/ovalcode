@@ -50,6 +50,12 @@ make install
 
 `make install` compiles `oval` into `~/.local/bin/oval` and creates the short alias `~/.local/bin/ov` (make sure `~/.local/bin` is on your `PATH`).
 
+Once tagged releases are published, you can also install via Go directly:
+
+```bash
+go install github.com/LukeKvamme/ovalcode/cmd/oval@latest
+```
+
 ### 2. Run the Interactive Setup Wizard
 
 ```bash
@@ -75,18 +81,20 @@ ov                   # Launch the TUI in the current directory
 ## CLI Usage
 
 ```text
-oval [flags] [workspace]       Launch TUI in current directory (auto-initializes ~/.oval/)
-oval setup [--sandbox]         Interactive onboarding wizard & guided SBX/KVM provisioning
-oval doctor                    Check config, LLM endpoint, KVM, sbx CLI, policy, and daemon
-oval init [--project]          Create starter ~/.oval/ (or ./.oval/ with --project)
-oval sessions [query]          List or full-text search saved JSONL sessions for this project
-oval stats [--all] [--json]    Show cumulative token, cache, and cost stats
+oval [flags] [workspace]        Launch TUI in current directory (auto-initializes ~/.oval/)
+oval setup [--sandbox]          Interactive onboarding wizard & guided SBX/KVM provisioning
+oval doctor [--verbose]         Check versions, config, LLM endpoint, git, KVM, sbx CLI, and daemon
+oval version [--verbose|--json] Print ovalcode version, compiled Go modules, and host tool versions
+oval init [--project]           Create starter ~/.oval/ (or ./.oval/ with --project)
+oval sessions [query]           List or full-text search saved JSONL sessions for this project
+oval stats [--all] [--json]     Show cumulative token, cache, and cost stats
 ```
 
 ### Common Launch Flags
 
 | Flag | Description |
 |---|---|
+| `-v`, `--version` | Print `ovalcode` version, commit, Go toolchain, and OS/arch and exit |
 | `-c`, `--continue` | Resume the most recent session in this workspace |
 | `-n`, `--new` | Start a fresh session (overrides `sessions.auto_resume`) |
 | `-r`, `--resume <id>` | Resume a specific session ID or unique prefix |

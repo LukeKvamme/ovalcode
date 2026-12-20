@@ -13,9 +13,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"ovalcode/internal/config"
-	"ovalcode/internal/llm"
-	"ovalcode/internal/sandbox"
+	"github.com/LukeKvamme/ovalcode/internal/config"
+	"github.com/LukeKvamme/ovalcode/internal/llm"
+	"github.com/LukeKvamme/ovalcode/internal/sandbox"
 )
 
 // Options configures the interactive `oval setup` wizard.

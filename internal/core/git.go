@@ -8,11 +8,11 @@ import (
 	"path/filepath"
 	"strings"
 
-	"ovalcode/internal/config"
-	"ovalcode/internal/git"
-	"ovalcode/internal/llm"
-	"ovalcode/internal/sandbox"
-	"ovalcode/internal/session"
+	"github.com/LukeKvamme/ovalcode/internal/config"
+	"github.com/LukeKvamme/ovalcode/internal/git"
+	"github.com/LukeKvamme/ovalcode/internal/llm"
+	"github.com/LukeKvamme/ovalcode/internal/sandbox"
+	"github.com/LukeKvamme/ovalcode/internal/session"
 )
 
 func (e *Engine) refreshGitStatus(ctx context.Context) {

@@ -11,7 +11,7 @@ import (
 	"slices"
 	"strings"
 
-	"ovalcode"
+	"github.com/LukeKvamme/ovalcode"
 )
 
 const (

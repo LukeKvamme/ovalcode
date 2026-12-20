@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"ovalcode/internal/config"
+	"github.com/LukeKvamme/ovalcode/internal/config"
 )
 
 // OpenAICompatProvider talks to any OpenAI Chat Completions compatible server

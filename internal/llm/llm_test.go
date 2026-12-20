@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"ovalcode/internal/config"
+	"github.com/LukeKvamme/ovalcode/internal/config"
 )
 
 func TestOpenAICompatStreamAndModels(t *testing.T) {
