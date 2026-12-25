@@ -2,7 +2,7 @@
 
 A personal, single-binary Go AI coding agent harness with a tiled Bubble Tea terminal UI, host-side multi-provider LLM orchestration (local and cloud), and hypervisor-level **Docker Sandboxes (SBX)** microVM isolation.
 
-> **Status**: Phase 1 (**Direct Mode MVP**) is complete and working end-to-end. Phase 2 (**Clone Mode** + automated Git diff/merge review) is next on the roadmap — see [`docs/ROADMAP.md`](docs/ROADMAP.md).
+> **Status**: Phase 1 (**Direct Mode MVP**) and **Phase 2A** (host Git service, `approved_tools`, workspace branching, `/git` drawer, interactive approvals) are complete and working end-to-end, along with the full TUI ergonomics backlog (embedded self-docs, `/copy` + highlight-to-copy, semantic themes + rich Markdown/Mermaid). Next on the roadmap: Phase 2B (**bundle-synced Clone Mode** + automated diff/merge review), 2D (pre-baked kits), and 2E (host-mediated web tools) — see [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ### Engineering Docs (for Developers & AI Agents)
 - [`AGENTS.md`](AGENTS.md) — Fast onboarding, build/test commands, non-negotiable security invariants, and package map.
