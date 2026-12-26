@@ -18,7 +18,10 @@ import (
 	"github.com/LukeKvamme/ovalcode/internal/tools"
 )
 
-const defaultMaxStepsPerTurn = 32
+const (
+	compactionMaxTokens      = 4096
+	compactionContextReserve = 1024
+)
 
 var (
 	ErrTurnInProgress = errors.New("a turn is already in progress")
@@ -39,7 +42,7 @@ type Options struct {
 	ModeOverride      sandbox.Mode
 	EphemeralSandbox  bool
 	ResetSandbox      bool
-	MaxStepsPerTurn   int
+	MaxStepsPerTurn   int // optional override; 0 uses tools.max_steps_per_turn (0 = unlimited)
 }
 
 // Engine owns agent orchestration, sandbox lifecycle, session persistence, and tool dispatch.
@@ -95,8 +98,11 @@ func NewEngine(opts Options) (*Engine, error) {
 	if factory == nil {
 		factory = llm.NewProvider
 	}
-	if opts.MaxStepsPerTurn <= 0 {
-		opts.MaxStepsPerTurn = defaultMaxStepsPerTurn
+	if opts.MaxStepsPerTurn < 0 {
+		return nil, errors.New("core: Options.MaxStepsPerTurn must be zero (unlimited) or positive")
+	}
+	if opts.MaxStepsPerTurn == 0 {
+		opts.MaxStepsPerTurn = opts.Config.Settings.Tools.MaxStepsPerTurn
 	}
 
 	reg := tools.NewRegistry(opts.Config.Settings.Tools.HostAllowlist)
@@ -974,37 +980,41 @@ func (e *Engine) compactHistory(ctx context.Context, auto bool, triggerPct, thre
 	}
 	prov := e.provider
 	store := e.store
+	contextLimit := e.contextLimit
+	if contextLimit == 0 {
+		contextLimit = prov.Profile().EffectiveContextWindow()
+	}
+	contextUsed := e.contextUsed
 	e.mu.Unlock()
 
-	var transcript strings.Builder
-	for _, m := range toSummarize {
-		fmt.Fprintf(&transcript, "[%s] %s\n", m.Role, m.Content)
-	}
-
-	evCh, err := prov.Stream(ctx, llm.ChatRequest{
-		Model:        prov.Profile().Model,
-		SystemPrompt: "Summarize the following software engineering session concisely. Preserve key decisions, edited file paths, test results, and open tasks.",
-		Messages:     []llm.Message{{Role: llm.RoleUser, Content: transcript.String()}},
-		MaxTokens:    1024,
-	})
+	transcript := buildCompactionTranscript(toSummarize)
+	maxTokens := compactionOutputBudget(contextLimit, contextUsed, compactionMaxTokens)
+	summaryText, compUsage, stopReason, err := requestCompactionSummary(ctx, prov, transcript, maxTokens)
 	if err != nil {
-		return fmt.Errorf("compaction request failed: %w", err)
+		return err
 	}
-
-	var summary strings.Builder
-	var compUsage *llm.Usage
-	for ev := range evCh {
-		switch ev.Type {
-		case llm.EventTextDelta:
-			summary.WriteString(ev.Text)
-		case llm.EventUsage:
-			compUsage = ev.Usage
-		case llm.EventError:
-			return fmt.Errorf("compaction stream error: %w", ev.Err)
+	var totalCompUsage llm.Usage
+	addCompactionUsage(&totalCompUsage, compUsage)
+	if summaryText == "" {
+		// Retry once with a larger budget when the context window permits it. This
+		// covers both reported truncation and providers that return no stop reason.
+		retryTokens := compactionOutputBudget(contextLimit, contextUsed, maxTokens*2)
+		if retryTokens > maxTokens {
+			var retryUsage *llm.Usage
+			summaryText, retryUsage, stopReason, err = requestCompactionSummary(ctx, prov, transcript, retryTokens)
+			addCompactionUsage(&totalCompUsage, retryUsage)
+			if err != nil {
+				return err
+			}
 		}
 	}
-	summaryText := strings.TrimSpace(summary.String())
+	if totalCompUsage.PromptTokens > 0 || totalCompUsage.CompletionTokens > 0 || totalCompUsage.CostUSD > 0 {
+		compUsage = &totalCompUsage
+	}
 	if summaryText == "" {
+		if stopReason != "" {
+			return fmt.Errorf("compaction produced an empty summary (stop_reason=%s)", stopReason)
+		}
 		return errors.New("compaction produced an empty summary")
 	}
 
@@ -1054,6 +1064,71 @@ func (e *Engine) compactHistory(ctx context.Context, auto bool, triggerPct, thre
 		Estimated:         true,
 	})
 	return nil
+}
+
+func buildCompactionTranscript(msgs []llm.Message) string {
+	var transcript strings.Builder
+	for _, m := range msgs {
+		fmt.Fprintf(&transcript, "[%s] %s\n", m.Role, m.Content)
+		for _, tc := range m.ToolCalls {
+			fmt.Fprintf(&transcript, "[tool_call] %s %s\n", tc.Name, strings.TrimSpace(string(tc.Arguments)))
+		}
+	}
+	return transcript.String()
+}
+
+func requestCompactionSummary(ctx context.Context, prov llm.Provider, transcript string, maxTokens int) (summary string, usage *llm.Usage, stopReason string, err error) {
+	evCh, err := prov.Stream(ctx, llm.ChatRequest{
+		Model: prov.Profile().Model,
+		SystemPrompt: "Summarize the following software engineering session concisely. Preserve key decisions, edited file paths, test results, and open tasks. " +
+			"Return only the summary as visible text. Do not use tools or reasoning.",
+		Messages:  []llm.Message{{Role: llm.RoleUser, Content: transcript}},
+		MaxTokens: maxTokens,
+		Thinking:  config.ThinkingOff,
+	})
+	if err != nil {
+		return "", nil, "", fmt.Errorf("compaction request failed: %w", err)
+	}
+
+	var text strings.Builder
+	for ev := range evCh {
+		switch ev.Type {
+		case llm.EventTextDelta:
+			text.WriteString(ev.Text)
+		case llm.EventUsage:
+			usage = ev.Usage
+		case llm.EventDone:
+			stopReason = ev.StopReason
+		case llm.EventError:
+			return "", usage, stopReason, fmt.Errorf("compaction stream error: %w", ev.Err)
+		}
+	}
+	return strings.TrimSpace(text.String()), usage, stopReason, nil
+}
+
+func addCompactionUsage(total *llm.Usage, usage *llm.Usage) {
+	if usage == nil {
+		return
+	}
+	total.PromptTokens += usage.PromptTokens
+	total.CompletionTokens += usage.CompletionTokens
+	total.CacheReadTokens += usage.CacheReadTokens
+	total.CacheWriteTokens += usage.CacheWriteTokens
+	total.CostUSD += usage.CostUSD
+}
+
+func compactionOutputBudget(contextLimit, contextUsed, requested int) int {
+	if requested <= 0 {
+		return 0
+	}
+	if contextLimit <= 0 {
+		return requested
+	}
+	remaining := contextLimit - contextUsed - compactionContextReserve
+	if remaining < 1 {
+		remaining = 1
+	}
+	return min(requested, remaining)
 }
 
 // chooseCompactionSplit partitions messages into (toSummarize, tail) without ever leaving an
@@ -1421,7 +1496,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 
 	toolDefs := e.registry.Definitions()
 
-	for step := 0; step < e.opts.MaxStepsPerTurn; step++ {
+	for step := 0; e.opts.MaxStepsPerTurn == 0 || step < e.opts.MaxStepsPerTurn; step++ {
 		if ctx.Err() != nil {
 			e.emit(TurnFinishedEvent{TurnID: turnID, StopReason: "cancelled"})
 			return
@@ -1701,6 +1776,28 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 				e.refreshGitStatus(ctx)
 			}
 		}
+
+		// Tool output can cross the threshold after the provider's usage report.
+		// Check after the complete tool batch and before requesting the next LLM step.
+		e.mu.Lock()
+		used = e.contextUsed
+		limit = e.contextLimit
+		if limit == 0 {
+			limit = prov.Profile().EffectiveContextWindow()
+		}
+		totIn, totOut, totCR, totCW, totCost = e.totalInput, e.totalOutput, e.totalCacheRead, e.totalCacheWr, e.totalCostUSD
+		e.mu.Unlock()
+		e.emit(UsageUpdatedEvent{
+			TotalInputTokens:  totIn,
+			TotalOutputTokens: totOut,
+			TotalCacheRead:    totCR,
+			TotalCacheWrite:   totCW,
+			TotalCostUSD:      totCost,
+			ContextUsed:       used,
+			ContextLimit:      limit,
+			Estimated:         true,
+		})
+		e.maybeAutoCompact(ctx, used, limit)
 	}
 
 	e.refreshGitStatus(ctx)
@@ -1981,6 +2078,9 @@ func (e *Engine) appendToolResult(tc llm.ToolCall, target tools.ExecutionTarget,
 
 	e.mu.Lock()
 	e.messages = append(e.messages, toolMsg)
+	// Provider usage predates this tool result. Add its estimated tokens so the
+	// auto-compact threshold includes output produced during the current turn.
+	e.contextUsed += llm.EstimateTokens(toolMsg.Content)
 	store := e.store
 	e.mu.Unlock()
 
@@ -2111,77 +2211,67 @@ func (e *Engine) emit(ev Event) {
 }
 
 func replayRecords(records []session.Record) ([]llm.Message, []HistoryItem) {
-	// Start LLM message replay from the latest compaction boundary if one exists.
-	lastCompaction := -1
-	for i, r := range records {
-		if r.Type == session.TypeCompaction {
-			lastCompaction = i
-		}
-	}
-
 	var msgs []llm.Message
 	var items []HistoryItem
-
-	startIdx := 0
-	if lastCompaction >= 0 {
-		comp := records[lastCompaction]
-		msgs = append(msgs, llm.Message{
-			Role:    llm.RoleUser,
-			Content: "[Earlier conversation summary]\n" + comp.Summary,
-		})
-		items = append(items, HistoryItem{
-			Kind: "compaction",
-			Text: comp.Summary,
-		})
-		startIdx = lastCompaction + 1
+	// Display-item index at which each LLM message begins. An assistant message can
+	// produce separate thinking and text items, so this cannot be derived from len(items).
+	var msgItemStarts []int
+	appendMessage := func(msg llm.Message, display ...HistoryItem) {
+		msgItemStarts = append(msgItemStarts, len(items))
+		msgs = append(msgs, msg)
+		items = append(items, display...)
 	}
 
-	for _, r := range records[startIdx:] {
+	for _, r := range records {
 		switch r.Type {
 		case session.TypeMessage:
 			switch r.Role {
 			case string(llm.RoleUser):
-				msgs = append(msgs, llm.Message{Role: llm.RoleUser, Content: r.Content})
-				items = append(items, HistoryItem{Kind: "user", Text: r.Content})
+				appendMessage(
+					llm.Message{Role: llm.RoleUser, Content: r.Content},
+					HistoryItem{Kind: "user", Text: r.Content},
+				)
 			case string(llm.RoleAssistant):
 				var tcs []llm.ToolCall
 				for _, tc := range r.ToolCalls {
-					tcs = append(tcs, llm.ToolCall{
-						ID:        tc.ID,
-						Name:      tc.Name,
-						Arguments: tc.Arguments,
-					})
+					tcs = append(tcs, llm.ToolCall{ID: tc.ID, Name: tc.Name, Arguments: tc.Arguments})
 				}
-				msgs = append(msgs, llm.Message{
-					Role:      llm.RoleAssistant,
-					Content:   r.Content,
-					Thinking:  r.Thinking,
-					ToolCalls: tcs,
-				})
+				var display []HistoryItem
 				if r.Thinking != "" {
-					items = append(items, HistoryItem{Kind: "thinking", Text: r.Thinking})
+					display = append(display, HistoryItem{Kind: "thinking", Text: r.Thinking})
 				}
 				if r.Content != "" {
-					items = append(items, HistoryItem{Kind: "assistant", Text: r.Content})
+					display = append(display, HistoryItem{Kind: "assistant", Text: r.Content})
 				}
+				appendMessage(llm.Message{
+					Role: llm.RoleAssistant, Content: r.Content, Thinking: r.Thinking, ToolCalls: tcs,
+				}, display...)
 			}
 		case session.TypeToolResult:
-			msgs = append(msgs, llm.Message{
-				Role:       llm.RoleTool,
-				ToolCallID: r.CallID,
-				ToolName:   r.Name,
-				Content:    r.Content,
-				IsError:    r.IsError,
+			appendMessage(llm.Message{
+				Role: llm.RoleTool, ToolCallID: r.CallID, ToolName: r.Name, Content: r.Content, IsError: r.IsError,
+			}, HistoryItem{
+				Kind: "tool", ToolName: r.Name, Target: r.Target, Text: r.Content, IsError: r.IsError,
+				Duration: time.Duration(r.DurationMs) * time.Millisecond, Truncated: r.Truncated,
 			})
-			items = append(items, HistoryItem{
-				Kind:      "tool",
-				ToolName:  r.Name,
-				Target:    r.Target,
-				Text:      r.Content,
-				IsError:   r.IsError,
-				Duration:  time.Duration(r.DurationMs) * time.Millisecond,
-				Truncated: r.Truncated,
-			})
+		case session.TypeCompaction:
+			// Rebuild the same split used by the live engine. Compaction summarizes a
+			// prefix of LLM messages, which is not necessarily every preceding JSONL record.
+			toSummarize, tail := chooseCompactionSplit(msgs)
+			dropped := len(toSummarize)
+			itemStart := len(items)
+			if dropped < len(msgItemStarts) {
+				itemStart = msgItemStarts[dropped]
+			}
+			newStarts := make([]int, 1+len(tail))
+			for i := range tail {
+				newStarts[i+1] = 1 + msgItemStarts[dropped+i] - itemStart
+			}
+			msgs = append([]llm.Message{{
+				Role: llm.RoleUser, Content: "[Earlier conversation summary]\n" + r.Summary,
+			}}, tail...)
+			items = append([]HistoryItem{{Kind: "compaction", Text: r.Summary}}, items[itemStart:]...)
+			msgItemStarts = newStarts
 		}
 	}
 

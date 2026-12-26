@@ -1084,9 +1084,9 @@ func (a *App) computeSuggestions() []suggestion {
 		var out []suggestion
 		for _, pct := range config.AutoCompactPresets {
 			lbl := config.FormatAutoCompactPercent(pct)
-			desc := fmt.Sprintf("auto-compact after turn when context reaches ≥%d%%", pct)
+			desc := fmt.Sprintf("auto-compact at safe boundaries when context reaches ≥%d%%", pct)
 			if pct == 0 {
-				desc = "disable automatic post-turn compaction"
+				desc = "disable automatic compaction"
 			}
 			if argPrefix == "" || strings.HasPrefix(lbl, argPrefix) || strings.HasPrefix(strings.TrimSuffix(lbl, "%"), argPrefix) {
 				out = append(out, suggestion{
@@ -1851,7 +1851,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		if pct == 0 {
 			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Auto-compact disabled (saved to ~/.oval/settings.json)."})
 		} else {
-			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: fmt.Sprintf("Auto-compact set to %d%% — conversation will auto-compact after a turn reaches ≥%d%% context (saved to ~/.oval/settings.json).", pct, pct)})
+			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: fmt.Sprintf("Auto-compact set to %d%% — conversation will auto-compact at a safe boundary when context reaches ≥%d%% (saved to ~/.oval/settings.json).", pct, pct)})
 		}
 		return nil
 
@@ -2056,7 +2056,7 @@ func (a *App) refreshHelpContent() {
 			row("/sandbox [status|reset|stop]", "Inspect, recreate, or stop workspace microVM"),
 			row("/copy [code|all]", "Copy all assistant output since your last prompt (or last code block / transcript)"),
 			row("/stats", "Cumulative Session / Project / Sandbox / Global cost & tokens"),
-			row("/compact [N%|off]", "Compact now, or set post-turn auto-compact threshold (e.g. /compact 70%)"),
+			row("/compact [N%|off]", "Compact now, or set auto-compact threshold checked at turn/tool boundaries (e.g. /compact 70%)"),
 			row("/new  (or /clear)", "Start a fresh session (keeps sandbox)"),
 			row("/help", "Toggle this side guide"),
 			row("/quit", "Stop sandbox & exit ovalcode"),
@@ -3157,7 +3157,7 @@ func (a *App) applySettingRow(row, dir int, activate bool) tea.Cmd {
 		if next == 0 {
 			a.settingsMsg = "✓ Auto-compact turned off (saved to ~/.oval/settings.json)"
 		} else {
-			a.settingsMsg = fmt.Sprintf("✓ Auto-compact set to %d%% after turn (saved)", next)
+			a.settingsMsg = fmt.Sprintf("✓ Auto-compact set to %d%% at safe boundaries (saved)", next)
 		}
 
 	case 2: // Thinking side tile
@@ -3530,7 +3530,7 @@ func (a *App) renderSettingsPanel(width, height int) string {
 		{
 			label: "Auto-compact",
 			value: autoCompactVal,
-			desc:  "Auto-compact after turn at >= % context (←/→ or /compact 70%)",
+			desc:  "Auto-compact at safe boundaries at >= % context (←/→ or /compact 70%)",
 		},
 		{
 			label: "Thinking side tile",

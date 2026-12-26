@@ -38,15 +38,16 @@ const (
 	NetworkPolicyDenyAll  = "deny_all"
 	NetworkPolicyAllowAll = "allow_all"
 
-	DefaultKit            = "sbx/shell"
-	DefaultAgentName      = "default"
-	DefaultMaxOutputBytes = 32 * 1024
-	DefaultCmdTimeoutSec  = 120
-	DefaultDialTimeoutSec = 10
-	DefaultFirstTokenSec  = 180
-	DefaultStreamIdleSec  = 60
-	DefaultContextWindow  = 32768
-	DefaultMaxTokens      = 16384
+	DefaultKit             = "sbx/shell"
+	DefaultAgentName       = "default"
+	DefaultMaxOutputBytes  = 32 * 1024
+	DefaultCmdTimeoutSec   = 120
+	DefaultDialTimeoutSec  = 10
+	DefaultFirstTokenSec   = 180
+	DefaultStreamIdleSec   = 60
+	DefaultContextWindow   = 32768
+	DefaultMaxTokens       = 16384
+	DefaultMaxStepsPerTurn = 0 // unlimited; set tools.max_steps_per_turn to a positive value to cap a turn
 
 	MinAutoCompactPercent = 10
 	MaxAutoCompactPercent = 95
@@ -78,7 +79,7 @@ type Settings struct {
 // SessionConfig defines user preferences for JSONL session behavior.
 type SessionConfig struct {
 	AutoResume         bool `json:"auto_resume,omitempty"`
-	AutoCompactPercent int  `json:"auto_compact_percent,omitempty"` // 0 = off; 10..95 = auto-compact after turn when context >= %
+	AutoCompactPercent int  `json:"auto_compact_percent,omitempty"` // 0 = off; 10..95 = auto-compact at safe turn/tool boundaries when context >= %
 }
 
 // AutoCompactPresets lists the preset auto-compaction thresholds shown in /settings and popups (0 = off).
@@ -312,6 +313,7 @@ type ToolsConfig struct {
 	HostAllowlist                []string `json:"host_allowlist,omitempty"`
 	MaxOutputBytes               int      `json:"max_output_bytes,omitempty"`
 	DefaultCommandTimeoutSeconds int      `json:"default_command_timeout_seconds,omitempty"`
+	MaxStepsPerTurn              int      `json:"max_steps_per_turn"` // 0 = unlimited; positive = maximum LLM/tool steps per turn
 }
 
 // AgentsFile represents agents.json.
@@ -623,6 +625,9 @@ func (r *Resolved) Validate() error {
 	if pct := r.Settings.Sessions.AutoCompactPercent; pct != 0 && (pct < MinAutoCompactPercent || pct > MaxAutoCompactPercent) {
 		return fmt.Errorf("invalid sessions.auto_compact_percent %d (expected 0/off or %d..%d)", pct, MinAutoCompactPercent, MaxAutoCompactPercent)
 	}
+	if r.Settings.Tools.MaxStepsPerTurn < 0 {
+		return fmt.Errorf("invalid tools.max_steps_per_turn %d (expected 0 for unlimited or a positive integer)", r.Settings.Tools.MaxStepsPerTurn)
+	}
 	return nil
 }
 
@@ -890,6 +895,7 @@ func defaultSettings() Settings {
 			HostAllowlist:                []string{},
 			MaxOutputBytes:               DefaultMaxOutputBytes,
 			DefaultCommandTimeoutSeconds: DefaultCmdTimeoutSec,
+			MaxStepsPerTurn:              DefaultMaxStepsPerTurn,
 		},
 	}
 }
@@ -1004,6 +1010,9 @@ func mergeGlobalSettings(dst *Settings, src Settings) {
 	if src.Tools.DefaultCommandTimeoutSeconds > 0 {
 		dst.Tools.DefaultCommandTimeoutSeconds = src.Tools.DefaultCommandTimeoutSeconds
 	}
+	if src.Tools.MaxStepsPerTurn != 0 {
+		dst.Tools.MaxStepsPerTurn = src.Tools.MaxStepsPerTurn
+	}
 	if src.Sessions.AutoResume {
 		dst.Sessions.AutoResume = true
 	}
@@ -1035,6 +1044,9 @@ func mergeRepoSettings(dst *Settings, repo Settings) (warnings []string) {
 	}
 	if len(repo.Tools.HostAllowlist) > 0 {
 		warnings = append(warnings, "ignored repo .oval/settings.json \"tools.host_allowlist\" (security: host tool allowlist is global-only)")
+	}
+	if repo.Tools.MaxStepsPerTurn != 0 {
+		warnings = append(warnings, "ignored repo .oval/settings.json \"tools.max_steps_per_turn\" (security: turn limits are global-only)")
 	}
 
 	// Approval policy may only become stricter, never weaker.

@@ -74,7 +74,8 @@ func TestLoadLayeredAndTrustBoundaries(t *testing.T) {
     }
   },
   "tools": {
-    "host_allowlist": ["bash"]
+    "host_allowlist": ["bash"],
+    "max_steps_per_turn": 1
   }
 }`
 	if err := os.WriteFile(filepath.Join(repoOval, "settings.json"), []byte(repoSettings), 0o644); err != nil {
@@ -136,6 +137,9 @@ func TestLoadLayeredAndTrustBoundaries(t *testing.T) {
 	}
 	if len(cfg.Settings.Tools.HostAllowlist) != 0 {
 		t.Errorf("HostAllowlist escalated by repo: %v", cfg.Settings.Tools.HostAllowlist)
+	}
+	if cfg.Settings.Tools.MaxStepsPerTurn != 0 {
+		t.Errorf("repo changed global-only MaxStepsPerTurn to %d", cfg.Settings.Tools.MaxStepsPerTurn)
 	}
 	if cfg.Settings.Sandbox.CPUs != 4 || cfg.Settings.Sandbox.MemoryMiB != 4096 {
 		t.Errorf("Resource caps bypassed: cpus=%d mem=%d", cfg.Settings.Sandbox.CPUs, cfg.Settings.Sandbox.MemoryMiB)
@@ -371,6 +375,41 @@ func TestAPIKeyResolutionAndEnvVarDetection(t *testing.T) {
 	}
 	if strings.Contains(string(raw), `"timeouts": {}`) {
 		t.Error("expected omitzero to omit empty timeouts objects in settings.json")
+	}
+}
+
+func TestMaxStepsPerTurnSettings(t *testing.T) {
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+	s := StarterSettings()
+	if s.Tools.MaxStepsPerTurn != 0 {
+		t.Fatalf("default MaxStepsPerTurn = %d, want unlimited (0)", s.Tools.MaxStepsPerTurn)
+	}
+	s.Tools.MaxStepsPerTurn = 64
+	if _, err := SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(globalDir, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"max_steps_per_turn": 64`) {
+		t.Fatalf("max_steps_per_turn missing from saved settings: %s", raw)
+	}
+	loaded, err := Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Settings.Tools.MaxStepsPerTurn != 64 {
+		t.Fatalf("loaded MaxStepsPerTurn = %d, want 64", loaded.Settings.Tools.MaxStepsPerTurn)
+	}
+
+	s.Tools.MaxStepsPerTurn = -1
+	if _, err := SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(globalDir, ws); err == nil {
+		t.Fatal("expected negative max_steps_per_turn to fail validation")
 	}
 }
 

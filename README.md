@@ -123,7 +123,7 @@ Typing **`/`** opens a live predictive command popup directly above the composer
 | `/stats` | View cumulative **This Session**, **This Project / Sandbox**, **All Projects (Global)**, and **By Model** token, cache %, and `$` cost totals. |
 | `/sandbox [status\|reset\|stop]` | Inspect, recreate, or stop the workspace microVM. |
 | `/copy [code\|all]` | Copy all assistant output since your last prompt (`code` = last fenced code block, `all` = full session transcript). Dragging with the mouse inside Chat, Thinking, Tools, or Help also auto-copies on release. |
-| `/compact [N%\|off]` | Summarize older turns now, or set an automatic post-turn compaction threshold (e.g. `/compact 70%`, `/compact off`). |
+| `/compact [N%\|off]` | Summarize older turns now, or set an automatic compaction threshold checked at turn and tool-batch boundaries (e.g. `/compact 70%`, `/compact off`). |
 | `/new` (or `/clear`) | Start a fresh JSONL session while keeping the sandbox running. |
 | `/help` | Toggle the right-side tabbed guide (**Commands**, **Keys**, **Status**, **Stats**). |
 | `/quit` | Stop (or delete if ephemeral) the sandbox and exit. |

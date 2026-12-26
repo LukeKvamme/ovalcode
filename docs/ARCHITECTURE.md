@@ -77,7 +77,7 @@ This document explains how `ovalcode` is structured, how data and control flow t
 
 ### 2.2 Agent Turn Loop (`core.Engine.runTurn`)
 1. Appends user message to in-memory `messages` and flushes a `message` line to JSONL.
-2. Loops up to `MaxStepsPerTurn` (default `32`):
+2. Loops until the model finishes, cancellation, or the optional global `tools.max_steps_per_turn` cap (default `0` = unlimited):
    - Builds effective system prompt: base prompt (`<repo>/.oval/SYSTEM_PROMPT.md` override > `~/.oval/SYSTEM_PROMPT.md` global > active agent `SystemPrompt` > built-in; named custom personas keep their `agents.json` prompt) + auto-detected `<repo>/AGENTS.md` + optional legacy `<repo>/.oval/INSTRUCTIONS.md` + runtime environment block (workspace path, mode, sandbox boundary).
    - Calls `provider.Stream(ctx, ChatRequest{Model, SystemPrompt, Messages, Tools, MaxTokens, Thinking})`.
    - Streams `ThinkingDeltaEvent` and `TextDeltaEvent` immediately to the frontend while accumulating `ToolCall`s and `Usage`.
@@ -86,7 +86,8 @@ This document explains how `ovalcode` is structured, how data and control flow t
    - Otherwise executes each `ToolCall` sequentially through `tools.Registry.Execute`:
      - Evaluates `ApprovalPolicy` hook (`auto` in MVP; `tiered`/`strict` ready via `ApprovalRequestedEvent` + `RespondApproval`).
      - Streams `ToolOutputChunkEvent` live from `sandbox.Cmd` stdout/stderr callbacks.
-     - Appends `RoleTool` message to in-memory history and `tool_result` record to JSONL.
+     - Appends `RoleTool` message to in-memory history and `tool_result` record to JSONL, including its estimated tokens in current context usage.
+     - After the complete tool batch, checks `sessions.auto_compact_percent` before the next LLM request. Compaction summarizes complete message groups so no orphaned tool result remains.
      - Repeats the LLM step so the model inspects tool outputs and continues.
 
 ---

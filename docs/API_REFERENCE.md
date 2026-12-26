@@ -31,6 +31,7 @@ Complete reference for:
 - `LooksLikeEnvVar(s string) bool` — matches `^[A-Z][A-Z0-9_]*$` (len 2..64).
 - `NormalizeThinkingLevel(raw string) (string, error)` — normalizes aliases (`""`/`"default"` → `"auto"`, `"none"`/`"disabled"`/`"0"` → `"off"`, `"minimal"` → `"low"`, `"med"` → `"medium"`, `"xhigh"` → `"max"`).
 - `ParseAutoCompactPercent(raw string) (int, error)` / `FormatAutoCompactPercent(pct int) string` — parses `"off"`/`"0"` or `"10%".."95%"` (`MinAutoCompactPercent..MaxAutoCompactPercent`) into `sessions.auto_compact_percent`.
+- `ToolsConfig.MaxStepsPerTurn` (`tools.max_steps_per_turn`) — global-only LLM/tool-step cap per turn. `0` (default) is unlimited; a positive integer stops the turn with `max_steps`. Negative values are rejected, and repo settings cannot override it.
 - `MaskSecret(s string) string` — safe masked display (`abcd…wxyz` or `••••`).
 
 **Key Methods on `ModelProfile`**:
@@ -277,7 +278,8 @@ type Tool interface {
   "tools": {
     "host_allowlist": [],
     "max_output_bytes": 32768,
-    "default_command_timeout_seconds": 120
+    "default_command_timeout_seconds": 120,
+    "max_steps_per_turn": 0
   },
   "sessions": { "auto_resume": false, "auto_compact_percent": 70 },
   "ui": { "show_thinking": true, "show_tools": true }
