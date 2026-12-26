@@ -136,7 +136,7 @@ Typing **`/`** opens a live predictive command popup directly above the composer
 - **`F2`** (or click a side tile) — cycle keyboard scroll focus (`Chat ↔ Thinking ↔ Tools`); **`Alt+↑`/`↓`/`PgUp`/`PgDn`** scrolls the active side tile without leaving the composer
 - **`Tab` / `Shift+Tab`** — autocomplete slash commands or switch tabs in `/help`
 - **`Esc`** — close active right-side drawer, exit tile scroll focus, or dismiss autocomplete popup
-- **`Ctrl+C`** — cancel active turn/tool execution (press twice while idle to quit)
+- **`Ctrl+C`** — cancel active turn/tool execution or manual compaction (press twice while idle to quit)
 
 ---
 

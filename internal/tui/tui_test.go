@@ -22,38 +22,41 @@ import (
 )
 
 type stubEngine struct {
-	cfg                *config.Resolved
-	events             chan core.Event
-	sent               []string
-	switched           string
-	selectedProfile    string
-	selectedModel      string
-	catalog            *core.ModelCatalog
-	sessions           []session.Summary
-	switchedSession    string
-	savedDefaultModel  int
-	savedDefaultThink  int
-	savedDefaultBoth   int
-	savedUITheme       string
-	thinking           string
-	reloadedPrompts    int
-	canceled           bool
-	approvalID         string
-	approvalDecision   core.ApprovalDecision
-	gitStatus          *git.StatusReport
-	gitBranches        []git.Branch
-	gitWorktrees       []git.Worktree
-	gitDiffOut         string
-	gitCommitDraft     string
-	gitCommittedMsg    string
-	gitPushed          string
-	gitCreatedWT       string
-	gitSwitchedBranch  string
-	gitCreatedBranch   string
-	gitDeletedBranch   string
-	gitDeletedForce    bool
-	gitMergedBranch    string
-	switchedWorkspace  string
+	cfg               *config.Resolved
+	events            chan core.Event
+	sent              []string
+	switched          string
+	selectedProfile   string
+	selectedModel     string
+	catalog           *core.ModelCatalog
+	sessions          []session.Summary
+	switchedSession   string
+	savedDefaultModel int
+	savedDefaultThink int
+	savedDefaultBoth  int
+	savedUITheme      string
+	thinking          string
+	reloadedPrompts   int
+	canceled          bool
+	compactStarted    chan context.Context
+	compactRelease    chan struct{}
+	compactErr        error
+	approvalID        string
+	approvalDecision  core.ApprovalDecision
+	gitStatus         *git.StatusReport
+	gitBranches       []git.Branch
+	gitWorktrees      []git.Worktree
+	gitDiffOut        string
+	gitCommitDraft    string
+	gitCommittedMsg   string
+	gitPushed         string
+	gitCreatedWT      string
+	gitSwitchedBranch string
+	gitCreatedBranch  string
+	gitDeletedBranch  string
+	gitDeletedForce   bool
+	gitMergedBranch   string
+	switchedWorkspace string
 }
 
 func (s *stubEngine) Events() <-chan core.Event  { return s.events }
@@ -76,9 +79,18 @@ func (s *stubEngine) DiscoverAllModels(context.Context) (*core.ModelCatalog, err
 	}
 	return &core.ModelCatalog{}, nil
 }
-func (s *stubEngine) SaveDefaultModel() (string, error)    { s.savedDefaultModel++; return "/tmp/settings.json", nil }
-func (s *stubEngine) SaveDefaultThinking() (string, error) { s.savedDefaultThink++; return "/tmp/settings.json", nil }
-func (s *stubEngine) SaveDefaults() (string, error)        { s.savedDefaultBoth++; return "/tmp/settings.json", nil }
+func (s *stubEngine) SaveDefaultModel() (string, error) {
+	s.savedDefaultModel++
+	return "/tmp/settings.json", nil
+}
+func (s *stubEngine) SaveDefaultThinking() (string, error) {
+	s.savedDefaultThink++
+	return "/tmp/settings.json", nil
+}
+func (s *stubEngine) SaveDefaults() (string, error) {
+	s.savedDefaultBoth++
+	return "/tmp/settings.json", nil
+}
 func (s *stubEngine) SetAutoResume(enabled bool) error {
 	s.cfg.Settings.Sessions.AutoResume = enabled
 	return nil
@@ -128,9 +140,21 @@ func (s *stubEngine) SwitchAgent(string) error { return nil }
 func (s *stubEngine) ListModels(context.Context) ([]string, []llm.ModelInfo, error) {
 	return s.cfg.ModelNames(), nil, nil
 }
-func (s *stubEngine) CompactHistory(context.Context) error { return nil }
-func (s *stubEngine) ResetSandbox(context.Context) error   { return nil }
-func (s *stubEngine) StopSandbox(context.Context) error    { return nil }
+func (s *stubEngine) CompactHistory(ctx context.Context) error {
+	if s.compactStarted != nil {
+		s.compactStarted <- ctx
+	}
+	if s.compactRelease != nil {
+		select {
+		case <-s.compactRelease:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return s.compactErr
+}
+func (s *stubEngine) ResetSandbox(context.Context) error { return nil }
+func (s *stubEngine) StopSandbox(context.Context) error  { return nil }
 func (s *stubEngine) SandboxStatus(context.Context) (core.SandboxStatusEvent, error) {
 	return core.SandboxStatusEvent{State: "running", DisplayName: "ovalcode-test", NetworkMode: "deny_all"}, nil
 }
@@ -190,8 +214,10 @@ func (s *stubEngine) GitGenerateCommitMessage(context.Context) (string, error) {
 	}
 	return "feat: drafted message", nil
 }
-func (s *stubEngine) GitFetch(context.Context, string) (string, error)  { return "Fetched origin", nil }
-func (s *stubEngine) GitPullFF(context.Context, string) (string, error) { return "Already up to date.", nil }
+func (s *stubEngine) GitFetch(context.Context, string) (string, error) { return "Fetched origin", nil }
+func (s *stubEngine) GitPullFF(context.Context, string) (string, error) {
+	return "Already up to date.", nil
+}
 func (s *stubEngine) GitPushPreview(context.Context, string, string) (*git.PushPlan, error) {
 	return &git.PushPlan{
 		Remote:      "origin",
@@ -1256,5 +1282,68 @@ func TestTUIGitBranchesTabAndPerCallApprovalBanner(t *testing.T) {
 	app = m.(*App)
 	if eng.approvalID != "merge-1" || eng.approvalDecision != core.ApprovalApprove {
 		t.Fatalf("expected `y` to approve merge-1 once, got id=%q dec=%v", eng.approvalID, eng.approvalDecision)
+	}
+}
+
+func TestManualCompactionHasNoTotalDeadlineAndCancels(t *testing.T) {
+	cfg, err := config.Load(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &stubEngine{
+		cfg:            cfg,
+		events:         make(chan core.Event, 4),
+		compactStarted: make(chan context.Context, 1),
+		compactRelease: make(chan struct{}),
+	}
+	app := NewApp(eng)
+	cmd := app.handleSlashCommand("/compact")
+	if cmd == nil {
+		t.Fatal("expected /compact to start an asynchronous command")
+	}
+	if !app.compactActive || app.compactCancel == nil {
+		t.Fatal("expected compaction activity and cancellation state")
+	}
+
+	resultCh := make(chan tea.Msg, 1)
+	go func() { resultCh <- cmd() }()
+
+	var compactCtx context.Context
+	select {
+	case compactCtx = <-eng.compactStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("compaction did not start")
+	}
+	if deadline, ok := compactCtx.Deadline(); ok {
+		t.Fatalf("manual compaction has a total deadline %s; local prefill must use provider timeouts", deadline)
+	}
+
+	model, _ := app.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	app = model.(*App)
+	select {
+	case <-compactCtx.Done():
+		if compactCtx.Err() != context.Canceled {
+			t.Fatalf("compaction context error = %v, want context.Canceled", compactCtx.Err())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Ctrl+C did not cancel manual compaction")
+	}
+
+	select {
+	case msg := <-resultCh:
+		result, ok := msg.(slashResultMsg)
+		if !ok {
+			t.Fatalf("compaction result has type %T, want slashResultMsg", msg)
+		}
+		if result.err == nil {
+			t.Fatal("expected canceled compaction to return an error")
+		}
+		model, _ = app.Update(result)
+		app = model.(*App)
+	case <-time.After(2 * time.Second):
+		t.Fatal("compaction command did not return after cancellation")
+	}
+	if app.compactActive || app.compactCancel != nil {
+		t.Fatal("compaction state was not cleared after its result")
 	}
 }

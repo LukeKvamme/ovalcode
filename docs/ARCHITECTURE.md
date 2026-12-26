@@ -120,6 +120,7 @@ This document explains how `ovalcode` is structured, how data and control flow t
 
 ### ADR-07: Local-LLM-First Streaming & Effort Normalization
 - **Decision**: Implement 3 first-class dialects (`openai_compat`, `anthropic`, `ollama`) over custom streaming HTTP clients with short `DialContext` timeout (10s), long `ResponseHeaderTimeout` (180s for slow local prefill), no total `http.Client.Timeout`, and a per-line stream idle watchdog (`scanLinesWithIdleTimeout`, default 60s). Normalize thinking/effort (`auto`, `off`, `low`, `medium`, `high`, `max`) across all 3 dialects, auto-retrying HTTP 400 errors on local servers that reject `stream_options` or `reasoning_effort`. Treat unset `context_window` as provider-managed (`0`) and lazily discover `context_length` from `/models` on cloud gateways like OpenRouter.
+- **Compaction timeouts**: Manual `/compact` uses a cancellable context with no total deadline. Local prompt prefill is bounded by the provider's dial and first-token timeouts, then by the stream-idle watchdog; `Ctrl+C` cancels the request explicitly.
 - **Reasoning**: Standard HTTP timeouts and rigid OpenAI-only request fields routinely break `llama-server`, `oMLX`, `vLLM`, and `Ollama`. Ollama also silently truncates context to 2K–4K unless `options.num_ctx` is explicitly sent.
 
 ### ADR-08: Tiled TUI UX, Anti-Flicker Design, & Flat `/settings`

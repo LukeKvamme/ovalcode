@@ -95,8 +95,9 @@ type coreEventMsg struct {
 }
 
 type slashResultMsg struct {
-	output string
-	err    error
+	output     string
+	err        error
+	compaction bool
 }
 
 type modelCatalogMsg struct {
@@ -183,18 +184,18 @@ type App struct {
 	spin       spinner.Model
 
 	// Live telemetry mirrored from core events.
-	workspace     string
-	mode          sandbox.Mode
-	branch        string
-	upstream      string
-	ahead         int
-	behind        int
-	isWorktree    bool
-	dirtyTree     bool
-	modelProfile  string
-	modelName     string
-	thinkingLevel string
-	agentName     string
+	workspace       string
+	mode            sandbox.Mode
+	branch          string
+	upstream        string
+	ahead           int
+	behind          int
+	isWorktree      bool
+	dirtyTree       bool
+	modelProfile    string
+	modelName       string
+	thinkingLevel   string
+	agentName       string
 	sandboxStatus   string
 	networkMode     string
 	contextUsed     int
@@ -210,6 +211,8 @@ type App struct {
 	usageEst        bool
 
 	turnActive       bool
+	compactCancel    context.CancelFunc
+	compactActive    bool
 	expandTools      bool
 	followBottom     bool
 	followThinking   bool
@@ -431,6 +434,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, waitForCoreEvent(a.eng.Events())
 
 	case slashResultMsg:
+		if m.compaction {
+			a.compactActive = false
+			a.compactCancel = nil
+		}
 		if m.err != nil {
 			a.entries = append(a.entries, viewEntry{kind: entryError, text: m.err.Error()})
 		} else if m.output != "" {
@@ -721,6 +728,12 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if a.turnActive {
 				a.eng.CancelTurn()
 				a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Cancelling active turn..."})
+				a.refreshViewport()
+				return a, nil
+			}
+			if a.compactActive && a.compactCancel != nil {
+				a.compactCancel()
+				a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Cancelling compaction..."})
 				a.refreshViewport()
 				return a, nil
 			}
@@ -1018,9 +1031,9 @@ func (a *App) computeSuggestions() []suggestion {
 
 	// /show-thinking and /show-tools -> show on / off toggles
 	for _, item := range []struct {
-		prefix string
-		active bool
-		onDesc string
+		prefix  string
+		active  bool
+		onDesc  string
 		offDesc string
 	}{
 		{"/show-thinking", a.showThinkingTile, "stream live reasoning in right-side tile", "hide right-side thinking tile"},
@@ -1816,14 +1829,20 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 
 	case "/compact":
 		if arg == "" {
-			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Compacting conversation history..."})
+			if a.turnActive || a.compactActive {
+				a.entries = append(a.entries, viewEntry{kind: entryError, text: "A turn or compaction is already in progress."})
+				return nil
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			a.compactCancel = cancel
+			a.compactActive = true
+			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Compacting conversation history... (Ctrl+C to cancel)"})
 			return func() tea.Msg {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 				defer cancel()
 				if err := a.eng.CompactHistory(ctx); err != nil {
-					return slashResultMsg{err: err}
+					return slashResultMsg{err: err, compaction: true}
 				}
-				return slashResultMsg{}
+				return slashResultMsg{compaction: true}
 			}
 		}
 		sub := strings.ToLower(strings.TrimSpace(arg))
@@ -1978,6 +1997,8 @@ func (a *App) renderFooter() string {
 	state := "Idle"
 	if a.turnActive {
 		state = a.spin.View() + " Working"
+	} else if a.compactActive {
+		state = a.spin.View() + " Compacting"
 	}
 	segs = append(segs, state)
 
@@ -2074,7 +2095,7 @@ func (a *App) refreshHelpContent() {
 			row("Up / Down", "Input history, option picker, or focused tile scroll"),
 			row("Tab / Shift+Tab", "Switch Help tabs or fill option"),
 			row("Esc", "Close Help/Picker, exit tile scroll, or close popup"),
-			row("Ctrl+C", "Cancel active turn (twice when idle quits)"),
+			row("Ctrl+C", "Cancel active turn or compaction (twice when idle quits)"),
 		}, "\n")
 	case 2: // Status
 		sessID, sessPath, msgCount := a.eng.SessionInfo()
