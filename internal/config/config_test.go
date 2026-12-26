@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +31,7 @@ func TestLoadLayeredAndTrustBoundaries(t *testing.T) {
   },
   "sandbox": {
     "mode": "direct",
+    "kit": "global/go",
     "cpus": 4,
     "memory_mib": 4096,
     "network": {
@@ -109,9 +111,6 @@ func TestLoadLayeredAndTrustBoundaries(t *testing.T) {
 	if cfg.Settings.DefaultAgent != "gamedev" {
 		t.Errorf("DefaultAgent = %q, want gamedev", cfg.Settings.DefaultAgent)
 	}
-	if cfg.Settings.Sandbox.Kit != "custom/godot" {
-		t.Errorf("Sandbox.Kit = %q, want custom/godot", cfg.Settings.Sandbox.Kit)
-	}
 	if cfg.ProjectInstructions != "Always run go test." {
 		t.Errorf("ProjectInstructions = %q", cfg.ProjectInstructions)
 	}
@@ -128,6 +127,12 @@ func TestLoadLayeredAndTrustBoundaries(t *testing.T) {
 	}
 	if cfg.Settings.Sandbox.SocketPath != "" {
 		t.Errorf("SocketPath leaked from repo: %q", cfg.Settings.Sandbox.SocketPath)
+	}
+	if cfg.Settings.Sandbox.Kit != "global/go" {
+		t.Errorf("Sandbox.Kit = %q, want global/go; repo kit must be ignored", cfg.Settings.Sandbox.Kit)
+	}
+	if !strings.Contains(strings.Join(cfg.Warnings, "\n"), `"sandbox.kit"`) {
+		t.Errorf("expected warning for ignored repo sandbox.kit, got %v", cfg.Warnings)
 	}
 	if cfg.Settings.Sandbox.Network.DefaultPolicy != NetworkPolicyDenyAll {
 		t.Errorf("Network policy changed by repo: %q", cfg.Settings.Sandbox.Network.DefaultPolicy)
@@ -146,6 +151,31 @@ func TestLoadLayeredAndTrustBoundaries(t *testing.T) {
 	}
 	if len(cfg.Warnings) < 5 {
 		t.Errorf("expected security warnings for ignored repo fields, got %d: %v", len(cfg.Warnings), cfg.Warnings)
+	}
+}
+
+func TestSandboxKitGlobalOnlyTrustBoundary(t *testing.T) {
+	globalDir := t.TempDir()
+	workspaceDir := t.TempDir()
+	repoOval := filepath.Join(workspaceDir, ".oval")
+	if err := os.MkdirAll(repoOval, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoSettings := `{"sandbox":{"kit":"/tmp/repo-controlled-kit"}}`
+	if err := os.WriteFile(filepath.Join(repoOval, "settings.json"), []byte(repoSettings), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(globalDir, workspaceDir)
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	if cfg.Settings.Sandbox.Kit != DefaultKit {
+		t.Errorf("Sandbox.Kit = %q, want default %q", cfg.Settings.Sandbox.Kit, DefaultKit)
+	}
+	warnings := strings.Join(cfg.Warnings, "\n")
+	if !strings.Contains(warnings, `"sandbox.kit"`) || !strings.Contains(warnings, "security: kit selection") {
+		t.Errorf("expected global-only sandbox.kit warning, got %v", cfg.Warnings)
 	}
 }
 
@@ -194,6 +224,19 @@ func TestInitProject(t *testing.T) {
 	}
 	if len(created) != 3 {
 		t.Fatalf("expected 3 created project files, got %v", created)
+	}
+	rawSettings, err := os.ReadFile(filepath.Join(ws, ".oval", "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var projectSettings struct {
+		Sandbox map[string]json.RawMessage `json:"sandbox"`
+	}
+	if err := json.Unmarshal(rawSettings, &projectSettings); err != nil {
+		t.Fatalf("decode starter project settings: %v", err)
+	}
+	if _, exists := projectSettings.Sandbox["kit"]; exists {
+		t.Errorf("starter project settings must not select a kit: %s", rawSettings)
 	}
 
 	cfg, err := Load(globalDir, ws)

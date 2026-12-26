@@ -6,7 +6,7 @@ Read this file first before making changes. Deeper engineering docs live in `doc
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System design, data flows, Architectural Decision Records (ADRs), and live `sbx` quirks.
 - [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) — Complete Go package APIs, external wire protocols (Docker SBX, OpenAI-compat/OpenRouter, Anthropic, Ollama), config/JSONL schemas, and tool schemas.
 - [`docs/GIT_DESIGN.md`](docs/GIT_DESIGN.md) — Local vs. remote Git security model, host SSH agent bridging, `~/.oval/worktrees/<repo>/<branch>`, bundle-synced Clone Mode microVMs, per-agent `approved_tools`, and `/git` TUI drawer.
-- [`docs/SANDBOX_KITS.md`](docs/SANDBOX_KITS.md) — Pre-baked local sandbox kits (`oval-base`, `oval-go`, `oval-godot` 4.8 headless), build-time smoke tests, Direct Mode vs. export templates, and scoped registry egress.
+- [`docs/SANDBOX_KITS.md`](docs/SANDBOX_KITS.md) — Trusted global-only kit selection, opt-in toolchain profiles, verified CLI-create/SDK-attach feasibility, build-time smoke tests, and scoped egress.
 - [`docs/WEB_TOOLS.md`](docs/WEB_TOOLS.md) — Host-mediated `web_search` (LAN SearXNG + Tavily) and SSRF-protected `web_fetch` while keeping microVMs `deny-all`.
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — Step-by-step engineering blueprints for Phase 2 (Git, Clone Mode, Worktrees, Kits, Web Tools) and Phase 3 (headless CLI, web/WS daemon, in-VM worker, MCP).
 
@@ -57,7 +57,7 @@ Do **not** violate these invariants when adding features or refactoring:
    - High-impact host lifecycle operations (such as `git_branch_merge`, protected-branch `git_push`, and future Phase 2B Clone Mode merges) MUST NEVER be blanket auto-approved via `[a] Allow for session` or `approved_tools`: they enforce `PerCallOnly` (`PerCallApprovalTool`) or stay strictly human-initiated in the TUI (e.g. force-delete `git branch -D`).
 4. **Global vs. Repo `.oval/` Trust Boundary**:
    - `<repo>/.oval/settings.json` is treated as **untrusted input**.
-   - `internal/config.mergeRepoSettings` MUST ignore repo-defined `models`, `sandbox.network`, `sandbox.socket_path`, `tools.host_allowlist`, and MUST NEVER allow a repo to weaken `approval_policy` or exceed global `cpus`/`memory_mib` caps.
+   - `internal/config.mergeRepoSettings` MUST ignore repo-defined `models`, `sandbox.kit`, `sandbox.network`, `sandbox.socket_path`, `tools.host_allowlist`, and MUST NEVER allow a repo to weaken `approval_policy` or exceed global `cpus`/`memory_mib` caps. Kit selection and any associated source build require explicit trusted global configuration and user initiation.
 5. **Local-LLM Resilience**:
    - Never attach a short total `http.Client.Timeout` to streaming LLM requests (local prompt prefill can take 60–180s before first token). Use `DialContext` timeout + `ResponseHeaderTimeout` + per-chunk `scanLinesWithIdleTimeout`.
    - Unknown tool names or malformed tool JSON arguments must return `tools.Result{IsError: true}` back to the model so local models can self-correct rather than aborting the turn.

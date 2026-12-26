@@ -781,7 +781,6 @@ func InitProject(workspaceDir string) (created []string, err error) {
 			"default_agent": DefaultAgentName,
 			"sandbox": map[string]any{
 				"mode": SandboxModeDirect,
-				"kit":  DefaultKit,
 			},
 		}
 		if err := writeJSONFile(settingsPath, projectSettings, 0o644); err != nil {
@@ -1039,6 +1038,9 @@ func mergeRepoSettings(dst *Settings, repo Settings) (warnings []string) {
 	if repo.Sandbox.SocketPath != "" {
 		warnings = append(warnings, "ignored repo .oval/settings.json \"sandbox.socket_path\" (security: daemon socket is global-only)")
 	}
+	if repo.Sandbox.Kit != "" {
+		warnings = append(warnings, "ignored repo .oval/settings.json \"sandbox.kit\" (security: kit selection and any associated build must be explicitly configured in global ~/.oval/settings.json)")
+	}
 	if repo.Sandbox.Network.DefaultPolicy != "" || len(repo.Sandbox.Network.AllowHosts) > 0 {
 		warnings = append(warnings, "ignored repo .oval/settings.json \"sandbox.network\" (security: network egress policy is global-only)")
 	}
@@ -1078,9 +1080,6 @@ func mergeRepoSettings(dst *Settings, repo Settings) (warnings []string) {
 	}
 	if repo.Sandbox.Lifecycle != "" {
 		dst.Sandbox.Lifecycle = repo.Sandbox.Lifecycle
-	}
-	if repo.Sandbox.Kit != "" {
-		dst.Sandbox.Kit = repo.Sandbox.Kit
 	}
 	// Resource requests are bounded by global caps when global caps are set.
 	if repo.Sandbox.CPUs > 0 {
