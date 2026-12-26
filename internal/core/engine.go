@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -57,28 +58,28 @@ type Engine struct {
 	events   chan Event
 	closeEvt sync.Once
 
-	mu            sync.Mutex
-	started       bool
-	shuttingDown  bool
-	sbx           sandbox.Instance
-	sbxMode       sandbox.Mode
-	ephemeral     bool
-	store          *session.Store
-	provider       llm.Provider
-	activeModel    string
-	activeThinking string
-	activeAgent    string
-	gitInfo        *git.RepoInfo
-	messages       []llm.Message
-	contextUsed    int
-	contextLimit   int // discovered or configured context window for the active model
-	totalInput     int
-	totalOutput    int
-	totalCacheRead int
-	totalCacheWr   int
-	totalCostUSD   float64
-	modelCtxCache  map[string]int // "profile:model" -> discovered context window
-	turnSeq        int
+	mu              sync.Mutex
+	started         bool
+	shuttingDown    bool
+	sbx             sandbox.Instance
+	sbxMode         sandbox.Mode
+	ephemeral       bool
+	store           *session.Store
+	provider        llm.Provider
+	activeModel     string
+	activeThinking  string
+	activeAgent     string
+	gitInfo         *git.RepoInfo
+	messages        []llm.Message
+	contextUsed     int
+	contextLimit    int // discovered or configured context window for the active model
+	totalInput      int
+	totalOutput     int
+	totalCacheRead  int
+	totalCacheWr    int
+	totalCostUSD    float64
+	modelCtxCache   map[string]int // "profile:model" -> discovered context window
+	turnSeq         int
 	turnActive      bool
 	cancelTurn      context.CancelFunc
 	turnDone        chan struct{}
@@ -159,18 +160,18 @@ func NewEngine(opts Options) (*Engine, error) {
 	}
 
 	return &Engine{
-		opts:           opts,
-		cfg:            opts.Config,
-		sbxProv:        opts.SandboxProvider,
-		llmFactory:     factory,
-		registry:       reg,
-		events:         make(chan Event, 256),
-		sbxMode:        mode,
-		ephemeral:      ephemeral,
-		provider:       provider,
-		activeModel:    modelProfileName,
-		activeThinking: thinkingLevel,
-		activeAgent:    agentName,
+		opts:            opts,
+		cfg:             opts.Config,
+		sbxProv:         opts.SandboxProvider,
+		llmFactory:      factory,
+		registry:        reg,
+		events:          make(chan Event, 256),
+		sbxMode:         mode,
+		ephemeral:       ephemeral,
+		provider:        provider,
+		activeModel:     modelProfileName,
+		activeThinking:  thinkingLevel,
+		activeAgent:     agentName,
 		contextLimit:    profile.EffectiveContextWindow(),
 		modelCtxCache:   make(map[string]int),
 		approvals:       make(map[string]chan ApprovalDecision),
@@ -221,11 +222,8 @@ func (e *Engine) Start(ctx context.Context) error {
 		return fmt.Errorf("start workspace sandbox: %w", err)
 	}
 
-	netSum, _ := inst.NetworkPolicy(ctx)
-	netMode := netSum.Mode
-	if netMode == "" {
-		netMode = e.cfg.Settings.Sandbox.Network.DefaultPolicy
-	}
+	netSum, netErr := inst.NetworkPolicy(ctx)
+	netMode := sandbox.ResolveNetworkMode(netSum, netErr, e.cfg.Settings.Sandbox.Network.DefaultPolicy)
 
 	var (
 		store         *session.Store
@@ -1220,7 +1218,8 @@ func (e *Engine) ResetSandbox(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("reset sandbox: %w", err)
 	}
-	netSum, _ := inst.NetworkPolicy(ctx)
+	netSum, netErr := inst.NetworkPolicy(ctx)
+	netMode := sandbox.ResolveNetworkMode(netSum, netErr, e.cfg.Settings.Sandbox.Network.DefaultPolicy)
 
 	e.mu.Lock()
 	e.sbx = inst
@@ -1240,7 +1239,7 @@ func (e *Engine) ResetSandbox(ctx context.Context) error {
 		State:       inst.Status(),
 		SandboxID:   inst.ID(),
 		DisplayName: inst.DisplayName(),
-		NetworkMode: netSum.Mode,
+		NetworkMode: netMode,
 		Message:     "Sandbox recreated cleanly.",
 	})
 	return nil
@@ -1274,16 +1273,17 @@ func (e *Engine) StopSandbox(ctx context.Context) error {
 func (e *Engine) SandboxStatus(ctx context.Context) (SandboxStatusEvent, error) {
 	e.mu.Lock()
 	inst := e.sbx
+	configuredNet := e.cfg.Settings.Sandbox.Network.DefaultPolicy
 	e.mu.Unlock()
 	if inst == nil {
 		return SandboxStatusEvent{}, ErrNotStarted
 	}
-	netSum, _ := inst.NetworkPolicy(ctx)
+	netSum, netErr := inst.NetworkPolicy(ctx)
 	return SandboxStatusEvent{
 		State:       inst.Status(),
 		SandboxID:   inst.ID(),
 		DisplayName: inst.DisplayName(),
-		NetworkMode: netSum.Mode,
+		NetworkMode: sandbox.ResolveNetworkMode(netSum, netErr, configuredNet),
 	}, nil
 }
 
@@ -2167,6 +2167,10 @@ func (e *Engine) buildSystemPromptLocked() string {
 }
 
 func (e *Engine) sandboxSpec() sandbox.Spec {
+	stateDir := ""
+	if strings.TrimSpace(e.cfg.GlobalDir) != "" {
+		stateDir = filepath.Join(e.cfg.GlobalDir, "sandboxes")
+	}
 	return sandbox.Spec{
 		WorkspaceDir: e.cfg.WorkspaceDir,
 		Mode:         e.sbxMode,
@@ -2177,6 +2181,7 @@ func (e *Engine) sandboxSpec() sandbox.Spec {
 			DefaultPolicy: e.cfg.Settings.Sandbox.Network.DefaultPolicy,
 			AllowHosts:    e.cfg.Settings.Sandbox.Network.AllowHosts,
 		},
+		StateDir: stateDir,
 	}
 }
 

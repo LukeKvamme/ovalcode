@@ -2,9 +2,12 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	dockersbx "github.com/docker/sandbox-sdk/go"
 )
 
 func TestDisplayNameDeterminismAndBounds(t *testing.T) {
@@ -104,4 +107,62 @@ func TestMockProviderLifecycleAndStreamingExec(t *testing.T) {
 	if err != nil || p.CreateCount != 2 || p.ResetCount != 1 {
 		t.Fatalf("Reset failed: create=%d reset=%d err=%v", p.CreateCount, p.ResetCount, err)
 	}
+}
+
+func TestNetworkSummaryFromSDKAndResolveNetworkMode(t *testing.T) {
+	t.Run("unsupported inspection returns unverified empty summary and configured fallback", func(t *testing.T) {
+		unsupportedErr := errors.New("sandbox: not supported by this deployment: networkpolicy.get")
+		sum, err := networkSummaryFromSDK(dockersbx.NetworkPolicy{}, unsupportedErr)
+		if !errors.Is(err, unsupportedErr) {
+			t.Fatalf("err = %v, want %v", err, unsupportedErr)
+		}
+		if sum.Verified || sum.Mode != "" {
+			t.Fatalf("sum = %+v, want unverified empty summary", sum)
+		}
+		got := ResolveNetworkMode(sum, err, "deny_all")
+		if got != "deny_all (configured; unverified)" {
+			t.Fatalf("ResolveNetworkMode = %q, want %q", got, "deny_all (configured; unverified)")
+		}
+	})
+
+	t.Run("empty configured default preserves deny_all safe default", func(t *testing.T) {
+		got := ResolveNetworkMode(NetworkSummary{}, errors.New("boom"), "")
+		if got != "deny_all (configured; unverified)" {
+			t.Fatalf("ResolveNetworkMode = %q, want %q", got, "deny_all (configured; unverified)")
+		}
+	})
+
+	t.Run("verified effective policy reports observed mode directly", func(t *testing.T) {
+		pol := dockersbx.NetworkPolicy{
+			Effective: dockersbx.NetworkPolicyEffective{
+				Mode:          dockersbx.NetworkPolicyEffectiveMode("deny_all"),
+				AllowNetworks: []dockersbx.NetworkPolicyRule{{}},
+				DenyNetworks:  []dockersbx.NetworkPolicyRule{{}},
+			},
+		}
+		sum, err := networkSummaryFromSDK(pol, nil)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !sum.Verified || sum.Mode != "deny_all" || sum.AllowCount != 1 || sum.DenyCount != 1 {
+			t.Fatalf("sum = %+v", sum)
+		}
+		if got := ResolveNetworkMode(sum, nil, "allow_all"); got != "deny_all" {
+			t.Fatalf("ResolveNetworkMode = %q, want observed %q", got, "deny_all")
+		}
+	})
+
+	t.Run("verified empty effective mode reports unspecified", func(t *testing.T) {
+		pol := dockersbx.NetworkPolicy{}
+		sum, err := networkSummaryFromSDK(pol, nil)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !sum.Verified || sum.Mode != "unspecified" {
+			t.Fatalf("sum = %+v", sum)
+		}
+		if got := ResolveNetworkMode(sum, nil, "deny_all"); got != "unspecified" {
+			t.Fatalf("ResolveNetworkMode = %q, want %q", got, "unspecified")
+		}
+	})
 }

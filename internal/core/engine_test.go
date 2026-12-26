@@ -1554,3 +1554,84 @@ done:
 		t.Fatalf("expected clear mid-thinking output_truncated WarningEvent, got %+v", truncWarn)
 	}
 }
+
+func TestEngineNetworkTelemetryDistinguishesUnverifiedConfiguredPolicy(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {
+			Dialect:       config.DialectOpenAICompat,
+			BaseURL:       "http://localhost:9999/v1",
+			Model:         "test-llm",
+			ContextWindow: 32000,
+		},
+	}
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prov := sandbox.NewMockProvider()
+	prov.NetworkPolicyErr = fmt.Errorf("sandbox: not supported by this deployment: networkpolicy.get")
+
+	eng, err := NewEngine(Options{
+		Config:          cfg,
+		SandboxProvider: prov,
+		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
+			return &scriptedProvider{profile: cfg.Settings.Models["test-model"]}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(ctx) }()
+
+	ev := <-eng.Events()
+	ready, ok := ev.(SessionReadyEvent)
+	if !ok {
+		t.Fatalf("first event = %T, want SessionReadyEvent", ev)
+	}
+	const wantMode = "deny_all (configured; unverified)"
+	if ready.NetworkMode != wantMode {
+		t.Fatalf("SessionReadyEvent.NetworkMode = %q, want %q", ready.NetworkMode, wantMode)
+	}
+
+	st, err := eng.SandboxStatus(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.NetworkMode != wantMode {
+		t.Fatalf("SandboxStatus.NetworkMode = %q, want %q", st.NetworkMode, wantMode)
+	}
+
+	if err := eng.ResetSandbox(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var resetStatus *SandboxStatusEvent
+	for {
+		select {
+		case e := <-eng.Events():
+			if se, ok := e.(SandboxStatusEvent); ok && se.State == "running" {
+				cp := se
+				resetStatus = &cp
+			}
+		default:
+			goto checked
+		}
+	}
+checked:
+	if resetStatus == nil || resetStatus.NetworkMode != wantMode {
+		t.Fatalf("ResetSandbox SandboxStatusEvent = %+v, want NetworkMode %q", resetStatus, wantMode)
+	}
+}

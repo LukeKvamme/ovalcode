@@ -87,6 +87,10 @@ func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
 	}
 
 	// Ensure the new workspace sandbox BEFORE tearing down the current one so any failure leaves state intact.
+	newStateDir := ""
+	if strings.TrimSpace(newCfg.GlobalDir) != "" {
+		newStateDir = filepath.Join(newCfg.GlobalDir, "sandboxes")
+	}
 	newSpec := sandbox.Spec{
 		WorkspaceDir: newCfg.WorkspaceDir,
 		Mode:         sbxMode,
@@ -97,16 +101,14 @@ func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
 			DefaultPolicy: newCfg.Settings.Sandbox.Network.DefaultPolicy,
 			AllowHosts:    newCfg.Settings.Sandbox.Network.AllowHosts,
 		},
+		StateDir: newStateDir,
 	}
 	newInst, err := e.sbxProv.Ensure(ctx, newSpec)
 	if err != nil {
 		return fmt.Errorf("ensure sandbox for %s: %w", absTarget, err)
 	}
-	netSum, _ := newInst.NetworkPolicy(ctx)
-	netMode := netSum.Mode
-	if netMode == "" {
-		netMode = newCfg.Settings.Sandbox.Network.DefaultPolicy
-	}
+	netSum, netErr := newInst.NetworkPolicy(ctx)
+	netMode := sandbox.ResolveNetworkMode(netSum, netErr, newCfg.Settings.Sandbox.Network.DefaultPolicy)
 
 	// Open latest session for target workspace if auto_resume is enabled, else start fresh.
 	var (

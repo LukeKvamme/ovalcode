@@ -117,9 +117,12 @@ type WorkspaceStrategy interface {
 }
 ```
 
-**Implementations**:
-- `NewSDKProvider(socketPath string) (*SDKProvider, error)` — real Docker Sandboxes Go SDK client (`NewLocalClient`, optional `WithLocalSocketPath`).
+**Implementations & Provisioning Helpers**:
+- `NewSDKProvider(socketPath string) (*SDKProvider, error)` — real Docker Sandboxes Go SDK client (`NewLocalClient`, optional `WithLocalSocketPath`). Supports `SetStateDir(dir)` for host-owned provisioning manifests and `SetApprovedKitRoot(root)` for trusted local kit source confinement.
 - `NewMockProvider() *MockProvider` — deterministic in-process local-exec sandbox for unit/integration tests.
+- `ResolveNetworkMode(sum NetworkSummary, inspectErr error, configuredDefault string) string` — distinguishes observed daemon network policy (`sum.Verified == true`) from configured-but-unverified fallback (`"<mode> (configured; unverified)"`, defaulting to `deny_all`).
+- `CanonicalizeIdentity(spec Spec)` / `ProvisioningIdentity.Fingerprint()` / `CompareManifest(...)` / `ManifestStore` — canonical SHA-256 provisioning identity stored in host-owned `~/.oval/sandboxes/<display-name>.json` (mode `0600`). On mismatch or missing legacy manifest, `Ensure` returns `*ProvisioningMismatchError` (`errors.Is(err, ErrProvisioningMismatch)`) without modifying or deleting the existing sandbox.
+- `ValidateFeatureSources(...)` / `HashFeatureDir(...)` / `ReconcileScopedNetworkPolicy(...)` / `RevokeScopedNetworkRules(...)` — trusted hybrid CLI creation (`sbx create ... --kit ...`) + SDK attach + marker verification + exact-ID scoped network policy reconciliation. Gated behind explicit `Spec.AllowHybridCreate`.
 - `InspectHostEnv() HostEnvStatus` — probes `sbx` on `PATH`, `sbx policy ls`, Linux `/dev/kvm` existence & RW access, `/etc/group` `kvm` membership (`getent group kvm`), and live `sandboxd` process `Groups:` via `/proc/<pid>/status`.
 - `DisplayName(absWorkspace string, mode Mode) string` — deterministic `ovalcode-<slug>-<mode>-<8hex>` (≤ 63 ASCII chars).
 
@@ -216,7 +219,9 @@ type Tool interface {
 - **Observed Local v0.57.0 `GET /v0/features` Capabilities**:
   - Served: `sandbox.{create,get,list,start,stop,delete,renew_timeout}`, `process.{exec,get,get_output,interact,list,signal,start}`, `file.{export,get_content,import,replace_content}`, `port.*`, `secret.*`, `kit.resolve`, `operation.{get,get_events}`, `policy.*` (`authority: "delegated"`).
   - `sandbox.create.inputs`: `["storage.host_path", "bindings.credentials", "bindings.volumes"]` (`policy_ids` and `labels` are NOT accepted locally in v0.57.0).
-  - `networkpolicy.get`: `served: false` locally.
+  - `networkpolicy.get`: `served: false` locally; `Sandbox.NetworkPolicy(ctx)` returns `sandbox: not supported by this deployment: networkpolicy.get` in the tested configuration.
+  - Local network rules are managed with sandbox-scoped `sbx policy allow/rm network --sandbox NAME ...`; there is no `sbx policy attach` subcommand. `sbx policy ls` supports `--json` and `--wide` for structured/rule-ID inspection. Host-verified scoped rules include exact `scope`/`applies_to` of `sandbox:NAME`, `resource_type: network`, `decision`, `resources`, `status`, `actions`, and a removable rule `id`; cleanup must revalidate scope before using that ID.
+  - `SDKInstance.NetworkPolicy` returns `NetworkSummary{Verified: false}` with the inspection error when `networkpolicy.get` is unserved; callers use `sandbox.ResolveNetworkMode` to display `<configured> (configured; unverified)` rather than presenting configured policy as observed runtime enforcement.
 
 ### 2.2 OpenAI-Compatible / OpenRouter (`internal/llm/openai_compat.go`)
 - **Chat**: `POST <base_url>/chat/completions` with `stream: true`, `stream_options: {"include_usage": true}`, optional `reasoning_effort` (`none`/`low`/`medium`/`high`, or `xhigh` for `max` on `openrouter.ai`). Automatic HTTP 400 fallback retries stripping `stream_options` and/or `reasoning_effort` for older local servers.
@@ -244,6 +249,9 @@ type Tool interface {
 ## 3. On-Disk File Schemas
 
 ### 3.1 `~/.oval/settings.json` (mode `0600`)
+
+`sandbox.kit` is trusted global-only configuration. Repo-local `<workspace>/.oval/settings.json` values for `sandbox.kit` are ignored with a `config_trust` warning; `oval init --project` does not write a repo kit value. Kit source builds require separate explicit user initiation.
+
 ```json
 {
   "default_model": "openrouter",
