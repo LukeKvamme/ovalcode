@@ -1,14 +1,14 @@
 # OS-Native Sandboxing (`ovalcode`)
 
-`ovalcode` isolates agent file and shell tools (`bash`, `read_file`, `write_file`, `edit_file`, `list_files`, `grep`) using lightweight, zero-daemon **OS-native sandboxes** with an explicit opt-in `--no-sandbox` fallback:
+`ovalcode` isolates agent file and shell tools (`bash`, `read_file`, `write_file`, `edit_file`, `list_files`, `grep`) using lightweight, zero-daemon **OS-native process sandboxes** (kernel namespaces on Linux/WSL2 and Seatbelt MAC profiles on macOS — **not** hardware-virtualized microVMs), with an explicit opt-in `--no-sandbox` fallback:
 
 | Platform | Default Backend (`backend: "auto"`) | Mechanism | Startup |
 |---|---|---|---|
-| **Linux / WSL2** | `bwrap` (Bubblewrap) | Unprivileged mount, PID, IPC, UTS, and network namespaces | ~5 ms |
-| **macOS** | `seatbelt` (`sandbox-exec`) | Kernel MAC Seatbelt (SBPL) deny-by-default profile | ~5 ms |
+| **Linux / WSL2** | `bwrap` (Bubblewrap) | Unprivileged Linux mount, PID, IPC, UTS, and network namespaces | ~5 ms |
+| **macOS** | `seatbelt` (`/usr/bin/sandbox-exec`) | macOS kernel MAC Seatbelt (SBPL) deny-by-default profile | ~5 ms |
 | **Any OS (opt-in)** | `none` (`--no-sandbox`) | Direct host execution (clearly flagged `⚠ UNSANDBOXED`) | 0 ms |
 
-No background daemon, no container runtime, no disk images, and zero leftover state on exit.
+No background daemon, no hypervisor/VM disk images, no container runtime, and zero leftover state on exit.
 
 ---
 
@@ -64,7 +64,6 @@ Configure in **trusted global `~/.oval/settings.json`**:
 {
   "sandbox": {
     "backend": "auto",
-    "mode": "direct",
     "ro_paths": ["/opt/godot", "~/my-custom-sdk"],
     "network": {
       "default_policy": "deny_all"

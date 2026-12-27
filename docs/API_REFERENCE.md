@@ -213,13 +213,13 @@ type Tool interface {
   - Telemetry: `usage.prompt_tokens`, `usage.completion_tokens`, `usage.prompt_tokens_details.cached_tokens`, `usage.cost` (OpenRouter USD), `timings.prompt_per_second` & `timings.predicted_per_second` (llama.cpp), plus host-measured `TTFT` and fallback `GenRate`.
 - **Model Discovery**: `GET <base_url>/models` parsing `data[].{id, owned_by, context_length, top_provider.context_length}`.
 
-### 2.3 Anthropic Messages (`internal/llm/anthropic.go`)
+### 2.2 Anthropic Messages (`internal/llm/anthropic.go`)
 - **Chat**: `POST <base_url>/v1/messages` (handles `base_url` with or without `/v1`), headers `x-api-key`, `anthropic-version: 2023-06-01`, `stream: true`.
 - **Message Conversion**: Consecutive `RoleTool` messages are grouped into a single `user` message containing multiple `tool_result` blocks (strictly required by Anthropic).
 - **Thinking**: `low` → 2048, `medium` → 8192, `high` → 16384, `max` → 32768 `budget_tokens` (`type: "enabled"`), auto-bumping `max_tokens` to `budget_tokens + 4096`; `off` → `type: "disabled"`.
 - **Cache Normalization**: `PromptTokens = input_tokens + cache_read_input_tokens + cache_creation_input_tokens` so `CacheReadTokens / PromptTokens` is consistent (0–100%) with OpenAI/OpenRouter.
 
-### 2.4 Ollama Native (`internal/llm/ollama.go`)
+### 2.3 Ollama Native (`internal/llm/ollama.go`)
 - **Chat**: `POST <base_url>/api/chat` (NDJSON streaming), sending `options.num_ctx`, `options.num_predict`, `keep_alive`, and `think` (`false` for `off`, `"low"`/`"medium"`/`"high"`/`"max"` for levels, omitted for `auto`).
 - **Telemetry**: Computes exact `PromptEvalRate = prompt_eval_count / (prompt_eval_duration / 1e9)` and `GenRate = eval_count / (eval_duration / 1e9)` from Ollama's nanosecond counters, plus host-measured `TTFT`.
 - **Model Discovery**: `GET <base_url>/api/tags` parsing `models[].name`.
@@ -256,7 +256,6 @@ type Tool interface {
   },
   "sandbox": {
     "backend": "auto",
-    "mode": "direct",
     "ro_paths": [],
     "network": { "default_policy": "deny_all" }
   },
@@ -273,7 +272,7 @@ type Tool interface {
 
 ### 3.2 `~/.oval/sessions/<workspace-key>/<session-id>.jsonl`
 One JSON object per line (`v: 1`, `ts`: RFC3339 UTC, `type`: one of):
-- `session_meta`: `session_id`, `workspace`, `mode`, `model`, `agent`, `sandbox_name`
+- `session_meta`: `session_id`, `workspace`, `model`, `agent`, `sandbox_name`
 - `message`: `role` (`"user"` | `"assistant"`), `model` (e.g. `"openrouter/meta/muse-ember-1.1"`), `content`, `thinking`, `tool_calls[]`, `usage` (`prompt_tokens`, `completion_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `ttft_ms`, `gen_tps`, `prompt_tps`, `estimated`)
 - `tool_result`: `call_id`, `name`, `target`, `duration_ms`, `exit_code`, `is_error`, `truncated`, `content`
 - `compaction`: `dropped_until_line`, `summary`
@@ -291,8 +290,8 @@ All 6 built-ins have `Target() == TargetSandbox`. File tools validate paths via 
 |---|---|---|---|
 | `bash` | `false` | **`command`**, `workdir`, `timeout_seconds` | `sh -c <command>` with live `OnStdout`/`OnStderr` streaming |
 | `read_file` | `true` | **`path`**, `offset` (1-indexed), `limit` (default 500) | `cat -- "$1"`, binary NUL check, 1-indexed line numbering in Go |
-| `write_file` | `false` | **`path`**, **`content`** | `mkdir -p -- "$(dirname -- "$1")" && cat > "$1"` via `Cmd.Stdin` |
-| `edit_file` | `false` | **`path`**, **`old_text`**, **`new_text`** | Read via `cat`, verify unique exact match in Go, write via `Cmd.Stdin` |
+| `write_file` | `false` | **`path`**, **`content`** | `mkdir -p -- "$(dirname -- "$1")" && cat > "$1"` via `ExecRequest.Stdin` |
+| `edit_file` | `false` | **`path`**, **`old_text`**, **`new_text`** | Read via `cat`, verify unique exact match in Go, write via `ExecRequest.Stdin` |
 | `list_files` | `true` | `path`, `max_depth` (default 3), `limit` (default 200) | `find` pruning `.git` & `node_modules` (GNU `-printf` with POSIX fallback) |
 | `grep` | `true` | **`pattern`**, `path`, `glob`, `ignore_case`, `limit` (default 100) | Prefers `rg`, automatic fallback to `grep -rnE --exclude-dir=.git` |
 
