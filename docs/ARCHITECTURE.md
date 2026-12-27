@@ -69,13 +69,29 @@ This document explains how `ovalcode` is structured, how data and control flow t
 5. **Engine Start**:
    - Inspects host Git repo (`git.Inspect`) for branch & dirty-tree telemetry.
    - Runs `sbxProv.Preflight(ctx)` (auto-starting `sbx daemon start` if `sbx` is on `PATH` and stopped; verifying KVM group on live `sandboxd`, `sbx policy ls`, and `/v0/features`).
-   - Calls `sbxProv.Ensure` (or `Reset` if `--reset-sandbox`) to attach/start or create the deterministic workspace microVM, then detects the exact in-VM mount path via `detectWorkspaceDir`.
+   - Calls `sbxProv.Ensure` (or `Reset` if `--reset-sandbox`) to attach/start or create the deterministic workspace microVM, then detects the exact in-VM mount path via `detectWorkspaceDir`. HTTP 504, HTTP 500 internal, and deadline starts become typed `StartTimeoutError`s; the CLI prints retry, daemon-restart, and target-reset guidance.
    - Opens existing JSONL store (replaying messages from last `compaction` boundary + summing cumulative `ReplayTotals`) or creates a new `.jsonl` file with `session_meta`.
    - Emits `SessionReadyEvent` (plus `UsageUpdatedEvent` if resumed totals > 0, plus `WarningEvent` if Direct Mode opens a dirty Git repo).
    - If `contextLimit == 0` (provider-managed cloud model like OpenRouter), spawns a background goroutine `resolveActiveContextWindow` to fetch `/models` metadata and emit `ContextLimit` seamlessly.
-6. **Frontend Run**: `tui.Run(engine)` pumps `engine.Events()` into Bubble Tea messages; on exit (or SIGINT/SIGTERM), `engine.Shutdown` cancels any active turn, stops (or deletes if `--ephemeral`) the microVM, closes the JSONL store, and closes the event channel.
+6. **Frontend Run**: `tui.Run(engine)` pumps `engine.Events()` into Bubble Tea messages. `/quit`, `/exit`, and confirmed double-`Ctrl+C` request a read-only repo `ExitPlan` before quitting; deferred `engine.Shutdown` cancels active work, performs approved repo cleanup, closes the JSONL store, and closes the event channel. Signals without an approved plan use the conservative current-only fallback when sharing is possible.
 
-### 2.2 Agent Turn Loop (`core.Engine.runTurn`)
+### 2.2 Workspace Switch & SBX Start Recovery
+1. `core.Engine.SwitchWorkspace` ensures the target microVM before tearing down the current workspace, so an ordinary failure leaves the current session intact.
+2. A 504 means the start outcome is unknown: `sandboxd` may still finish in the background. `StartTimeoutError` preserves that context and a bounded, known-marker hint from `daemon.log` for the frontend.
+3. The TUI recovery popup delegates an explicit `SandboxRecoveryAction` to `SwitchWorkspaceRecover`:
+   - **Poll/retry** calls `EnsureWithRetry`, which observes live status first and never implicitly deletes a failed persistent VM.
+   - **Restart daemon** calls the human-only host `RestartDaemon` primitive, retries the target, and attempts to restore the previous workspace after any target switch or session-creation failure.
+   - **Reset target** calls `Reset` only for the target spec. Direct Mode host files remain on the host; only in-VM state is recreated.
+4. `/sbx restart-daemon` (alias `/sandbox`) exposes the same host restart behind confirmation. These lifecycle methods stay on `core.Engine` / `sandbox.Provider` and are never registered as agent-callable tools.
+
+### 2.3 Repo-Wide Exit Cleanup
+1. `Engine.PlanExit` reads `sbx --no-input ls --format json` through `sandbox.Provider.List`; it does not parse the human table or mutate workloads.
+2. Canonical path matching covers the main checkout, linked worktrees, and ovalcode's managed worktree root. Only active `ovalcode-` descriptors are eligible; unrelated SBXs and nested independent Git repos are excluded.
+3. With no other ovalcode process detected, the frontend approves the plan and exits immediately. A possible shared process (including an unverifiable process check) opens a target prompt; inventory failure requires explicit current-only approval. Exit request sequence numbers prevent stale plans from quitting after cancellation.
+4. `Engine.Shutdown` revalidates the inventory against approved IDs/names, skips newly discovered unapproved targets, stops additional targets by ID, applies the current workspace's persist/ephemeral lifecycle, aggregates errors, and closes session/event resources. Discovered additional targets are stopped rather than deleted because inventory lacks their lifecycle metadata.
+5. Custom socket paths refuse CLI inventory rather than risking a different daemon; cleanup then falls back to the known active instance with a warning.
+
+### 2.4 Agent Turn Loop (`core.Engine.runTurn`)
 1. Appends user message to in-memory `messages` and flushes a `message` line to JSONL.
 2. Loops up to `MaxStepsPerTurn` (default `32`):
    - Builds effective system prompt: base prompt (`<repo>/.oval/SYSTEM_PROMPT.md` override > `~/.oval/SYSTEM_PROMPT.md` global > active agent `SystemPrompt` > built-in; named custom personas keep their `agents.json` prompt) + auto-detected `<repo>/AGENTS.md` + optional legacy `<repo>/.oval/INSTRUCTIONS.md` + runtime environment block (workspace path, mode, sandbox boundary).

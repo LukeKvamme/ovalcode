@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	dockersbx "github.com/docker/sandbox-sdk/go"
 	"github.com/LukeKvamme/ovalcode/internal/config"
+	dockersbx "github.com/docker/sandbox-sdk/go"
 )
 
 // SDKProvider implements Provider using the official Docker Sandboxes Go SDK.
@@ -275,16 +275,15 @@ func (p *SDKProvider) Preflight(ctx context.Context) (*PreflightReport, error) {
 
 // Ensure finds and starts an existing persistent sandbox for spec, or creates a new one.
 func (p *SDKProvider) Ensure(ctx context.Context, spec Spec) (Instance, error) {
-	absDir, err := filepath.Abs(spec.WorkspaceDir)
+	return p.ensure(ctx, spec, true)
+}
+
+// ensure retains the original Ensure behavior when deleteFailed is true.
+// Recovery uses false so observing a failed workload never deletes it implicitly.
+func (p *SDKProvider) ensure(ctx context.Context, spec Spec, deleteFailed bool) (Instance, error) {
+	spec, err := normalizeSpec(spec)
 	if err != nil {
-		return nil, fmt.Errorf("resolve workspace path: %w", err)
-	}
-	spec.WorkspaceDir = absDir
-	if spec.Mode == "" {
-		spec.Mode = ModeDirect
-	}
-	if spec.DisplayName == "" {
-		spec.DisplayName = DisplayName(absDir, spec.Mode)
+		return nil, err
 	}
 
 	strategy, err := StrategyFor(spec.Mode)
@@ -296,24 +295,17 @@ func (p *SDKProvider) Ensure(ctx context.Context, spec Spec) (Instance, error) {
 	existing, err := p.client.Sandboxes.GetByDisplayName(ctx, spec.DisplayName)
 	if err == nil {
 		if existing.Status() == dockersbx.SandboxStatusFailed {
+			if !deleteFailed {
+				return nil, failedStartError(spec)
+			}
 			_ = existing.Delete(ctx)
 		} else {
 			if existing.Status() != dockersbx.SandboxStatusRunning {
 				if err := existing.Start(ctx); err != nil {
-					return nil, fmt.Errorf("start existing sandbox %q: %w", spec.DisplayName, err)
+					return nil, newStartTimeoutError(spec, fmt.Errorf("start existing sandbox %q: %w", spec.DisplayName, err))
 				}
 			}
-			workDir := absDir
-			if spec.Mode == ModeClone {
-				workDir = "/workspace"
-			}
-			inst := &SDKInstance{
-				box:     existing,
-				mode:    spec.Mode,
-				workDir: workDir,
-			}
-			inst.workDir = detectWorkspaceDir(ctx, inst, workDir)
-			return inst, nil
+			return p.instanceForExisting(ctx, existing, spec), nil
 		}
 	} else if !errors.Is(err, dockersbx.ErrNotFound) {
 		return nil, fmt.Errorf("lookup sandbox %q: %w", spec.DisplayName, err)
@@ -392,16 +384,9 @@ func detectWorkspaceDir(ctx context.Context, inst *SDKInstance, expected string)
 
 // Reset deletes any existing sandbox for spec and recreates a clean instance.
 func (p *SDKProvider) Reset(ctx context.Context, spec Spec) (Instance, error) {
-	absDir, err := filepath.Abs(spec.WorkspaceDir)
+	spec, err := normalizeSpec(spec)
 	if err != nil {
-		return nil, fmt.Errorf("resolve workspace path: %w", err)
-	}
-	spec.WorkspaceDir = absDir
-	if spec.Mode == "" {
-		spec.Mode = ModeDirect
-	}
-	if spec.DisplayName == "" {
-		spec.DisplayName = DisplayName(absDir, spec.Mode)
+		return nil, err
 	}
 
 	if existing, err := p.client.Sandboxes.GetByDisplayName(ctx, spec.DisplayName); err == nil {

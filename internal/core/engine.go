@@ -54,33 +54,35 @@ type Engine struct {
 	events   chan Event
 	closeEvt sync.Once
 
-	mu            sync.Mutex
-	started       bool
-	shuttingDown  bool
-	sbx           sandbox.Instance
-	sbxMode       sandbox.Mode
-	ephemeral     bool
-	store          *session.Store
-	provider       llm.Provider
-	activeModel    string
-	activeThinking string
-	activeAgent    string
-	gitInfo        *git.RepoInfo
-	messages       []llm.Message
-	contextUsed    int
-	contextLimit   int // discovered or configured context window for the active model
-	totalInput     int
-	totalOutput    int
-	totalCacheRead int
-	totalCacheWr   int
-	totalCostUSD   float64
-	modelCtxCache  map[string]int // "profile:model" -> discovered context window
-	turnSeq        int
+	mu              sync.Mutex
+	started         bool
+	shuttingDown    bool
+	sbx             sandbox.Instance
+	sbxMode         sandbox.Mode
+	ephemeral       bool
+	store           *session.Store
+	provider        llm.Provider
+	activeModel     string
+	activeThinking  string
+	activeAgent     string
+	gitInfo         *git.RepoInfo
+	messages        []llm.Message
+	contextUsed     int
+	contextLimit    int // discovered or configured context window for the active model
+	totalInput      int
+	totalOutput     int
+	totalCacheRead  int
+	totalCacheWr    int
+	totalCostUSD    float64
+	modelCtxCache   map[string]int // "profile:model" -> discovered context window
+	turnSeq         int
 	turnActive      bool
 	cancelTurn      context.CancelFunc
 	turnDone        chan struct{}
 	approvals       map[string]chan ApprovalDecision
 	sessionApproved map[string]bool
+	approvedExit    *ExitPlan
+	processCheck    func(context.Context, repoScope) (bool, error)
 }
 
 // NewEngine constructs an Engine from Options. Call Start(ctx) before sending messages.
@@ -153,18 +155,18 @@ func NewEngine(opts Options) (*Engine, error) {
 	}
 
 	return &Engine{
-		opts:           opts,
-		cfg:            opts.Config,
-		sbxProv:        opts.SandboxProvider,
-		llmFactory:     factory,
-		registry:       reg,
-		events:         make(chan Event, 256),
-		sbxMode:        mode,
-		ephemeral:      ephemeral,
-		provider:       provider,
-		activeModel:    modelProfileName,
-		activeThinking: thinkingLevel,
-		activeAgent:    agentName,
+		opts:            opts,
+		cfg:             opts.Config,
+		sbxProv:         opts.SandboxProvider,
+		llmFactory:      factory,
+		registry:        reg,
+		events:          make(chan Event, 256),
+		sbxMode:         mode,
+		ephemeral:       ephemeral,
+		provider:        provider,
+		activeModel:     modelProfileName,
+		activeThinking:  thinkingLevel,
+		activeAgent:     agentName,
 		contextLimit:    profile.EffectiveContextWindow(),
 		modelCtxCache:   make(map[string]int),
 		approvals:       make(map[string]chan ApprovalDecision),
@@ -1171,6 +1173,63 @@ func (e *Engine) ResetSandbox(ctx context.Context) error {
 	return nil
 }
 
+// RestartSandboxDaemon restarts the host's local sbx daemon and re-ensures the
+// active workspace sandbox. It is intentionally a human-only Engine method,
+// never an agent-callable tool. Daemon restart stops all local sandboxes.
+func (e *Engine) RestartSandboxDaemon(ctx context.Context) error {
+	e.mu.Lock()
+	if !e.started {
+		e.mu.Unlock()
+		return ErrNotStarted
+	}
+	if e.turnActive {
+		e.mu.Unlock()
+		return ErrTurnInProgress
+	}
+	spec := e.sandboxSpecLocked()
+	e.mu.Unlock()
+
+	e.emit(SandboxStatusEvent{State: "restarting", Message: "Restarting sbx daemon (all local sandboxes will stop)..."})
+	if err := e.sbxProv.RestartDaemon(ctx); err != nil {
+		return fmt.Errorf("restart sbx daemon: %w", err)
+	}
+	if _, err := e.reensureActiveSandbox(ctx, spec); err != nil {
+		return fmt.Errorf("sbx daemon restarted, but the active workspace sandbox could not be restored: %w", err)
+	}
+	return nil
+}
+
+// reensureActiveSandbox replaces the active instance after a host daemon
+// restart and records the new identity in the existing JSONL session.
+func (e *Engine) reensureActiveSandbox(ctx context.Context, spec sandbox.Spec) (sandbox.Instance, error) {
+	inst, err := e.sbxProv.EnsureWithRetry(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	netSum, _ := inst.NetworkPolicy(ctx)
+
+	e.mu.Lock()
+	e.sbx = inst
+	store := e.store
+	e.mu.Unlock()
+	if store != nil {
+		_ = store.Append(session.Record{
+			Type:        session.TypeSandboxEvent,
+			SandboxName: inst.DisplayName(),
+			State:       inst.Status(),
+			Detail:      "sbx daemon restart recovery",
+		})
+	}
+	e.emit(SandboxStatusEvent{
+		State:       inst.Status(),
+		SandboxID:   inst.ID(),
+		DisplayName: inst.DisplayName(),
+		NetworkMode: netSum.Mode,
+		Message:     "Workspace sandbox restored after sbx daemon restart.",
+	})
+	return inst, nil
+}
+
 // StopSandbox stops the running sandbox microVM without deleting it.
 func (e *Engine) StopSandbox(ctx context.Context) error {
 	e.mu.Lock()
@@ -1342,55 +1401,10 @@ func (e *Engine) GlobalStats() (*session.StatsReport, error) {
 	return session.ComputeGlobalStats(e.cfg.GlobalDir)
 }
 
-// Shutdown cancels active work, stops or deletes the sandbox according to lifecycle mode,
-// closes the session store, and closes the event stream.
+// Shutdown cancels active work, cleans up approved repo sandboxes, closes the
+// session store, and closes the event stream.
 func (e *Engine) Shutdown(ctx context.Context) error {
-	e.mu.Lock()
-	if e.shuttingDown {
-		e.mu.Unlock()
-		return nil
-	}
-	e.shuttingDown = true
-	cancel := e.cancelTurn
-	done := e.turnDone
-	inst := e.sbx
-	store := e.store
-	ephemeral := e.ephemeral
-	e.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		select {
-		case <-done:
-		case <-ctx.Done():
-		}
-	}
-
-	var errs []error
-	if inst != nil {
-		if ephemeral {
-			if err := inst.Delete(ctx); err != nil {
-				errs = append(errs, fmt.Errorf("delete ephemeral sandbox: %w", err))
-			}
-		} else {
-			if err := inst.Stop(ctx); err != nil {
-				errs = append(errs, fmt.Errorf("stop persistent sandbox: %w", err))
-			}
-		}
-	}
-	if store != nil {
-		if err := store.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-
-	e.closeEvt.Do(func() {
-		close(e.events)
-	})
-
-	return errors.Join(errs...)
+	return e.shutdown(ctx)
 }
 
 func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done chan struct{}) {
@@ -2067,6 +2081,12 @@ func (e *Engine) buildSystemPromptLocked() string {
 }
 
 func (e *Engine) sandboxSpec() sandbox.Spec {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.sandboxSpecLocked()
+}
+
+func (e *Engine) sandboxSpecLocked() sandbox.Spec {
 	return sandbox.Spec{
 		WorkspaceDir: e.cfg.WorkspaceDir,
 		Mode:         e.sbxMode,

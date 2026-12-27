@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"time"
@@ -40,12 +41,12 @@ type NetworkSpec struct {
 
 // PreflightReport summarizes local Docker Sandboxes daemon capability checks.
 type PreflightReport struct {
-	Ready              bool
-	SupportsHostPath   bool
-	SupportsPolicies   bool
+	Ready               bool
+	SupportsHostPath    bool
+	SupportsPolicies    bool
 	MissingCapabilities []string
-	Remediation        []string
-	Err                error
+	Remediation         []string
+	Err                 error
 }
 
 // ExecRequest configures a single command invocation inside a sandbox.
@@ -76,11 +77,74 @@ type NetworkSummary struct {
 	DenyCount  int
 }
 
-// Provider manages sandbox microVM lifecycles.
+// StartTimeoutError reports an uncertain sandbox start outcome. The daemon may
+// still be starting the microVM after its HTTP gateway deadline expires.
+type StartTimeoutError struct {
+	SandboxName  string
+	WorkspaceDir string
+	StatusCode   int
+	DaemonHint   string
+	Err          error
+}
+
+func (e *StartTimeoutError) Error() string {
+	var msg string
+	switch e.StatusCode {
+	case http.StatusInternalServerError:
+		msg = fmt.Sprintf("start sandbox %q failed (HTTP 500 Internal Server Error)", e.SandboxName)
+	case 0:
+		msg = fmt.Sprintf("start sandbox %q timed out (start deadline exceeded); the daemon outcome is unknown", e.SandboxName)
+	default:
+		msg = fmt.Sprintf("start sandbox %q timed out (HTTP %d %s); the daemon outcome is unknown", e.SandboxName, e.StatusCode, http.StatusText(e.StatusCode))
+	}
+	if e.DaemonHint != "" {
+		msg += "; " + e.DaemonHint
+	}
+	if e.Err != nil {
+		msg += ": " + e.Err.Error()
+	}
+	return msg
+}
+
+func (e *StartTimeoutError) Unwrap() error { return e.Err }
+
+// IsStartTimeout reports whether err represents a recoverable sandbox start failure
+// (HTTP 504 / deadline exceeded, or HTTP 500 internal error from a wedged workload).
+func IsStartTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	var timeout *StartTimeoutError
+	if errors.As(err, &timeout) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, dockersbx.ErrDeadlineExceeded) || errors.Is(err, dockersbx.ErrOutcomeUnknown) || errors.Is(err, dockersbx.ErrInternal) {
+		return true
+	}
+	var apiErr *dockersbx.Error
+	return errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusGatewayTimeout || apiErr.StatusCode == http.StatusInternalServerError)
+}
+
+// SandboxDescriptor is read-only inventory metadata used for repo-scoped
+// lifecycle operations. WorkspaceDirs contains host paths when the daemon
+// exposes them; it is never used as a command execution path.
+type SandboxDescriptor struct {
+	ID            string
+	DisplayName   string
+	Status        string
+	WorkspaceDirs []string
+}
+
+// Provider manages sandbox microVM lifecycles. Recovery operations are exposed
+// only to human frontends; agent-callable tools never receive this interface.
 type Provider interface {
 	Preflight(ctx context.Context) (*PreflightReport, error)
 	Ensure(ctx context.Context, spec Spec) (Instance, error)
+	EnsureWithRetry(ctx context.Context, spec Spec) (Instance, error)
 	Reset(ctx context.Context, spec Spec) (Instance, error)
+	RestartDaemon(ctx context.Context) error
+	List(ctx context.Context) ([]SandboxDescriptor, error)
+	StopByID(ctx context.Context, id string) error
 }
 
 // Instance represents a running workspace sandbox microVM.
