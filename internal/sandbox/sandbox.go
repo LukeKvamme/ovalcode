@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/LukeKvamme/ovalcode/internal/config"
 	dockersbx "github.com/docker/sandbox-sdk/go"
 )
 
@@ -23,13 +24,22 @@ const (
 
 // Spec defines how a workspace sandbox should be provisioned.
 type Spec struct {
-	WorkspaceDir string
-	Mode         Mode
-	Kit          string
-	CPUs         int
-	MemoryMiB    int
-	Network      NetworkSpec
-	DisplayName  string
+	WorkspaceDir   string
+	Mode           Mode
+	Kit            string
+	Features       []FeatureSource
+	CPUs           int
+	MemoryMiB      int
+	Network        NetworkSpec
+	DisplayName    string
+	AdapterVersion string
+	// StateDir is the host-owned directory where provisioning manifests are stored
+	// (e.g. ~/.oval/sandboxes). Never set this inside a repository's .oval/ directory.
+	StateDir string
+	// AllowHybridCreate must be set to true only for explicit user-initiated creation
+	// or recreation of sandboxes with custom kit Features. Normal startup leaves this false
+	// so custom kit builds never run silently.
+	AllowHybridCreate bool
 }
 
 // NetworkSpec defines the desired sandbox egress policy.
@@ -40,12 +50,12 @@ type NetworkSpec struct {
 
 // PreflightReport summarizes local Docker Sandboxes daemon capability checks.
 type PreflightReport struct {
-	Ready              bool
-	SupportsHostPath   bool
-	SupportsPolicies   bool
+	Ready               bool
+	SupportsHostPath    bool
+	SupportsPolicies    bool
 	MissingCapabilities []string
-	Remediation        []string
-	Err                error
+	Remediation         []string
+	Err                 error
 }
 
 // ExecRequest configures a single command invocation inside a sandbox.
@@ -69,11 +79,29 @@ type ExecResult struct {
 	TimedOut bool
 }
 
-// NetworkSummary describes the sandbox's active network policy for UI telemetry.
+// NetworkSummary describes the sandbox's network policy telemetry.
+// Verified is true only when Mode was directly observed from the sandbox
+// daemon/runtime. When inspection is unsupported or fails, Verified is false
+// and Mode is empty so callers never mistake configured policy for observed state.
 type NetworkSummary struct {
 	Mode       string
+	Verified   bool
 	AllowCount int
 	DenyCount  int
+}
+
+// ResolveNetworkMode formats a network telemetry label that distinguishes
+// observed runtime policy from a configured-but-unverified fallback.
+// It preserves deny_all as the safe default when configuredDefault is empty.
+func ResolveNetworkMode(sum NetworkSummary, inspectErr error, configuredDefault string) string {
+	if inspectErr == nil && sum.Verified && strings.TrimSpace(sum.Mode) != "" {
+		return strings.TrimSpace(sum.Mode)
+	}
+	desired := strings.TrimSpace(configuredDefault)
+	if desired == "" {
+		desired = config.NetworkPolicyDenyAll
+	}
+	return desired + " (configured; unverified)"
 }
 
 // Provider manages sandbox microVM lifecycles.
@@ -81,6 +109,32 @@ type Provider interface {
 	Preflight(ctx context.Context) (*PreflightReport, error)
 	Ensure(ctx context.Context, spec Spec) (Instance, error)
 	Reset(ctx context.Context, spec Spec) (Instance, error)
+}
+
+// UnavailableProvider is a Provider that always reports an initialization error so
+// the host Engine can still launch in degraded chat-only mode when sbx is unavailable.
+type UnavailableProvider struct {
+	Err error
+}
+
+// NewUnavailableProvider returns a Provider that reports err on all sandbox operations.
+func NewUnavailableProvider(err error) *UnavailableProvider {
+	if err == nil {
+		err = errors.New("sandbox provider is unavailable")
+	}
+	return &UnavailableProvider{Err: err}
+}
+
+func (u *UnavailableProvider) Preflight(context.Context) (*PreflightReport, error) {
+	return &PreflightReport{Ready: false, Err: u.Err}, u.Err
+}
+
+func (u *UnavailableProvider) Ensure(context.Context, Spec) (Instance, error) {
+	return nil, u.Err
+}
+
+func (u *UnavailableProvider) Reset(context.Context, Spec) (Instance, error) {
+	return nil, u.Err
 }
 
 // Instance represents a running workspace sandbox microVM.

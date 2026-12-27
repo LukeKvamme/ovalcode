@@ -9,18 +9,26 @@ import (
 	"github.com/LukeKvamme/ovalcode/internal/core"
 )
 
+func (a *App) approvalMaxDiffLines() int {
+	return min(12, max(6, a.height/3))
+}
+
 func (a *App) approvalBannerHeight() int {
 	if a.pendingApproval == nil {
 		return 0
 	}
-	lines := 4 // border(2) + title(1) + summary(1) + action bar(1) -> wait: 2+1+1+1 = 5
-	lines = 5
+	lines := 5 // border(2) + title(1) + summary(1) + action bar(1)
 	if a.pendingApproval.Warning != "" {
 		lines++
 	}
 	if diff := strings.TrimSpace(a.pendingApproval.Diff); diff != "" {
-		dl := len(strings.Split(diff, "\n"))
-		lines += min(dl, 6)
+		rawLines := len(strings.Split(diff, "\n"))
+		maxLines := a.approvalMaxDiffLines()
+		if rawLines > maxLines {
+			lines += maxLines + 1 // +1 for "… (+N more lines)"
+		} else {
+			lines += rawLines
+		}
 	}
 	return lines
 }
@@ -90,7 +98,7 @@ func (a *App) renderApprovalBanner() string {
 	}
 	if diff := strings.TrimSpace(req.Diff); diff != "" {
 		rawLines := strings.Split(diff, "\n")
-		maxLines := 6
+		maxLines := a.approvalMaxDiffLines()
 		for i, l := range rawLines {
 			if i >= maxLines {
 				lines = append(lines, a.theme.metaMuted.Render(fmt.Sprintf("… (+%d more lines)", len(rawLines)-maxLines)))

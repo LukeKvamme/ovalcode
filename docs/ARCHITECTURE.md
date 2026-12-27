@@ -77,7 +77,7 @@ This document explains how `ovalcode` is structured, how data and control flow t
 
 ### 2.2 Agent Turn Loop (`core.Engine.runTurn`)
 1. Appends user message to in-memory `messages` and flushes a `message` line to JSONL.
-2. Loops up to `MaxStepsPerTurn` (default `32`):
+2. Loops until the model finishes, cancellation, or the optional global `tools.max_steps_per_turn` cap (default `0` = unlimited):
    - Builds effective system prompt: base prompt (`<repo>/.oval/SYSTEM_PROMPT.md` override > `~/.oval/SYSTEM_PROMPT.md` global > active agent `SystemPrompt` > built-in; named custom personas keep their `agents.json` prompt) + auto-detected `<repo>/AGENTS.md` + optional legacy `<repo>/.oval/INSTRUCTIONS.md` + runtime environment block (workspace path, mode, sandbox boundary).
    - Calls `provider.Stream(ctx, ChatRequest{Model, SystemPrompt, Messages, Tools, MaxTokens, Thinking})`.
    - Streams `ThinkingDeltaEvent` and `TextDeltaEvent` immediately to the frontend while accumulating `ToolCall`s and `Usage`.
@@ -86,7 +86,8 @@ This document explains how `ovalcode` is structured, how data and control flow t
    - Otherwise executes each `ToolCall` sequentially through `tools.Registry.Execute`:
      - Evaluates `ApprovalPolicy` hook (`auto` in MVP; `tiered`/`strict` ready via `ApprovalRequestedEvent` + `RespondApproval`).
      - Streams `ToolOutputChunkEvent` live from `sandbox.Cmd` stdout/stderr callbacks.
-     - Appends `RoleTool` message to in-memory history and `tool_result` record to JSONL.
+     - Appends `RoleTool` message to in-memory history and `tool_result` record to JSONL, including its estimated tokens in current context usage.
+     - After the complete tool batch, checks `sessions.auto_compact_percent` before the next LLM request. Compaction summarizes complete message groups so no orphaned tool result remains.
      - Repeats the LLM step so the model inspects tool outputs and continues.
 
 ---
@@ -119,6 +120,7 @@ This document explains how `ovalcode` is structured, how data and control flow t
 
 ### ADR-07: Local-LLM-First Streaming & Effort Normalization
 - **Decision**: Implement 3 first-class dialects (`openai_compat`, `anthropic`, `ollama`) over custom streaming HTTP clients with short `DialContext` timeout (10s), long `ResponseHeaderTimeout` (180s for slow local prefill), no total `http.Client.Timeout`, and a per-line stream idle watchdog (`scanLinesWithIdleTimeout`, default 60s). Normalize thinking/effort (`auto`, `off`, `low`, `medium`, `high`, `max`) across all 3 dialects, auto-retrying HTTP 400 errors on local servers that reject `stream_options` or `reasoning_effort`. Treat unset `context_window` as provider-managed (`0`) and lazily discover `context_length` from `/models` on cloud gateways like OpenRouter.
+- **Compaction timeouts**: Manual `/compact` uses a cancellable context with no total deadline. Local prompt prefill is bounded by the provider's dial and first-token timeouts, then by the stream-idle watchdog; `Ctrl+C` cancels the request explicitly.
 - **Reasoning**: Standard HTTP timeouts and rigid OpenAI-only request fields routinely break `llama-server`, `oMLX`, `vLLM`, and `Ollama`. Ollama also silently truncates context to 2K–4K unless `options.num_ctx` is explicitly sent.
 
 ### ADR-08: Tiled TUI UX, Anti-Flicker Design, & Flat `/settings`
@@ -131,6 +133,6 @@ This document explains how `ovalcode` is structured, how data and control flow t
 ### ADR-09: Live Docker Sandboxes (`sbx` v0.57.0) Quirks & Mitigations
 During live testing on WSL2 Ubuntu with `sbx v0.57.0` + `feature.runtime-backend=true`, we discovered and built guards for four non-obvious daemon behaviors:
 1. **`sbx policy init` required for host mounts**: Fresh `sbx` installs lack `local-policy` (`filesystem:read` / `filesystem:write` allow `**`), causing `POST /v0/sandboxes` with `storage.host_path` to fail with `403 permission_denied: A storage host path is not allowed by this host's mount policy`. Mitigation: `InspectHostEnv()` and `SDKProvider.Preflight()` check `sbx policy ls`, and `oval setup` automatically runs `sbx policy init <deny-all|allow-all>`.
-2. **`/v0/policies` on local `sandboxd` is `authority: "delegated"`**: Local `GET /v0/features` reports `policy.*` with `"authority": "delegated"` (proxied to Docker Cloud governance) and omits `policy_ids` from local `sandbox.create.inputs`. Do not rely on `/v0/policies` to create local filesystem mount rules; local policies are managed via `sbx policy`.
+2. **`/v0/policies` on local `sandboxd` is `authority: "delegated"`**: Local `GET /v0/features` reports `policy.*` with `"authority": "delegated"` (proxied to Docker Cloud governance) and omits `policy_ids` from local `sandbox.create.inputs`. Do not rely on `/v0/policies` to create local filesystem mount rules; local policies are managed via `sbx policy`. The tested daemon also reports `networkpolicy.get` unserved, so use sandbox-scoped `sbx policy allow/rm network` plus `sbx policy ls --json/--wide` for hybrid-policy management and inspection. `SDKInstance.NetworkPolicy` returns an unverified empty summary on this error and `sandbox.ResolveNetworkMode` displays `<configured> (configured; unverified)`.
 3. **`WithSpecLabels` rejected with `HTTP 400 invalid_argument`**: Local `sandboxd` v0.57.0 refuses `labels` in `POST /v0/sandboxes`. Mitigation: do not send `WithSpecLabels` on local sandbox creation.
 4. **Stale `sandboxd` missing `kvm` supplementary group (Linux/WSL2)**: Running `sudo usermod -aG kvm "$USER"` followed immediately by `sbx daemon restart` in the same shell starts `sandboxd` *without* the `kvm` GID, causing microVM shims (`docklet`) to crash-loop on `/dev/kvm` `EACCES` until create times out. Mitigation: `checkSandboxdKVMGroup()` inspects `/proc/<sandboxd.pid>/status` (`Groups:`) against `getent group kvm` during preflight/doctor, and `internal/setup/provision.go` restarts the daemon via `sudo -u "$USER" sbx daemon restart` (which reloads supplementary groups via `initgroups()`). Also note minimal Ubuntu WSL2 images may not ship `newgrp`.

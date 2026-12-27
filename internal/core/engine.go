@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -18,7 +19,10 @@ import (
 	"github.com/LukeKvamme/ovalcode/internal/tools"
 )
 
-const defaultMaxStepsPerTurn = 32
+const (
+	compactionMaxTokens      = 4096
+	compactionContextReserve = 1024
+)
 
 var (
 	ErrTurnInProgress = errors.New("a turn is already in progress")
@@ -39,7 +43,7 @@ type Options struct {
 	ModeOverride      sandbox.Mode
 	EphemeralSandbox  bool
 	ResetSandbox      bool
-	MaxStepsPerTurn   int
+	MaxStepsPerTurn   int // optional override; 0 uses tools.max_steps_per_turn (0 = unlimited)
 }
 
 // Engine owns agent orchestration, sandbox lifecycle, session persistence, and tool dispatch.
@@ -54,28 +58,29 @@ type Engine struct {
 	events   chan Event
 	closeEvt sync.Once
 
-	mu            sync.Mutex
-	started       bool
-	shuttingDown  bool
-	sbx           sandbox.Instance
-	sbxMode       sandbox.Mode
-	ephemeral     bool
-	store          *session.Store
-	provider       llm.Provider
-	activeModel    string
-	activeThinking string
-	activeAgent    string
-	gitInfo        *git.RepoInfo
-	messages       []llm.Message
-	contextUsed    int
-	contextLimit   int // discovered or configured context window for the active model
-	totalInput     int
-	totalOutput    int
-	totalCacheRead int
-	totalCacheWr   int
-	totalCostUSD   float64
-	modelCtxCache  map[string]int // "profile:model" -> discovered context window
-	turnSeq        int
+	mu              sync.Mutex
+	started         bool
+	shuttingDown    bool
+	sbx             sandbox.Instance
+	sbxErr          error
+	sbxMode         sandbox.Mode
+	ephemeral       bool
+	store           *session.Store
+	provider        llm.Provider
+	activeModel     string
+	activeThinking  string
+	activeAgent     string
+	gitInfo         *git.RepoInfo
+	messages        []llm.Message
+	contextUsed     int
+	contextLimit    int // discovered or configured context window for the active model
+	totalInput      int
+	totalOutput     int
+	totalCacheRead  int
+	totalCacheWr    int
+	totalCostUSD    float64
+	modelCtxCache   map[string]int // "profile:model" -> discovered context window
+	turnSeq         int
 	turnActive      bool
 	cancelTurn      context.CancelFunc
 	turnDone        chan struct{}
@@ -95,8 +100,11 @@ func NewEngine(opts Options) (*Engine, error) {
 	if factory == nil {
 		factory = llm.NewProvider
 	}
-	if opts.MaxStepsPerTurn <= 0 {
-		opts.MaxStepsPerTurn = defaultMaxStepsPerTurn
+	if opts.MaxStepsPerTurn < 0 {
+		return nil, errors.New("core: Options.MaxStepsPerTurn must be zero (unlimited) or positive")
+	}
+	if opts.MaxStepsPerTurn == 0 {
+		opts.MaxStepsPerTurn = opts.Config.Settings.Tools.MaxStepsPerTurn
 	}
 
 	reg := tools.NewRegistry(opts.Config.Settings.Tools.HostAllowlist)
@@ -108,6 +116,9 @@ func NewEngine(opts Options) (*Engine, error) {
 	}
 	if err := tools.RegisterBuiltinDocsTool(reg); err != nil {
 		return nil, fmt.Errorf("register built-in self-documentation tool: %w", err)
+	}
+	if err := tools.RegisterBuiltinWarmTool(reg); err != nil {
+		return nil, fmt.Errorf("register built-in sandbox_warm tool: %w", err)
 	}
 
 	mode := sandbox.Mode(opts.Config.Settings.Sandbox.Mode)
@@ -153,18 +164,18 @@ func NewEngine(opts Options) (*Engine, error) {
 	}
 
 	return &Engine{
-		opts:           opts,
-		cfg:            opts.Config,
-		sbxProv:        opts.SandboxProvider,
-		llmFactory:     factory,
-		registry:       reg,
-		events:         make(chan Event, 256),
-		sbxMode:        mode,
-		ephemeral:      ephemeral,
-		provider:       provider,
-		activeModel:    modelProfileName,
-		activeThinking: thinkingLevel,
-		activeAgent:    agentName,
+		opts:            opts,
+		cfg:             opts.Config,
+		sbxProv:         opts.SandboxProvider,
+		llmFactory:      factory,
+		registry:        reg,
+		events:          make(chan Event, 256),
+		sbxMode:         mode,
+		ephemeral:       ephemeral,
+		provider:        provider,
+		activeModel:     modelProfileName,
+		activeThinking:  thinkingLevel,
+		activeAgent:     agentName,
 		contextLimit:    profile.EffectiveContextWindow(),
 		modelCtxCache:   make(map[string]int),
 		approvals:       make(map[string]chan ApprovalDecision),
@@ -197,28 +208,40 @@ func (e *Engine) Start(ctx context.Context) error {
 		gitInfo = &git.RepoInfo{}
 	}
 
-	if _, err := e.sbxProv.Preflight(ctx); err != nil {
-		return fmt.Errorf("sandbox preflight failed: %w", err)
-	}
-
-	spec := e.sandboxSpec()
 	var (
-		inst sandbox.Instance
-		err  error
+		inst      sandbox.Instance
+		sbxErr    error
+		sbxID     string
+		sbxName   string
+		sbxStatus = "unavailable"
+		netMode   = "unavailable"
 	)
-	if e.opts.ResetSandbox {
-		inst, err = e.sbxProv.Reset(ctx, spec)
+
+	if _, err := e.sbxProv.Preflight(ctx); err != nil {
+		sbxErr = fmt.Errorf("sandbox preflight failed: %w", err)
 	} else {
-		inst, err = e.sbxProv.Ensure(ctx, spec)
-	}
-	if err != nil {
-		return fmt.Errorf("start workspace sandbox: %w", err)
+		spec, specErr := e.sandboxSpec(e.opts.ResetSandbox)
+		if specErr != nil {
+			sbxErr = fmt.Errorf("prepare sandbox spec: %w", specErr)
+		} else {
+			var startErr error
+			if e.opts.ResetSandbox {
+				inst, startErr = e.sbxProv.Reset(ctx, spec)
+			} else {
+				inst, startErr = e.sbxProv.Ensure(ctx, spec)
+			}
+			if startErr != nil {
+				sbxErr = fmt.Errorf("start workspace sandbox: %w", startErr)
+			}
+		}
 	}
 
-	netSum, _ := inst.NetworkPolicy(ctx)
-	netMode := netSum.Mode
-	if netMode == "" {
-		netMode = e.cfg.Settings.Sandbox.Network.DefaultPolicy
+	if inst != nil {
+		sbxID = inst.ID()
+		sbxName = inst.DisplayName()
+		sbxStatus = inst.Status()
+		netSum, netErr := inst.NetworkPolicy(ctx)
+		netMode = sandbox.ResolveNetworkMode(netSum, netErr, e.cfg.Settings.Sandbox.Network.DefaultPolicy)
 	}
 
 	var (
@@ -226,6 +249,7 @@ func (e *Engine) Start(ctx context.Context) error {
 		resumedItems  []HistoryItem
 		replayedMsgs  []llm.Message
 		resumedTotals session.Totals
+		err           error
 	)
 	if e.opts.ResumeSessionPath != "" {
 		var records []session.Record
@@ -242,7 +266,7 @@ func (e *Engine) Start(ctx context.Context) error {
 			Mode:        string(e.sbxMode),
 			Model:       e.activeModel,
 			Agent:       e.activeAgent,
-			SandboxName: inst.DisplayName(),
+			SandboxName: sbxName,
 		})
 		if err != nil {
 			_ = e.cleanupSandboxOnError(ctx, inst)
@@ -252,13 +276,14 @@ func (e *Engine) Start(ctx context.Context) error {
 
 	_ = store.Append(session.Record{
 		Type:        session.TypeSandboxEvent,
-		SandboxName: inst.DisplayName(),
-		State:       inst.Status(),
+		SandboxName: sbxName,
+		State:       sbxStatus,
 		Detail:      fmt.Sprintf("mode=%s network=%s", e.sbxMode, netMode),
 	})
 
 	e.mu.Lock()
 	e.sbx = inst
+	e.sbxErr = sbxErr
 	e.store = store
 	e.gitInfo = gitInfo
 	e.messages = replayedMsgs
@@ -293,13 +318,25 @@ func (e *Engine) Start(ctx context.Context) error {
 		Dialect:         prof.Dialect,
 		Thinking:        activeThinking,
 		AgentName:       activeAgent,
-		SandboxID:       inst.ID(),
-		SandboxName:     inst.DisplayName(),
-		SandboxStatus:   inst.Status(),
+		SandboxID:       sbxID,
+		SandboxName:     sbxName,
+		SandboxStatus:   sbxStatus,
 		NetworkMode:     netMode,
 		ContextLimit:    ctxLimit,
 		ResumedMessages: resumedItems,
 	})
+
+	if sbxErr != nil {
+		e.emit(WarningEvent{
+			Code: "sandbox_unavailable",
+			Message: fmt.Sprintf(
+				"Sandbox unavailable — opened in chat-only mode (file & shell tools disabled):\n  %v\nRun `/sandbox reset` to recreate the VM, or `oval doctor` / `oval setup --sandbox` to fix SBX.",
+				sbxErr,
+			),
+		})
+	} else if e.opts.ResetSandbox {
+		e.emitWarmHint(e.cfg.WorkspaceDir)
+	}
 
 	if resumedTotals.InputTokens > 0 || resumedTotals.OutputTokens > 0 || resumedTotals.CostUSD > 0 {
 		e.emit(UsageUpdatedEvent{
@@ -589,6 +626,40 @@ func (e *Engine) SetUIPrefs(showThinking, showTools bool) error {
 	e.mu.Lock()
 	e.cfg.Settings.UI.ShowThinking = showThinking
 	e.cfg.Settings.UI.ShowTools = showTools
+	e.mu.Unlock()
+	return nil
+}
+
+// SetSandboxFeatures validates and persists the trusted global opt-in kit feature list
+// in ~/.oval/settings.json. It never automatically deletes or recreates the running sandbox;
+// users explicitly recreate via `/sandbox reset` or `oval --reset-sandbox`.
+func (e *Engine) SetSandboxFeatures(features []string) error {
+	seen := make(map[string]struct{}, len(features))
+	normalized := make([]string, 0, len(features))
+	for _, raw := range features {
+		name := strings.ToLower(strings.TrimSpace(raw))
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		if _, ok := sandbox.LookupFeature(name); !ok {
+			return fmt.Errorf("unknown sandbox feature %q", name)
+		}
+		seen[name] = struct{}{}
+		normalized = append(normalized, name)
+	}
+	settings, err := config.LoadGlobalSettings(e.cfg.GlobalDir)
+	if err != nil {
+		return err
+	}
+	settings.Sandbox.Features = normalized
+	if _, err := config.SaveGlobalSettings(e.cfg.GlobalDir, settings); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.cfg.Settings.Sandbox.Features = normalized
 	e.mu.Unlock()
 	return nil
 }
@@ -974,37 +1045,41 @@ func (e *Engine) compactHistory(ctx context.Context, auto bool, triggerPct, thre
 	}
 	prov := e.provider
 	store := e.store
+	contextLimit := e.contextLimit
+	if contextLimit == 0 {
+		contextLimit = prov.Profile().EffectiveContextWindow()
+	}
+	contextUsed := e.contextUsed
 	e.mu.Unlock()
 
-	var transcript strings.Builder
-	for _, m := range toSummarize {
-		fmt.Fprintf(&transcript, "[%s] %s\n", m.Role, m.Content)
-	}
-
-	evCh, err := prov.Stream(ctx, llm.ChatRequest{
-		Model:        prov.Profile().Model,
-		SystemPrompt: "Summarize the following software engineering session concisely. Preserve key decisions, edited file paths, test results, and open tasks.",
-		Messages:     []llm.Message{{Role: llm.RoleUser, Content: transcript.String()}},
-		MaxTokens:    1024,
-	})
+	transcript := buildCompactionTranscript(toSummarize)
+	maxTokens := compactionOutputBudget(contextLimit, contextUsed, compactionMaxTokens)
+	summaryText, compUsage, stopReason, err := requestCompactionSummary(ctx, prov, transcript, maxTokens)
 	if err != nil {
-		return fmt.Errorf("compaction request failed: %w", err)
+		return err
 	}
-
-	var summary strings.Builder
-	var compUsage *llm.Usage
-	for ev := range evCh {
-		switch ev.Type {
-		case llm.EventTextDelta:
-			summary.WriteString(ev.Text)
-		case llm.EventUsage:
-			compUsage = ev.Usage
-		case llm.EventError:
-			return fmt.Errorf("compaction stream error: %w", ev.Err)
+	var totalCompUsage llm.Usage
+	addCompactionUsage(&totalCompUsage, compUsage)
+	if summaryText == "" {
+		// Retry once with a larger budget when the context window permits it. This
+		// covers both reported truncation and providers that return no stop reason.
+		retryTokens := compactionOutputBudget(contextLimit, contextUsed, maxTokens*2)
+		if retryTokens > maxTokens {
+			var retryUsage *llm.Usage
+			summaryText, retryUsage, stopReason, err = requestCompactionSummary(ctx, prov, transcript, retryTokens)
+			addCompactionUsage(&totalCompUsage, retryUsage)
+			if err != nil {
+				return err
+			}
 		}
 	}
-	summaryText := strings.TrimSpace(summary.String())
+	if totalCompUsage.PromptTokens > 0 || totalCompUsage.CompletionTokens > 0 || totalCompUsage.CostUSD > 0 {
+		compUsage = &totalCompUsage
+	}
 	if summaryText == "" {
+		if stopReason != "" {
+			return fmt.Errorf("compaction produced an empty summary (stop_reason=%s)", stopReason)
+		}
 		return errors.New("compaction produced an empty summary")
 	}
 
@@ -1054,6 +1129,71 @@ func (e *Engine) compactHistory(ctx context.Context, auto bool, triggerPct, thre
 		Estimated:         true,
 	})
 	return nil
+}
+
+func buildCompactionTranscript(msgs []llm.Message) string {
+	var transcript strings.Builder
+	for _, m := range msgs {
+		fmt.Fprintf(&transcript, "[%s] %s\n", m.Role, m.Content)
+		for _, tc := range m.ToolCalls {
+			fmt.Fprintf(&transcript, "[tool_call] %s %s\n", tc.Name, strings.TrimSpace(string(tc.Arguments)))
+		}
+	}
+	return transcript.String()
+}
+
+func requestCompactionSummary(ctx context.Context, prov llm.Provider, transcript string, maxTokens int) (summary string, usage *llm.Usage, stopReason string, err error) {
+	evCh, err := prov.Stream(ctx, llm.ChatRequest{
+		Model: prov.Profile().Model,
+		SystemPrompt: "Summarize the following software engineering session concisely. Preserve key decisions, edited file paths, test results, and open tasks. " +
+			"Return only the summary as visible text. Do not use tools or reasoning.",
+		Messages:  []llm.Message{{Role: llm.RoleUser, Content: transcript}},
+		MaxTokens: maxTokens,
+		Thinking:  config.ThinkingOff,
+	})
+	if err != nil {
+		return "", nil, "", fmt.Errorf("compaction request failed: %w", err)
+	}
+
+	var text strings.Builder
+	for ev := range evCh {
+		switch ev.Type {
+		case llm.EventTextDelta:
+			text.WriteString(ev.Text)
+		case llm.EventUsage:
+			usage = ev.Usage
+		case llm.EventDone:
+			stopReason = ev.StopReason
+		case llm.EventError:
+			return "", usage, stopReason, fmt.Errorf("compaction stream error: %w", ev.Err)
+		}
+	}
+	return strings.TrimSpace(text.String()), usage, stopReason, nil
+}
+
+func addCompactionUsage(total *llm.Usage, usage *llm.Usage) {
+	if usage == nil {
+		return
+	}
+	total.PromptTokens += usage.PromptTokens
+	total.CompletionTokens += usage.CompletionTokens
+	total.CacheReadTokens += usage.CacheReadTokens
+	total.CacheWriteTokens += usage.CacheWriteTokens
+	total.CostUSD += usage.CostUSD
+}
+
+func compactionOutputBudget(contextLimit, contextUsed, requested int) int {
+	if requested <= 0 {
+		return 0
+	}
+	if contextLimit <= 0 {
+		return requested
+	}
+	remaining := contextLimit - contextUsed - compactionContextReserve
+	if remaining < 1 {
+		remaining = 1
+	}
+	return min(requested, remaining)
 }
 
 // chooseCompactionSplit partitions messages into (toSummarize, tail) without ever leaving an
@@ -1141,14 +1281,20 @@ func (e *Engine) ResetSandbox(ctx context.Context) error {
 	e.mu.Unlock()
 
 	e.emit(SandboxStatusEvent{State: "resetting", Message: "Recreating workspace sandbox..."})
-	inst, err := e.sbxProv.Reset(ctx, e.sandboxSpec())
+	spec, err := e.sandboxSpec(true)
+	if err != nil {
+		return fmt.Errorf("prepare sandbox spec for reset: %w", err)
+	}
+	inst, err := e.sbxProv.Reset(ctx, spec)
 	if err != nil {
 		return fmt.Errorf("reset sandbox: %w", err)
 	}
-	netSum, _ := inst.NetworkPolicy(ctx)
+	netSum, netErr := inst.NetworkPolicy(ctx)
+	netMode := sandbox.ResolveNetworkMode(netSum, netErr, e.cfg.Settings.Sandbox.Network.DefaultPolicy)
 
 	e.mu.Lock()
 	e.sbx = inst
+	e.sbxErr = nil
 	store := e.store
 	e.mu.Unlock()
 
@@ -1165,10 +1311,63 @@ func (e *Engine) ResetSandbox(ctx context.Context) error {
 		State:       inst.Status(),
 		SandboxID:   inst.ID(),
 		DisplayName: inst.DisplayName(),
-		NetworkMode: netSum.Mode,
+		NetworkMode: netMode,
 		Message:     "Sandbox recreated cleanly.",
 	})
+	e.emitWarmHint(e.cfg.WorkspaceDir)
 	return nil
+}
+
+// emitWarmHint emits a passive 1-line hint after fresh sandbox recreation when
+// supported dependency manifests exist in workspaceDir (never opens network access).
+func (e *Engine) emitWarmHint(workspaceDir string) {
+	plans, err := sandbox.DetectWarmPlans(workspaceDir, "auto")
+	if err != nil || len(plans) == 0 {
+		return
+	}
+	manifests := make([]string, 0, len(plans))
+	for _, p := range plans {
+		manifests = append(manifests, p.Manifest)
+	}
+	e.emit(InfoEvent{
+		Message: fmt.Sprintf("Detected %s — run `/sandbox warm` to cache dependencies for offline builds.", strings.Join(manifests, ", ")),
+	})
+}
+
+// WarmSandbox temporarily allows curated official package registries for the
+// detected workspace manifests, downloads dependencies into the persistent VM,
+// and unconditionally revokes the temporary rules back to deny-all.
+func (e *Engine) WarmSandbox(ctx context.Context, ecosystem string) (*sandbox.WarmResult, error) {
+	e.mu.Lock()
+	if !e.started {
+		e.mu.Unlock()
+		return nil, ErrNotStarted
+	}
+	if e.turnActive {
+		e.mu.Unlock()
+		return nil, ErrTurnInProgress
+	}
+	inst := e.sbx
+	wsDir := e.cfg.WorkspaceDir
+	store := e.store
+	e.mu.Unlock()
+
+	if inst == nil {
+		return nil, errors.New("sandbox is unavailable; run `/sandbox reset` first")
+	}
+	res, err := sandbox.WarmDependencies(ctx, inst, wsDir, ecosystem)
+	if err != nil {
+		return nil, err
+	}
+	if store != nil {
+		_ = store.Append(session.Record{
+			Type:        session.TypeSandboxEvent,
+			SandboxName: inst.DisplayName(),
+			State:       inst.Status(),
+			Detail:      fmt.Sprintf("warm hosts=[%s] revoked=%v", strings.Join(res.TemporaryHosts, ","), res.Revoked),
+		})
+	}
+	return res, nil
 }
 
 // StopSandbox stops the running sandbox microVM without deleting it.
@@ -1178,10 +1377,14 @@ func (e *Engine) StopSandbox(ctx context.Context) error {
 		e.mu.Unlock()
 		return ErrTurnInProgress
 	}
+	started := e.started
 	inst := e.sbx
 	e.mu.Unlock()
-	if inst == nil {
+	if !started {
 		return ErrNotStarted
+	}
+	if inst == nil {
+		return errors.New("sandbox is not running (unavailable)")
 	}
 	if err := inst.Stop(ctx); err != nil {
 		return err
@@ -1198,17 +1401,31 @@ func (e *Engine) StopSandbox(ctx context.Context) error {
 // SandboxStatus returns live status details for the workspace sandbox.
 func (e *Engine) SandboxStatus(ctx context.Context) (SandboxStatusEvent, error) {
 	e.mu.Lock()
+	started := e.started
 	inst := e.sbx
+	sbxErr := e.sbxErr
+	configuredNet := e.cfg.Settings.Sandbox.Network.DefaultPolicy
 	e.mu.Unlock()
-	if inst == nil {
+	if !started {
 		return SandboxStatusEvent{}, ErrNotStarted
 	}
-	netSum, _ := inst.NetworkPolicy(ctx)
+	if inst == nil {
+		msg := "sandbox is unavailable (chat-only mode)"
+		if sbxErr != nil {
+			msg = sbxErr.Error()
+		}
+		return SandboxStatusEvent{
+			State:       "unavailable",
+			NetworkMode: "unavailable",
+			Message:     msg,
+		}, nil
+	}
+	netSum, netErr := inst.NetworkPolicy(ctx)
 	return SandboxStatusEvent{
 		State:       inst.Status(),
 		SandboxID:   inst.ID(),
 		DisplayName: inst.DisplayName(),
-		NetworkMode: netSum.Mode,
+		NetworkMode: sandbox.ResolveNetworkMode(netSum, netErr, configuredNet),
 	}, nil
 }
 
@@ -1229,12 +1446,16 @@ func (e *Engine) ClearHistory() error {
 	agent := e.activeAgent
 	e.mu.Unlock()
 
+	sbxName := ""
+	if inst != nil {
+		sbxName = inst.DisplayName()
+	}
 	newStore, err := session.New(e.cfg.GlobalDir, e.cfg.WorkspaceDir, session.Meta{
 		Workspace:   e.cfg.WorkspaceDir,
 		Mode:        string(e.sbxMode),
 		Model:       model,
 		Agent:       agent,
-		SandboxName: inst.DisplayName(),
+		SandboxName: sbxName,
 	})
 	if err != nil {
 		return err
@@ -1419,9 +1640,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 		})
 	}
 
-	toolDefs := e.registry.Definitions()
-
-	for step := 0; step < e.opts.MaxStepsPerTurn; step++ {
+	for step := 0; e.opts.MaxStepsPerTurn == 0 || step < e.opts.MaxStepsPerTurn; step++ {
 		if ctx.Err() != nil {
 			e.emit(TurnFinishedEvent{TurnID: turnID, StopReason: "cancelled"})
 			return
@@ -1435,6 +1654,8 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 		sysPrompt := e.buildSystemPromptLocked()
 		inst := e.sbx
 		e.mu.Unlock()
+
+		toolDefs := e.registry.DefinitionsFor(inst != nil)
 
 		evCh, err := prov.Stream(ctx, llm.ChatRequest{
 			Model:        prov.Profile().Model,
@@ -1701,6 +1922,28 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 				e.refreshGitStatus(ctx)
 			}
 		}
+
+		// Tool output can cross the threshold after the provider's usage report.
+		// Check after the complete tool batch and before requesting the next LLM step.
+		e.mu.Lock()
+		used = e.contextUsed
+		limit = e.contextLimit
+		if limit == 0 {
+			limit = prov.Profile().EffectiveContextWindow()
+		}
+		totIn, totOut, totCR, totCW, totCost = e.totalInput, e.totalOutput, e.totalCacheRead, e.totalCacheWr, e.totalCostUSD
+		e.mu.Unlock()
+		e.emit(UsageUpdatedEvent{
+			TotalInputTokens:  totIn,
+			TotalOutputTokens: totOut,
+			TotalCacheRead:    totCR,
+			TotalCacheWrite:   totCW,
+			TotalCostUSD:      totCost,
+			ContextUsed:       used,
+			ContextLimit:      limit,
+			Estimated:         true,
+		})
+		e.maybeAutoCompact(ctx, used, limit)
 	}
 
 	e.refreshGitStatus(ctx)
@@ -1849,6 +2092,17 @@ func (e *Engine) buildApprovalEvent(ctx context.Context, tc llm.ToolCall, target
 		Summary:  fmt.Sprintf("Run %s (%s): %s", tc.Name, target, formatArgsPreview(tc.Arguments)),
 	}
 	switch tc.Name {
+	case "sandbox_warm":
+		var args struct {
+			Ecosystem string `json:"ecosystem"`
+		}
+		_ = json.Unmarshal(tc.Arguments, &args)
+		if plans, err := sandbox.DetectWarmPlans(e.cfg.WorkspaceDir, args.Ecosystem); err == nil {
+			summary, details := sandbox.FormatWarmApprovalPreview(plans)
+			ev.Summary = summary
+			ev.Warning = "Temporarily opens outbound registry access (revoked immediately after download). Inspect packages below before approving."
+			ev.Diff = details
+		}
 	case "git_push":
 		var args struct {
 			Remote string `json:"remote"`
@@ -1981,6 +2235,9 @@ func (e *Engine) appendToolResult(tc llm.ToolCall, target tools.ExecutionTarget,
 
 	e.mu.Lock()
 	e.messages = append(e.messages, toolMsg)
+	// Provider usage predates this tool result. Add its estimated tokens so the
+	// auto-compact threshold includes output produced during the current turn.
+	e.contextUsed += llm.EstimateTokens(toolMsg.Content)
 	store := e.store
 	e.mu.Unlock()
 
@@ -2053,9 +2310,20 @@ func (e *Engine) buildSystemPromptLocked() string {
 		"## Runtime Environment",
 		fmt.Sprintf("- Workspace root inside sandbox: %s", workDir),
 		fmt.Sprintf("- Workspace mode: %s", e.sbxMode),
-		"- All file/shell tools execute inside the isolated microVM.",
-		"- ovalcode self-documentation: Use the read-only `oval_docs` tool (`list` / `read` / `search`) to look up ovalcode's own architecture, settings, Git/worktrees, kits, slash commands, or APIs when asked.",
 	}
+	if e.sbx != nil {
+		envLines = append(envLines,
+			"- All file/shell tools execute inside the isolated microVM (deny-all network by default).",
+			"- Offline dependency cache: If a build/test fails with 403/network blocked while downloading packages (e.g. go.mod, package.json, Cargo.toml, pyproject.toml), call `sandbox_warm` to ask the user for one-shot approval to temporarily warm the sandbox cache and restore deny-all.",
+		)
+	} else {
+		reason := "not initialized"
+		if e.sbxErr != nil {
+			reason = e.sbxErr.Error()
+		}
+		envLines = append(envLines, fmt.Sprintf("- Sandbox status: UNAVAILABLE (%s). Workspace file and shell tools (bash, read_file, write_file, edit_file, list_files, grep) are disabled in chat-only mode. You can still answer questions and discuss code; the user can run `/sandbox reset` or `oval doctor` to restore sandbox tools.", reason))
+	}
+	envLines = append(envLines, "- ovalcode self-documentation: Use the read-only `oval_docs` tool (`list` / `read` / `search`) to look up ovalcode's own architecture, settings, Git/worktrees, kits, slash commands, or APIs when asked.")
 	if e.gitInfo != nil && e.gitInfo.IsGitRepo {
 		envLines = append(envLines, "- Host Git tools: Always prefer the constrained host git_* tools (`git_status`, `git_diff`, `git_stage`, `git_commit`, `git_fetch`, `git_pull`, `git_push`, `git_branches`, `git_branch_create`, `git_branch_switch`, `git_branch_delete`, `git_branch_merge`) instead of running raw `git` commands inside bash. Use `git_branch_switch` for in-place branch switches (preserving this workspace/session), avoid switching branches while uncommitted edits exist unless requested, and use `/git` Worktrees when work needs an isolated directory/session.")
 		if e.gitInfo.IsWorktree {
@@ -2066,21 +2334,51 @@ func (e *Engine) buildSystemPromptLocked() string {
 	return strings.Join(parts, "\n\n")
 }
 
-func (e *Engine) sandboxSpec() sandbox.Spec {
-	return sandbox.Spec{
-		WorkspaceDir: e.cfg.WorkspaceDir,
-		Mode:         e.sbxMode,
-		Kit:          e.cfg.Settings.Sandbox.Kit,
-		CPUs:         e.cfg.Settings.Sandbox.CPUs,
-		MemoryMiB:    e.cfg.Settings.Sandbox.MemoryMiB,
-		Network: sandbox.NetworkSpec{
-			DefaultPolicy: e.cfg.Settings.Sandbox.Network.DefaultPolicy,
-			AllowHosts:    e.cfg.Settings.Sandbox.Network.AllowHosts,
-		},
+func (e *Engine) sandboxSpec(allowHybridCreate bool) (sandbox.Spec, error) {
+	e.mu.Lock()
+	globalDir := strings.TrimSpace(e.cfg.GlobalDir)
+	workspaceDir := e.cfg.WorkspaceDir
+	mode := e.sbxMode
+	sbxCfg := e.cfg.Settings.Sandbox
+	e.mu.Unlock()
+
+	var (
+		stateDir string
+		features []sandbox.FeatureSource
+	)
+	if globalDir != "" {
+		stateDir = filepath.Join(globalDir, "sandboxes")
 	}
+	if len(sbxCfg.Features) > 0 {
+		if globalDir == "" {
+			return sandbox.Spec{}, errors.New("sandbox features require a host-owned global config directory")
+		}
+		var err error
+		features, err = sandbox.MaterializeFeatures(filepath.Join(globalDir, "kits"), sbxCfg.Features)
+		if err != nil {
+			return sandbox.Spec{}, err
+		}
+	}
+	return sandbox.Spec{
+		WorkspaceDir: workspaceDir,
+		Mode:         mode,
+		Kit:          sbxCfg.Kit,
+		Features:     features,
+		CPUs:         sbxCfg.CPUs,
+		MemoryMiB:    sbxCfg.MemoryMiB,
+		Network: sandbox.NetworkSpec{
+			DefaultPolicy: sbxCfg.Network.DefaultPolicy,
+			AllowHosts:    sbxCfg.Network.AllowHosts,
+		},
+		StateDir:          stateDir,
+		AllowHybridCreate: allowHybridCreate,
+	}, nil
 }
 
 func (e *Engine) cleanupSandboxOnError(ctx context.Context, inst sandbox.Instance) error {
+	if inst == nil {
+		return nil
+	}
 	if e.ephemeral {
 		return inst.Delete(ctx)
 	}
@@ -2111,77 +2409,67 @@ func (e *Engine) emit(ev Event) {
 }
 
 func replayRecords(records []session.Record) ([]llm.Message, []HistoryItem) {
-	// Start LLM message replay from the latest compaction boundary if one exists.
-	lastCompaction := -1
-	for i, r := range records {
-		if r.Type == session.TypeCompaction {
-			lastCompaction = i
-		}
-	}
-
 	var msgs []llm.Message
 	var items []HistoryItem
-
-	startIdx := 0
-	if lastCompaction >= 0 {
-		comp := records[lastCompaction]
-		msgs = append(msgs, llm.Message{
-			Role:    llm.RoleUser,
-			Content: "[Earlier conversation summary]\n" + comp.Summary,
-		})
-		items = append(items, HistoryItem{
-			Kind: "compaction",
-			Text: comp.Summary,
-		})
-		startIdx = lastCompaction + 1
+	// Display-item index at which each LLM message begins. An assistant message can
+	// produce separate thinking and text items, so this cannot be derived from len(items).
+	var msgItemStarts []int
+	appendMessage := func(msg llm.Message, display ...HistoryItem) {
+		msgItemStarts = append(msgItemStarts, len(items))
+		msgs = append(msgs, msg)
+		items = append(items, display...)
 	}
 
-	for _, r := range records[startIdx:] {
+	for _, r := range records {
 		switch r.Type {
 		case session.TypeMessage:
 			switch r.Role {
 			case string(llm.RoleUser):
-				msgs = append(msgs, llm.Message{Role: llm.RoleUser, Content: r.Content})
-				items = append(items, HistoryItem{Kind: "user", Text: r.Content})
+				appendMessage(
+					llm.Message{Role: llm.RoleUser, Content: r.Content},
+					HistoryItem{Kind: "user", Text: r.Content},
+				)
 			case string(llm.RoleAssistant):
 				var tcs []llm.ToolCall
 				for _, tc := range r.ToolCalls {
-					tcs = append(tcs, llm.ToolCall{
-						ID:        tc.ID,
-						Name:      tc.Name,
-						Arguments: tc.Arguments,
-					})
+					tcs = append(tcs, llm.ToolCall{ID: tc.ID, Name: tc.Name, Arguments: tc.Arguments})
 				}
-				msgs = append(msgs, llm.Message{
-					Role:      llm.RoleAssistant,
-					Content:   r.Content,
-					Thinking:  r.Thinking,
-					ToolCalls: tcs,
-				})
+				var display []HistoryItem
 				if r.Thinking != "" {
-					items = append(items, HistoryItem{Kind: "thinking", Text: r.Thinking})
+					display = append(display, HistoryItem{Kind: "thinking", Text: r.Thinking})
 				}
 				if r.Content != "" {
-					items = append(items, HistoryItem{Kind: "assistant", Text: r.Content})
+					display = append(display, HistoryItem{Kind: "assistant", Text: r.Content})
 				}
+				appendMessage(llm.Message{
+					Role: llm.RoleAssistant, Content: r.Content, Thinking: r.Thinking, ToolCalls: tcs,
+				}, display...)
 			}
 		case session.TypeToolResult:
-			msgs = append(msgs, llm.Message{
-				Role:       llm.RoleTool,
-				ToolCallID: r.CallID,
-				ToolName:   r.Name,
-				Content:    r.Content,
-				IsError:    r.IsError,
+			appendMessage(llm.Message{
+				Role: llm.RoleTool, ToolCallID: r.CallID, ToolName: r.Name, Content: r.Content, IsError: r.IsError,
+			}, HistoryItem{
+				Kind: "tool", ToolName: r.Name, Target: r.Target, Text: r.Content, IsError: r.IsError,
+				Duration: time.Duration(r.DurationMs) * time.Millisecond, Truncated: r.Truncated,
 			})
-			items = append(items, HistoryItem{
-				Kind:      "tool",
-				ToolName:  r.Name,
-				Target:    r.Target,
-				Text:      r.Content,
-				IsError:   r.IsError,
-				Duration:  time.Duration(r.DurationMs) * time.Millisecond,
-				Truncated: r.Truncated,
-			})
+		case session.TypeCompaction:
+			// Rebuild the same split used by the live engine. Compaction summarizes a
+			// prefix of LLM messages, which is not necessarily every preceding JSONL record.
+			toSummarize, tail := chooseCompactionSplit(msgs)
+			dropped := len(toSummarize)
+			itemStart := len(items)
+			if dropped < len(msgItemStarts) {
+				itemStart = msgItemStarts[dropped]
+			}
+			newStarts := make([]int, 1+len(tail))
+			for i := range tail {
+				newStarts[i+1] = 1 + msgItemStarts[dropped+i] - itemStart
+			}
+			msgs = append([]llm.Message{{
+				Role: llm.RoleUser, Content: "[Earlier conversation summary]\n" + r.Summary,
+			}}, tail...)
+			items = append([]HistoryItem{{Kind: "compaction", Text: r.Summary}}, items[itemStart:]...)
+			msgItemStarts = newStarts
 		}
 	}
 

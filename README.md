@@ -2,14 +2,14 @@
 
 A personal, single-binary Go AI coding agent harness with a tiled Bubble Tea terminal UI, host-side multi-provider LLM orchestration (local and cloud), and hypervisor-level **Docker Sandboxes (SBX)** microVM isolation.
 
-> **Status**: Phase 1 (**Direct Mode MVP**) and **Phase 2A** (host Git service, `approved_tools`, workspace branching, `/git` drawer, interactive approvals) are complete and working end-to-end, along with the full TUI ergonomics backlog (embedded self-docs, `/copy` + highlight-to-copy, semantic themes + rich Markdown/Mermaid). Next on the roadmap: Phase 2B (**bundle-synced Clone Mode** + automated diff/merge review), 2D (pre-baked kits), and 2E (host-mediated web tools) — see [`docs/ROADMAP.md`](docs/ROADMAP.md).
+> **Status**: Phase 1 (**Direct Mode MVP**) and **Phase 2A** (host Git service, `approved_tools`, workspace branching, `/git` drawer, interactive approvals) are complete and working end-to-end, along with the full TUI ergonomics backlog (embedded self-docs, `/copy` + highlight-to-copy, semantic themes + rich Markdown/Mermaid). Next on the roadmap: Phase 2B (**bundle-synced Clone Mode** + automated diff/merge review), 2D (trusted opt-in kits), and 2E (host-mediated web tools) — see [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ### Engineering Docs (for Developers & AI Agents)
 - [`AGENTS.md`](AGENTS.md) — Fast onboarding, build/test commands, non-negotiable security invariants, and package map.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System topology, runtime data flows, Architectural Decision Records (ADRs), and live `sbx` quirks.
 - [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) — Internal Go package APIs, external wire protocols (Docker SBX, OpenAI-compat/OpenRouter, Anthropic, Ollama), and config/JSONL/tool schemas.
 - [`docs/GIT_DESIGN.md`](docs/GIT_DESIGN.md) — Local vs. remote Git architecture, host SSH agent bridging, `~/.oval/worktrees/<repo>/<branch>`, bundle-synced Clone Mode, `approved_tools`, and `/git` drawer spec.
-- [`docs/SANDBOX_KITS.md`](docs/SANDBOX_KITS.md) — Pre-baked sandbox kits (`oval-base`, `oval-go`, `oval-godot` 4.8 headless), build-time smoke tests, and scoped registry egress.
+- [`docs/SANDBOX_KITS.md`](docs/SANDBOX_KITS.md) — Trusted global-only kit selection, opt-in toolchains, verified CLI-create/SDK-attach feasibility, and scoped egress.
 - [`docs/WEB_TOOLS.md`](docs/WEB_TOOLS.md) — Host-mediated `web_search` (LAN SearXNG + Tavily) and SSRF-safe `web_fetch` design.
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — File-level engineering blueprints for Phase 2 (Git, Clone Mode, Worktrees, Kits, Web Tools) and Phase 3 (headless CLI, web/WS daemon, in-VM worker, MCP).
 
@@ -123,7 +123,7 @@ Typing **`/`** opens a live predictive command popup directly above the composer
 | `/stats` | View cumulative **This Session**, **This Project / Sandbox**, **All Projects (Global)**, and **By Model** token, cache %, and `$` cost totals. |
 | `/sandbox [status\|reset\|stop]` | Inspect, recreate, or stop the workspace microVM. |
 | `/copy [code\|all]` | Copy all assistant output since your last prompt (`code` = last fenced code block, `all` = full session transcript). Dragging with the mouse inside Chat, Thinking, Tools, or Help also auto-copies on release. |
-| `/compact [N%\|off]` | Summarize older turns now, or set an automatic post-turn compaction threshold (e.g. `/compact 70%`, `/compact off`). |
+| `/compact [N%\|off]` | Summarize older turns now, or set an automatic compaction threshold checked at turn and tool-batch boundaries (e.g. `/compact 70%`, `/compact off`). |
 | `/new` (or `/clear`) | Start a fresh JSONL session while keeping the sandbox running. |
 | `/help` | Toggle the right-side tabbed guide (**Commands**, **Keys**, **Status**, **Stats**). |
 | `/quit` | Stop (or delete if ephemeral) the sandbox and exit. |
@@ -136,7 +136,7 @@ Typing **`/`** opens a live predictive command popup directly above the composer
 - **`F2`** (or click a side tile) — cycle keyboard scroll focus (`Chat ↔ Thinking ↔ Tools`); **`Alt+↑`/`↓`/`PgUp`/`PgDn`** scrolls the active side tile without leaving the composer
 - **`Tab` / `Shift+Tab`** — autocomplete slash commands or switch tabs in `/help`
 - **`Esc`** — close active right-side drawer, exit tile scroll focus, or dismiss autocomplete popup
-- **`Ctrl+C`** — cancel active turn/tool execution (press twice while idle to quit)
+- **`Ctrl+C`** — cancel active turn/tool execution or manual compaction (press twice while idle to quit)
 
 ---
 
@@ -163,7 +163,7 @@ Typing **`/`** opens a live predictive command popup directly above the composer
 ```
 
 ### Security Trust Boundary
-Repo-local `<project>/.oval/settings.json` may come from an untrusted repository, so `internal/config` strictly ignores repo attempts to define `models` (endpoints/credentials), widen `sandbox.network`, change `sandbox.socket_path`, populate `tools.host_allowlist`, or weaken `approval_policy`.
+Repo-local `<project>/.oval/settings.json` may come from an untrusted repository, so `internal/config` strictly ignores repo attempts to define `models` (endpoints/credentials), select `sandbox.kit`, widen `sandbox.network`, change `sandbox.socket_path`, populate `tools.host_allowlist`, or weaken `approval_policy`.
 
 ### Understanding the Three Persistence Layers
 1. **Your project files** (`~/your-project`) — live on your host (mounted into the VM in Direct Mode); never deleted by `oval`.

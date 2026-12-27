@@ -16,14 +16,62 @@ import (
 	"sync"
 	"time"
 
-	dockersbx "github.com/docker/sandbox-sdk/go"
 	"github.com/LukeKvamme/ovalcode/internal/config"
+	dockersbx "github.com/docker/sandbox-sdk/go"
 )
 
 // SDKProvider implements Provider using the official Docker Sandboxes Go SDK.
 type SDKProvider struct {
-	client     *dockersbx.Client
-	socketPath string
+	client          *dockersbx.Client
+	socketPath      string
+	stateDir        string
+	approvedKitRoot string
+	cli             cliRunner
+	sbxBin          string
+}
+
+// SetStateDir configures the default host-owned directory for sandbox provisioning manifests.
+func (p *SDKProvider) SetStateDir(dir string) {
+	p.stateDir = strings.TrimSpace(dir)
+}
+
+// SetApprovedKitRoot restricts local feature source paths to subdirectories of root.
+func (p *SDKProvider) SetApprovedKitRoot(root string) {
+	p.approvedKitRoot = strings.TrimSpace(root)
+}
+
+func (p *SDKProvider) cliRunner() cliRunner {
+	if p.cli != nil {
+		return p.cli
+	}
+	return execCLIRunner{}
+}
+
+func (p *SDKProvider) sbxBinPath() string {
+	if strings.TrimSpace(p.sbxBin) != "" {
+		return p.sbxBin
+	}
+	return "sbx"
+}
+
+func (p *SDKProvider) manifestStoreFor(spec Spec) (*ManifestStore, error) {
+	dir := strings.TrimSpace(spec.StateDir)
+	if dir == "" {
+		dir = p.stateDir
+	}
+	if dir == "" {
+		return nil, nil
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("sandbox: resolve manifest state dir: %w", err)
+	}
+	if ws := strings.TrimSpace(spec.WorkspaceDir); ws != "" {
+		if absWS, wsErr := filepath.Abs(ws); wsErr == nil && isPathWithin(absDir, absWS) {
+			return nil, fmt.Errorf("sandbox: manifest state dir %q must be host-owned and outside workspace %q", absDir, absWS)
+		}
+	}
+	return NewManifestStore(absDir), nil
 }
 
 // NewSDKProvider connects to the local Docker Sandboxes daemon over Unix socket or Windows named pipe.
@@ -292,11 +340,42 @@ func (p *SDKProvider) Ensure(ctx context.Context, spec Spec) (Instance, error) {
 		return nil, err
 	}
 
-	// Reuse existing persistent workspace sandbox when present.
+	desiredID, err := CanonicalizeIdentity(spec)
+	if err != nil {
+		return nil, err
+	}
+	desiredFP, err := desiredID.Fingerprint()
+	if err != nil {
+		return nil, err
+	}
+	store, err := p.manifestStoreFor(spec)
+	if err != nil {
+		return nil, err
+	}
+
+	// Reuse existing persistent workspace sandbox when present and configuration matches.
 	existing, err := p.client.Sandboxes.GetByDisplayName(ctx, spec.DisplayName)
 	if err == nil {
+		var existingManifest *ProvisioningManifest
+		if store != nil {
+			manifest, loadErr := store.Load(spec.DisplayName)
+			if loadErr != nil {
+				return nil, fmt.Errorf("load provisioning manifest for %q: %w", spec.DisplayName, loadErr)
+			}
+			if cmpErr := CompareManifest(spec.DisplayName, manifest, desiredID); cmpErr != nil {
+				// Never delete, stop, or modify the existing sandbox on mismatch.
+				return nil, cmpErr
+			}
+			existingManifest = manifest
+		}
 		if existing.Status() == dockersbx.SandboxStatusFailed {
+			if existingManifest != nil && len(existingManifest.ScopedRuleIDs) > 0 {
+				_ = RevokeScopedNetworkRules(ctx, p.cliRunner(), p.sbxBinPath(), spec.DisplayName, existingManifest.ScopedRuleIDs)
+			}
 			_ = existing.Delete(ctx)
+			if store != nil {
+				_ = store.Delete(spec.DisplayName)
+			}
 		} else {
 			if existing.Status() != dockersbx.SandboxStatusRunning {
 				if err := existing.Start(ctx); err != nil {
@@ -307,16 +386,28 @@ func (p *SDKProvider) Ensure(ctx context.Context, spec Spec) (Instance, error) {
 			if spec.Mode == ModeClone {
 				workDir = "/workspace"
 			}
+			var ruleIDs []string
+			if existingManifest != nil {
+				ruleIDs = slices.Clone(existingManifest.ScopedRuleIDs)
+			}
 			inst := &SDKInstance{
-				box:     existing,
-				mode:    spec.Mode,
-				workDir: workDir,
+				box:           existing,
+				mode:          spec.Mode,
+				workDir:       workDir,
+				manifestStore: store,
+				cli:           p.cliRunner(),
+				sbxBin:        p.sbxBinPath(),
+				scopedRuleIDs: ruleIDs,
 			}
 			inst.workDir = detectWorkspaceDir(ctx, inst, workDir)
 			return inst, nil
 		}
 	} else if !errors.Is(err, dockersbx.ErrNotFound) {
 		return nil, fmt.Errorf("lookup sandbox %q: %w", spec.DisplayName, err)
+	}
+
+	if len(spec.Features) > 0 {
+		return p.ensureHybrid(ctx, spec, desiredID, desiredFP, store)
 	}
 
 	createOpts, workDir, err := strategy.CreateOptions(spec)
@@ -360,15 +451,29 @@ func (p *SDKProvider) Ensure(ctx context.Context, spec Spec) (Instance, error) {
 	}
 
 	inst := &SDKInstance{
-		box:     box,
-		mode:    spec.Mode,
-		workDir: workDir,
-		policy:  createdPolicy,
+		box:           box,
+		mode:          spec.Mode,
+		workDir:       workDir,
+		policy:        createdPolicy,
+		manifestStore: store,
 	}
 	inst.workDir = detectWorkspaceDir(ctx, inst, workDir)
 	if err := strategy.Prepare(ctx, inst, spec); err != nil {
 		_ = inst.Delete(ctx)
 		return nil, fmt.Errorf("prepare sandbox workspace: %w", err)
+	}
+	if store != nil {
+		if saveErr := store.Save(&ProvisioningManifest{
+			DisplayName: spec.DisplayName,
+			SandboxID:   box.ID(),
+			Fingerprint: desiredFP,
+			Identity:    desiredID,
+			Adapter:     "sdk",
+			CreatedAt:   time.Now().UTC(),
+		}); saveErr != nil {
+			_ = inst.Delete(ctx)
+			return nil, fmt.Errorf("save sandbox provisioning manifest: %w", saveErr)
+		}
 	}
 	return inst, nil
 }
@@ -391,6 +496,8 @@ func detectWorkspaceDir(ctx context.Context, inst *SDKInstance, expected string)
 }
 
 // Reset deletes any existing sandbox for spec and recreates a clean instance.
+// All spec/feature/approval checks run BEFORE deleting the existing sandbox so
+// validation failures never destroy a working workspace sandbox.
 func (p *SDKProvider) Reset(ctx context.Context, spec Spec) (Instance, error) {
 	absDir, err := filepath.Abs(spec.WorkspaceDir)
 	if err != nil {
@@ -404,12 +511,48 @@ func (p *SDKProvider) Reset(ctx context.Context, spec Spec) (Instance, error) {
 		spec.DisplayName = DisplayName(absDir, spec.Mode)
 	}
 
+	// Pre-validate everything before touching the existing sandbox.
+	if _, err := StrategyFor(spec.Mode); err != nil {
+		return nil, err
+	}
+	if _, err := CanonicalizeIdentity(spec); err != nil {
+		return nil, err
+	}
+	if len(spec.Features) > 0 {
+		if !spec.AllowHybridCreate {
+			return nil, ErrHybridCreateNotApproved
+		}
+		if err := ValidateFeatureSources(spec.Features, spec.WorkspaceDir, p.approvedKitRoot); err != nil {
+			return nil, err
+		}
+		if _, err := buildHybridCreateArgs(spec); err != nil {
+			return nil, err
+		}
+	}
+
+	store, err := p.manifestStoreFor(spec)
+	if err != nil {
+		return nil, err
+	}
+	var oldRuleIDs []string
+	if store != nil {
+		if m, loadErr := store.Load(spec.DisplayName); loadErr == nil && m != nil {
+			oldRuleIDs = m.ScopedRuleIDs
+		}
+	}
+
 	if existing, err := p.client.Sandboxes.GetByDisplayName(ctx, spec.DisplayName); err == nil {
 		if delErr := existing.Delete(ctx); delErr != nil {
 			return nil, fmt.Errorf("delete existing sandbox %q: %w", spec.DisplayName, delErr)
 		}
 	} else if !errors.Is(err, dockersbx.ErrNotFound) {
 		return nil, fmt.Errorf("lookup sandbox %q for reset: %w", spec.DisplayName, err)
+	}
+	if len(oldRuleIDs) > 0 {
+		_ = RevokeScopedNetworkRules(ctx, p.cliRunner(), p.sbxBinPath(), spec.DisplayName, oldRuleIDs)
+	}
+	if store != nil {
+		_ = store.Delete(spec.DisplayName)
 	}
 
 	p.deletePoliciesByName(ctx, policyDisplayName(spec.DisplayName))
@@ -494,10 +637,14 @@ func policyDisplayName(sandboxName string) string {
 
 // SDKInstance wraps a live *dockersbx.Sandbox handle.
 type SDKInstance struct {
-	box     *dockersbx.Sandbox
-	mode    Mode
-	workDir string
-	policy  *dockersbx.Policy
+	box           *dockersbx.Sandbox
+	mode          Mode
+	workDir       string
+	policy        *dockersbx.Policy
+	manifestStore *ManifestStore
+	cli           cliRunner
+	sbxBin        string
+	scopedRuleIDs []string
 }
 
 func (i *SDKInstance) ID() string          { return i.box.ID() }
@@ -555,16 +702,20 @@ func (i *SDKInstance) Exec(ctx context.Context, req ExecRequest) (*ExecResult, e
 }
 
 func (i *SDKInstance) NetworkPolicy(ctx context.Context) (NetworkSummary, error) {
-	pol, err := i.box.NetworkPolicy(ctx)
+	return networkSummaryFromSDK(i.box.NetworkPolicy(ctx))
+}
+
+func networkSummaryFromSDK(pol dockersbx.NetworkPolicy, err error) (NetworkSummary, error) {
 	if err != nil {
-		return NetworkSummary{Mode: "unknown"}, err
+		return NetworkSummary{}, err
 	}
-	mode := string(pol.Effective.Mode)
+	mode := strings.TrimSpace(string(pol.Effective.Mode))
 	if mode == "" {
 		mode = "unspecified"
 	}
 	return NetworkSummary{
 		Mode:       mode,
+		Verified:   true,
 		AllowCount: len(pol.Effective.AllowNetworks),
 		DenyCount:  len(pol.Effective.DenyNetworks),
 	}, nil
@@ -575,9 +726,16 @@ func (i *SDKInstance) Stop(ctx context.Context) error {
 }
 
 func (i *SDKInstance) Delete(ctx context.Context) error {
+	name := i.box.DisplayName()
+	if len(i.scopedRuleIDs) > 0 && i.cli != nil {
+		_ = RevokeScopedNetworkRules(ctx, i.cli, i.sbxBin, name, i.scopedRuleIDs)
+	}
 	err := i.box.Delete(ctx)
 	if i.policy != nil {
 		_ = i.policy.Delete(ctx)
+	}
+	if err == nil && i.manifestStore != nil {
+		_ = i.manifestStore.Delete(name)
 	}
 	return err
 }

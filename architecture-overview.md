@@ -133,7 +133,8 @@ Repo-local `.oval/settings.json` may come from an untrusted codebase. Therefore,
 | Setting | Global `~/.oval/settings.json` | Repo `.oval/settings.json` |
 |---|---|---|
 | `default_model`, `default_agent` | Allowed | Allowed (must reference an existing profile name) |
-| `sandbox.kit`, `sandbox.cpus`, `sandbox.memory_mib`, `sandbox.mode` | Allowed | Allowed (bounded by global caps if set) |
+| `sandbox.cpus`, `sandbox.memory_mib`, `sandbox.mode` | Allowed | Allowed (resource requests bounded by global caps if set) |
+| `sandbox.kit` | Allowed | **Ignored** (kit selection/build requires explicit trusted global configuration and user initiation) |
 | `models` (endpoints, `api_key_env`, headers) | Allowed | **Ignored** (prevents credential exfiltration to attacker `base_url`) |
 | `sandbox.network` (egress allowlist) | Allowed | **Ignored** (repo cannot widen sandbox egress) |
 | `tools.host_allowlist` | Allowed | **Ignored** (repo cannot escalate tools to host) |

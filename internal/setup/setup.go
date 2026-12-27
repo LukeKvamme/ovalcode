@@ -153,6 +153,7 @@ const (
 	stepProvider wizardStep = iota
 	stepModel
 	stepSandbox
+	stepKitFeatures
 	stepReview
 	stepProvisionConfirm
 )
@@ -262,6 +263,11 @@ type Model struct {
 	allowHostsIn textinput.Model
 	kitIn        textinput.Model
 
+	// Toolchain / kit features step state
+	kitFeatures []sandbox.FeatureSpec
+	kitSelected map[string]bool
+	kitFeatIdx  int
+
 	// Review & provisioning step state
 	checking      bool
 	checkDone     bool
@@ -333,6 +339,12 @@ func NewModel(opts Options) (*Model, error) {
 		initialStep = stepReview
 	}
 
+	kitFeatures := sandbox.BuiltinFeatures()
+	kitSelected := make(map[string]bool, len(kitFeatures))
+	for _, f := range existing.Sandbox.Features {
+		kitSelected[strings.ToLower(strings.TrimSpace(f))] = true
+	}
+
 	m := &Model{
 		opts:         opts,
 		existing:     existing,
@@ -345,6 +357,8 @@ func NewModel(opts Options) (*Model, error) {
 		networkIdx:   networkIdx,
 		allowHostsIn: allowIn,
 		kitIn:        kitIn,
+		kitFeatures:  kitFeatures,
+		kitSelected:  kitSelected,
 		checking:     opts.SandboxOnly,
 	}
 	m.initModelFields(presets[providerIdx])
@@ -618,6 +632,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateModelStep(msg)
 		case stepSandbox:
 			return m.updateSandboxStep(msg)
+		case stepKitFeatures:
+			return m.updateKitFeaturesStep(msg)
 		case stepReview:
 			return m.updateReviewStep(msg)
 		case stepProvisionConfirm:
@@ -783,11 +799,9 @@ func (m *Model) updateSandboxStep(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	case "enter":
-		m.step = stepReview
-		m.checking = true
-		m.checkDone = false
+		m.step = stepKitFeatures
 		m.formErr = ""
-		return m, m.runSystemCheckCmd()
+		return m, nil
 	}
 
 	var cmd tea.Cmd
@@ -799,14 +813,45 @@ func (m *Model) updateSandboxStep(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+func (m *Model) updateKitFeaturesStep(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.step = stepSandbox
+		m.focusSandboxField(0)
+		return m, nil
+	case "up", "k":
+		if len(m.kitFeatures) > 0 {
+			m.kitFeatIdx = (m.kitFeatIdx - 1 + len(m.kitFeatures)) % len(m.kitFeatures)
+		}
+		return m, nil
+	case "down", "j":
+		if len(m.kitFeatures) > 0 {
+			m.kitFeatIdx = (m.kitFeatIdx + 1) % len(m.kitFeatures)
+		}
+		return m, nil
+	case "space":
+		if m.kitFeatIdx >= 0 && m.kitFeatIdx < len(m.kitFeatures) {
+			name := m.kitFeatures[m.kitFeatIdx].Name
+			m.kitSelected[name] = !m.kitSelected[name]
+		}
+		return m, nil
+	case "enter":
+		m.step = stepReview
+		m.checking = true
+		m.checkDone = false
+		m.formErr = ""
+		return m, m.runSystemCheckCmd()
+	}
+	return m, nil
+}
+
 func (m *Model) updateReviewStep(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
 		if m.opts.SandboxOnly {
 			return m, tea.Quit
 		}
-		m.step = stepSandbox
-		m.focusSandboxField(0)
+		m.step = stepKitFeatures
 		return m, nil
 	case "q":
 		return m, tea.Quit
@@ -938,6 +983,13 @@ func (m *Model) buildSandboxConfig() config.SandboxConfig {
 		kit = config.DefaultKit
 	}
 	sbx.Kit = kit
+	var selected []string
+	for _, f := range m.kitFeatures {
+		if m.kitSelected[f.Name] {
+			selected = append(selected, f.Name)
+		}
+	}
+	sbx.Features = selected
 	return sbx
 }
 
@@ -1078,7 +1130,7 @@ func (m *Model) runSystemCheckCmd() tea.Cmd {
 
 func (m *Model) View() tea.View {
 	boxW := min(82, max(58, m.width-4))
-	stepLabels := []string{"1. Provider", "2. Model", "3. Sandbox", "4. Setup & Save"}
+	stepLabels := []string{"1. Provider", "2. Model", "3. Sandbox", "4. Toolchains", "5. Setup & Save"}
 	activeStepIdx := int(m.step)
 	if m.step == stepProvisionConfirm {
 		activeStepIdx = int(stepReview)
@@ -1105,6 +1157,8 @@ func (m *Model) View() tea.View {
 		body = m.viewModelStep()
 	case stepSandbox:
 		body = m.viewSandboxStep()
+	case stepKitFeatures:
+		body = m.viewKitFeaturesStep()
 	case stepReview:
 		body = m.viewReviewStep()
 	case stepProvisionConfirm:
@@ -1296,7 +1350,34 @@ func (m *Model) viewSandboxStep() string {
 	b.WriteString("\n")
 	b.WriteString(m.styles.muted.Render("Tools execute inside the microVM by default (host_allowlist: [])."))
 	b.WriteString("\n\n")
-	b.WriteString(m.styles.keyHint.Render("Tab/↑/↓ field  •  ←/→/Space toggle  •  Enter review  •  Esc back"))
+	b.WriteString(m.styles.keyHint.Render("Tab/↑/↓ field  •  ←/→/Space toggle  •  Enter toolchains  •  Esc back"))
+	return b.String()
+}
+
+func (m *Model) viewKitFeaturesStep() string {
+	var b strings.Builder
+	b.WriteString(m.styles.subtitle.Render("Select optional sandbox toolchains & CLI tools (installed into microVMs on reset):"))
+	b.WriteString("\n\n")
+	for i, f := range m.kitFeatures {
+		cursor := "  "
+		if i == m.kitFeatIdx {
+			cursor = m.styles.selected.Render("▸ ")
+		}
+		check := m.styles.muted.Render("[ ]")
+		if m.kitSelected[f.Name] {
+			check = m.styles.ok.Render("[x]")
+		}
+		name := m.styles.unselect.Render(f.DisplayName)
+		if i == m.kitFeatIdx {
+			name = m.styles.selected.Render(f.DisplayName)
+		}
+		fmt.Fprintf(&b, "%s%s %s %s\n", cursor, check, name, m.styles.muted.Render("("+f.Name+")"))
+		fmt.Fprintf(&b, "      %s\n", m.styles.muted.Render(f.Description))
+	}
+	b.WriteString("\n")
+	b.WriteString(m.styles.muted.Render("Base sbx/shell already includes git, rg, make, curl, and python3. Existing VMs require `ov --reset-sandbox` or `/sandbox reset`."))
+	b.WriteString("\n\n")
+	b.WriteString(m.styles.keyHint.Render("↑/↓ move  •  Space toggle  •  Enter review  •  Esc back"))
 	return b.String()
 }
 
@@ -1325,6 +1406,11 @@ func (m *Model) viewReviewStep() string {
 	}
 	fmt.Fprintf(&b, "%s mode=%s, lifecycle=%s, network=%s, kit=%s\n",
 		m.styles.label.Render("Sandbox:"), sbx.Mode, sbx.Lifecycle, sbx.Network.DefaultPolicy, sbx.Kit)
+	featSummary := "none (base sbx/shell only)"
+	if len(sbx.Features) > 0 {
+		featSummary = strings.Join(sbx.Features, ", ")
+	}
+	fmt.Fprintf(&b, "%s %s\n", m.styles.label.Render("Toolchains:"), featSummary)
 
 	b.WriteString("\n")
 	if m.checking {

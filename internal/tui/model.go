@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -44,6 +45,7 @@ type EngineClient interface {
 	SetUIPrefs(showThinking, showTools bool) error
 	SetUITheme(themeName string) error
 	SetSandboxLifecycle(lifecycle string) error
+	SetSandboxFeatures(features []string) error
 	ReloadPrompts() (string, error)
 	SetThinking(level string) error
 	Thinking() string
@@ -51,6 +53,7 @@ type EngineClient interface {
 	ListModels(ctx context.Context) ([]string, []llm.ModelInfo, error)
 	CompactHistory(ctx context.Context) error
 	ResetSandbox(ctx context.Context) error
+	WarmSandbox(ctx context.Context, ecosystem string) (*sandbox.WarmResult, error)
 	StopSandbox(ctx context.Context) error
 	SandboxStatus(ctx context.Context) (core.SandboxStatusEvent, error)
 	ClearHistory() error
@@ -87,6 +90,7 @@ type EngineClient interface {
 	GitBranchDiff(ctx context.Context, branch string) (string, error)
 	GitBranchMergePreview(ctx context.Context, branch string) (*git.MergePreview, error)
 	SwitchWorkspace(ctx context.Context, targetDir string) error
+	ResetAndSwitchWorkspace(ctx context.Context, targetDir string) error
 }
 
 type coreEventMsg struct {
@@ -95,8 +99,9 @@ type coreEventMsg struct {
 }
 
 type slashResultMsg struct {
-	output string
-	err    error
+	output     string
+	err        error
+	compaction bool
 }
 
 type modelCatalogMsg struct {
@@ -183,18 +188,18 @@ type App struct {
 	spin       spinner.Model
 
 	// Live telemetry mirrored from core events.
-	workspace     string
-	mode          sandbox.Mode
-	branch        string
-	upstream      string
-	ahead         int
-	behind        int
-	isWorktree    bool
-	dirtyTree     bool
-	modelProfile  string
-	modelName     string
-	thinkingLevel string
-	agentName     string
+	workspace       string
+	mode            sandbox.Mode
+	branch          string
+	upstream        string
+	ahead           int
+	behind          int
+	isWorktree      bool
+	dirtyTree       bool
+	modelProfile    string
+	modelName       string
+	thinkingLevel   string
+	agentName       string
 	sandboxStatus   string
 	networkMode     string
 	contextUsed     int
@@ -210,6 +215,8 @@ type App struct {
 	usageEst        bool
 
 	turnActive       bool
+	compactCancel    context.CancelFunc
+	compactActive    bool
 	expandTools      bool
 	followBottom     bool
 	followThinking   bool
@@ -266,6 +273,9 @@ type App struct {
 	gitBranchDel      *git.Branch
 	gitBranchJumpName string
 	gitBranchJumpWT   string
+	gitResetWTBranch  string
+	gitResetWTPath    string
+	gitResetWTReason  string
 
 	pendingApproval *core.ApprovalRequestedEvent
 
@@ -431,6 +441,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, waitForCoreEvent(a.eng.Events())
 
 	case slashResultMsg:
+		if m.compaction {
+			a.compactActive = false
+			a.compactCancel = nil
+		}
 		if m.err != nil {
 			a.entries = append(a.entries, viewEntry{kind: entryError, text: m.err.Error()})
 		} else if m.output != "" {
@@ -534,6 +548,16 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.gitBranchJumpName = m.branch
 		a.gitBranchJumpWT = m.worktreePath
 		a.gitMode = "confirm_branch_jump_wt"
+		a.gitMsg = ""
+		return a, nil
+
+	case gitWTResetPromptMsg:
+		a.gitLoading = false
+		a.gitTab = 3
+		a.gitResetWTBranch = m.branch
+		a.gitResetWTPath = m.path
+		a.gitResetWTReason = m.reason
+		a.gitMode = "confirm_wt_reset_switch"
 		a.gitMsg = ""
 		return a, nil
 
@@ -724,6 +748,12 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.refreshViewport()
 				return a, nil
 			}
+			if a.compactActive && a.compactCancel != nil {
+				a.compactCancel()
+				a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Cancelling compaction..."})
+				a.refreshViewport()
+				return a, nil
+			}
 			if strings.TrimSpace(a.composer.Value()) != "" {
 				a.composer.Reset()
 				return a, nil
@@ -905,7 +935,7 @@ var slashCommands = []slashCmdMeta{
 	{name: "/settings", desc: "toggle tiles, auto-resume, defaults & sandbox lifecycle", insertText: "/settings", primary: true},
 	{name: "/stats", desc: "cumulative session, project, sandbox & global cost/tokens", insertText: "/stats", primary: true},
 	{name: "/git", desc: "stage, diff, commit, sync, branches & worktrees", insertText: "/git", primary: true},
-	{name: "/sandbox", desc: "manage workspace microVM (status, reset, stop)", insertText: "/sandbox ", primary: true},
+	{name: "/sandbox", desc: "manage workspace microVM (status, warm, reset, stop)", insertText: "/sandbox ", primary: true},
 	{name: "/copy", desc: "copy last agent turn output (/copy, /copy code, /copy all)", insertText: "/copy", primary: true},
 	{name: "/compact", desc: "compact now, or set auto-compact limit (e.g. /compact 70%)", insertText: "/compact", primary: true},
 	{name: "/new", desc: "start a fresh session (keeps sandbox)", insertText: "/new", primary: true},
@@ -1018,9 +1048,9 @@ func (a *App) computeSuggestions() []suggestion {
 
 	// /show-thinking and /show-tools -> show on / off toggles
 	for _, item := range []struct {
-		prefix string
-		active bool
-		onDesc string
+		prefix  string
+		active  bool
+		onDesc  string
 		offDesc string
 	}{
 		{"/show-thinking", a.showThinkingTile, "stream live reasoning in right-side tile", "hide right-side thinking tile"},
@@ -1084,9 +1114,9 @@ func (a *App) computeSuggestions() []suggestion {
 		var out []suggestion
 		for _, pct := range config.AutoCompactPresets {
 			lbl := config.FormatAutoCompactPercent(pct)
-			desc := fmt.Sprintf("auto-compact after turn when context reaches ≥%d%%", pct)
+			desc := fmt.Sprintf("auto-compact at safe boundaries when context reaches ≥%d%%", pct)
 			if pct == 0 {
-				desc = "disable automatic post-turn compaction"
+				desc = "disable automatic compaction"
 			}
 			if argPrefix == "" || strings.HasPrefix(lbl, argPrefix) || strings.HasPrefix(strings.TrimSuffix(lbl, "%"), argPrefix) {
 				out = append(out, suggestion{
@@ -1127,6 +1157,7 @@ func (a *App) computeSuggestions() []suggestion {
 		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/sandbox"))
 		subs := []struct{ name, desc string }{
 			{"status", "inspect running workspace microVM"},
+			{"warm", "temporarily warm dependency caches & restore deny-all"},
 			{"reset", "delete & recreate clean sandbox"},
 			{"stop", "stop microVM (keeps files & caches)"},
 		}
@@ -1775,7 +1806,15 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		return nil
 
 	case "/sandbox":
-		sub := strings.ToLower(strings.TrimSpace(arg))
+		parts := strings.Fields(strings.ToLower(strings.TrimSpace(arg)))
+		sub := ""
+		subArg := ""
+		if len(parts) > 0 {
+			sub = parts[0]
+		}
+		if len(parts) > 1 {
+			subArg = parts[1]
+		}
 		switch sub {
 		case "", "status":
 			return func() tea.Msg {
@@ -1790,10 +1829,33 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 						st.DisplayName, st.SandboxID, st.State, a.mode, st.NetworkMode),
 				}
 			}
+		case "warm":
+			eco := subArg
+			if eco == "" {
+				eco = "auto"
+			}
+			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: fmt.Sprintf("Warming sandbox dependency cache (%s)...", eco)})
+			return func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+				defer cancel()
+				res, err := a.eng.WarmSandbox(ctx, eco)
+				if err != nil {
+					return slashResultMsg{err: err}
+				}
+				names := make([]string, 0, len(res.Plans))
+				for _, p := range res.Plans {
+					names = append(names, p.Ecosystem)
+				}
+				msg := fmt.Sprintf("✓ Warmed %s cache inside sandbox (deny-all restored).", strings.Join(names, ", "))
+				if len(res.TemporaryHosts) > 0 {
+					msg += fmt.Sprintf("\n  Temporary rules opened & revoked: %s", strings.Join(res.TemporaryHosts, ", "))
+				}
+				return slashResultMsg{output: msg}
+			}
 		case "reset":
 			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Resetting workspace sandbox..."})
 			return func() tea.Msg {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 				defer cancel()
 				if err := a.eng.ResetSandbox(ctx); err != nil {
 					return slashResultMsg{err: err}
@@ -1810,20 +1872,26 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 				return slashResultMsg{}
 			}
 		default:
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Usage: /sandbox [status|reset|stop]"})
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Usage: /sandbox [status|warm [auto|go|node|rust|python]|reset|stop]"})
 			return nil
 		}
 
 	case "/compact":
 		if arg == "" {
-			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Compacting conversation history..."})
+			if a.turnActive || a.compactActive {
+				a.entries = append(a.entries, viewEntry{kind: entryError, text: "A turn or compaction is already in progress."})
+				return nil
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			a.compactCancel = cancel
+			a.compactActive = true
+			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Compacting conversation history... (Ctrl+C to cancel)"})
 			return func() tea.Msg {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 				defer cancel()
 				if err := a.eng.CompactHistory(ctx); err != nil {
-					return slashResultMsg{err: err}
+					return slashResultMsg{err: err, compaction: true}
 				}
-				return slashResultMsg{}
+				return slashResultMsg{compaction: true}
 			}
 		}
 		sub := strings.ToLower(strings.TrimSpace(arg))
@@ -1851,7 +1919,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		if pct == 0 {
 			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Auto-compact disabled (saved to ~/.oval/settings.json)."})
 		} else {
-			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: fmt.Sprintf("Auto-compact set to %d%% — conversation will auto-compact after a turn reaches ≥%d%% context (saved to ~/.oval/settings.json).", pct, pct)})
+			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: fmt.Sprintf("Auto-compact set to %d%% — conversation will auto-compact at a safe boundary when context reaches ≥%d%% (saved to ~/.oval/settings.json).", pct, pct)})
 		}
 		return nil
 
@@ -1978,6 +2046,8 @@ func (a *App) renderFooter() string {
 	state := "Idle"
 	if a.turnActive {
 		state = a.spin.View() + " Working"
+	} else if a.compactActive {
+		state = a.spin.View() + " Compacting"
 	}
 	segs = append(segs, state)
 
@@ -2056,7 +2126,7 @@ func (a *App) refreshHelpContent() {
 			row("/sandbox [status|reset|stop]", "Inspect, recreate, or stop workspace microVM"),
 			row("/copy [code|all]", "Copy all assistant output since your last prompt (or last code block / transcript)"),
 			row("/stats", "Cumulative Session / Project / Sandbox / Global cost & tokens"),
-			row("/compact [N%|off]", "Compact now, or set post-turn auto-compact threshold (e.g. /compact 70%)"),
+			row("/compact [N%|off]", "Compact now, or set auto-compact threshold checked at turn/tool boundaries (e.g. /compact 70%)"),
 			row("/new  (or /clear)", "Start a fresh session (keeps sandbox)"),
 			row("/help", "Toggle this side guide"),
 			row("/quit", "Stop sandbox & exit ovalcode"),
@@ -2074,7 +2144,7 @@ func (a *App) refreshHelpContent() {
 			row("Up / Down", "Input history, option picker, or focused tile scroll"),
 			row("Tab / Shift+Tab", "Switch Help tabs or fill option"),
 			row("Esc", "Close Help/Picker, exit tile scroll, or close popup"),
-			row("Ctrl+C", "Cancel active turn (twice when idle quits)"),
+			row("Ctrl+C", "Cancel active turn or compaction (twice when idle quits)"),
 		}, "\n")
 	case 2: // Status
 		sessID, sessPath, msgCount := a.eng.SessionInfo()
@@ -3078,7 +3148,11 @@ func (a *App) scrollSideTile(target, action string) {
 	*follow = vp.AtBottom()
 }
 
-const settingsRowCount = 11
+const settingsBaseRowCount = 11
+
+func settingsTotalRows() int {
+	return settingsBaseRowCount + len(sandbox.BuiltinFeatures())
+}
 
 func (a *App) openSettings() {
 	a.helpOpen = false
@@ -3109,10 +3183,12 @@ func (a *App) updateSettingsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.refreshViewport()
 		return a, nil
 	case "up", "k":
-		a.settingsIdx = (a.settingsIdx - 1 + settingsRowCount) % settingsRowCount
+		total := settingsTotalRows()
+		a.settingsIdx = (a.settingsIdx - 1 + total) % total
 		return a, nil
 	case "down", "j":
-		a.settingsIdx = (a.settingsIdx + 1) % settingsRowCount
+		total := settingsTotalRows()
+		a.settingsIdx = (a.settingsIdx + 1) % total
 		return a, nil
 	case "left", "h":
 		cmd := a.applySettingRow(a.settingsIdx, -1, false)
@@ -3157,7 +3233,7 @@ func (a *App) applySettingRow(row, dir int, activate bool) tea.Cmd {
 		if next == 0 {
 			a.settingsMsg = "✓ Auto-compact turned off (saved to ~/.oval/settings.json)"
 		} else {
-			a.settingsMsg = fmt.Sprintf("✓ Auto-compact set to %d%% after turn (saved)", next)
+			a.settingsMsg = fmt.Sprintf("✓ Auto-compact set to %d%% at safe boundaries (saved)", next)
 		}
 
 	case 2: // Thinking side tile
@@ -3276,6 +3352,35 @@ func (a *App) applySettingRow(row, dir int, activate bool) tea.Cmd {
 			return nil
 		}
 		a.settingsMsg = fmt.Sprintf("✓ Theme set to %s (saved)", next.Name)
+
+	default:
+		features := sandbox.BuiltinFeatures()
+		featIdx := row - settingsBaseRowCount
+		if featIdx < 0 || featIdx >= len(features) {
+			return nil
+		}
+		feat := features[featIdx]
+		var current []string
+		if cfg != nil {
+			current = cfg.Settings.Sandbox.Features
+		}
+		enabled := slices.Contains(current, feat.Name)
+		updated := make([]string, 0, len(current)+1)
+		for _, f := range current {
+			if f != feat.Name {
+				updated = append(updated, f)
+			}
+		}
+		action := "disabled"
+		if !enabled {
+			updated = append(updated, feat.Name)
+			action = "enabled"
+		}
+		if err := a.eng.SetSandboxFeatures(updated); err != nil {
+			a.settingsMsg = "✖ " + err.Error()
+			return nil
+		}
+		a.settingsMsg = fmt.Sprintf("✓ Kit feature %s %s (saved; run /sandbox reset to recreate VM)", feat.DisplayName, action)
 	}
 	return nil
 }
@@ -3530,7 +3635,7 @@ func (a *App) renderSettingsPanel(width, height int) string {
 		{
 			label: "Auto-compact",
 			value: autoCompactVal,
-			desc:  "Auto-compact after turn at >= % context (←/→ or /compact 70%)",
+			desc:  "Auto-compact at safe boundaries at >= % context (←/→ or /compact 70%)",
 		},
 		{
 			label: "Thinking side tile",
@@ -3577,6 +3682,18 @@ func (a *App) renderSettingsPanel(width, height int) string {
 			value: badgeVal(a.themeName),
 			desc:  "Live UI/Markdown/diagram theme (←/→ or ~/.oval/themes/*.json)",
 		},
+	}
+
+	var enabledFeatures []string
+	if cfg != nil {
+		enabledFeatures = cfg.Settings.Sandbox.Features
+	}
+	for _, feat := range sandbox.BuiltinFeatures() {
+		rows = append(rows, settingRow{
+			label: "Kit: " + feat.DisplayName,
+			value: badgeBool(slices.Contains(enabledFeatures, feat.Name)),
+			desc:  feat.Description + " (requires /sandbox reset)",
+		})
 	}
 
 	// Window visible rows so small terminals never clip selected rows or the status footer.

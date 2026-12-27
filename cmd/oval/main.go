@@ -123,9 +123,13 @@ func run(args []string) error {
 		return err
 	}
 
-	sbxProvider, err := sandbox.NewSDKProvider(cfg.Settings.Sandbox.SocketPath)
-	if err != nil {
-		return err
+	var sbxProvider sandbox.Provider
+	if sdkProv, err := sandbox.NewSDKProvider(cfg.Settings.Sandbox.SocketPath); err != nil {
+		sbxProvider = sandbox.NewUnavailableProvider(err)
+	} else {
+		sdkProv.SetStateDir(filepath.Join(cfg.GlobalDir, "sandboxes"))
+		sdkProv.SetApprovedKitRoot(filepath.Join(cfg.GlobalDir, "kits"))
+		sbxProvider = sdkProv
 	}
 
 	var resumePath string
@@ -721,6 +725,14 @@ func checkLLMProfile(name string, prof config.ModelProfile) {
 }
 
 func reportStartupFailure(ctx context.Context, prov sandbox.Provider, startErr error) {
+	if errors.Is(startErr, sandbox.ErrProvisioningMismatch) {
+		fmt.Fprintf(os.Stderr, "oval: %v\n", startErr)
+		return
+	}
+	if errors.Is(startErr, sandbox.ErrHybridCreateNotApproved) {
+		fmt.Fprintf(os.Stderr, "oval: %v\n  Run `oval --reset-sandbox` to explicitly build and create the workspace sandbox with your configured ~/.oval/settings.json sandbox.features.\n", startErr)
+		return
+	}
 	fmt.Fprintf(os.Stderr, "oval: failed to start workspace sandbox\n  %v\n", startErr)
 	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

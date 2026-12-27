@@ -13,19 +13,45 @@ import (
 // MockProvider is an in-process test implementation of Provider that executes commands
 // inside a controlled local directory without requiring a live Docker Sandboxes daemon.
 type MockProvider struct {
-	mu           sync.Mutex
-	instances    map[string]*MockInstance
-	PreflightErr error
-	NetworkMode  string
-	CreateCount  int
-	ResetCount   int
+	mu               sync.Mutex
+	instances        map[string]*MockInstance
+	manifests        map[string]*ProvisioningManifest
+	PreflightErr     error
+	NetworkMode      string
+	NetworkPolicyErr error
+	CreateCount      int
+	ResetCount       int
 }
 
 func NewMockProvider() *MockProvider {
 	return &MockProvider{
 		instances:   map[string]*MockInstance{},
+		manifests:   map[string]*ProvisioningManifest{},
 		NetworkMode: "deny_all",
 	}
+}
+
+// SeedLegacyInstance registers a pre-existing sandbox with no provisioning manifest
+// so tests can verify conservative legacy mismatch handling.
+func (p *MockProvider) SeedLegacyInstance(workspaceDir string, mode Mode) *MockInstance {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	absDir, _ := filepath.Abs(workspaceDir)
+	if mode == "" {
+		mode = ModeDirect
+	}
+	name := DisplayName(absDir, mode)
+	inst := &MockInstance{
+		id:          "legacy-" + name,
+		displayName: name,
+		mode:        mode,
+		workDir:     absDir,
+		status:      "stopped",
+		networkMode: p.NetworkMode,
+	}
+	p.instances[name] = inst
+	delete(p.manifests, name)
+	return inst
 }
 
 func (p *MockProvider) Preflight(context.Context) (*PreflightReport, error) {
@@ -59,7 +85,20 @@ func (p *MockProvider) Ensure(_ context.Context, spec Spec) (Instance, error) {
 		name = DisplayName(absDir, mode)
 	}
 
+	desiredID, err := CanonicalizeIdentity(spec)
+	if err != nil {
+		return nil, err
+	}
+	desiredFP, err := desiredID.Fingerprint()
+	if err != nil {
+		return nil, err
+	}
+
 	if existing, ok := p.instances[name]; ok {
+		if cmpErr := CompareManifest(name, p.manifests[name], desiredID); cmpErr != nil {
+			// Never delete or mutate the existing sandbox on mismatch.
+			return nil, cmpErr
+		}
 		existing.mu.Lock()
 		existing.status = "running"
 		existing.mu.Unlock()
@@ -68,14 +107,23 @@ func (p *MockProvider) Ensure(_ context.Context, spec Spec) (Instance, error) {
 
 	p.CreateCount++
 	inst := &MockInstance{
-		id:          "mock-" + name,
-		displayName: name,
-		mode:        mode,
-		workDir:     absDir,
-		status:      "running",
-		networkMode: p.NetworkMode,
+		id:               "mock-" + name,
+		displayName:      name,
+		mode:             mode,
+		workDir:          absDir,
+		status:           "running",
+		networkMode:      p.NetworkMode,
+		networkPolicyErr: p.NetworkPolicyErr,
 	}
 	p.instances[name] = inst
+	p.manifests[name] = &ProvisioningManifest{
+		DisplayName: name,
+		SandboxID:   inst.id,
+		Fingerprint: desiredFP,
+		Identity:    desiredID,
+		Adapter:     "mock",
+		CreatedAt:   time.Now().UTC(),
+	}
 	return inst, nil
 }
 
@@ -95,6 +143,7 @@ func (p *MockProvider) Reset(ctx context.Context, spec Spec) (Instance, error) {
 		name = DisplayName(absDir, mode)
 	}
 	delete(p.instances, name)
+	delete(p.manifests, name)
 	p.ResetCount++
 	p.mu.Unlock()
 	return p.Ensure(ctx, spec)
@@ -102,15 +151,16 @@ func (p *MockProvider) Reset(ctx context.Context, spec Spec) (Instance, error) {
 
 // MockInstance executes commands inside workDir for deterministic unit and integration tests.
 type MockInstance struct {
-	mu          sync.Mutex
-	id          string
-	displayName string
-	mode        Mode
-	workDir     string
-	status      string
-	networkMode string
-	StopCalls   int
-	DeleteCalls int
+	mu               sync.Mutex
+	id               string
+	displayName      string
+	mode             Mode
+	workDir          string
+	status           string
+	networkMode      string
+	networkPolicyErr error
+	StopCalls        int
+	DeleteCalls      int
 }
 
 func (m *MockInstance) ID() string          { return m.id }
@@ -173,11 +223,14 @@ func (m *MockInstance) Exec(ctx context.Context, req ExecRequest) (*ExecResult, 
 }
 
 func (m *MockInstance) NetworkPolicy(context.Context) (NetworkSummary, error) {
+	if m.networkPolicyErr != nil {
+		return NetworkSummary{}, m.networkPolicyErr
+	}
 	mode := m.networkMode
 	if mode == "" {
 		mode = "deny_all"
 	}
-	return NetworkSummary{Mode: mode}, nil
+	return NetworkSummary{Mode: mode, Verified: true}, nil
 }
 
 func (m *MockInstance) Stop(context.Context) error {
