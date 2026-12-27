@@ -2073,6 +2073,17 @@ func (e *Engine) buildApprovalEvent(ctx context.Context, tc llm.ToolCall, target
 		Summary:  fmt.Sprintf("Run %s (%s): %s", tc.Name, target, formatArgsPreview(tc.Arguments)),
 	}
 	switch tc.Name {
+	case "sandbox_warm":
+		var args struct {
+			Ecosystem string `json:"ecosystem"`
+		}
+		_ = json.Unmarshal(tc.Arguments, &args)
+		if plans, err := sandbox.DetectWarmPlans(e.cfg.WorkspaceDir, args.Ecosystem); err == nil {
+			summary, details := sandbox.FormatWarmApprovalPreview(plans)
+			ev.Summary = summary
+			ev.Warning = "Temporarily opens outbound registry access (revoked immediately after download). Inspect packages below before approving."
+			ev.Diff = details
+		}
 	case "git_push":
 		var args struct {
 			Remote string `json:"remote"`

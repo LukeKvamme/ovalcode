@@ -1,7 +1,9 @@
 package sandbox
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -19,6 +21,7 @@ type WarmPlan struct {
 	Hosts     []string
 	Command   string
 	Args      []string
+	Packages  []string
 }
 
 // WarmResult summarizes a completed dependency-cache warming run.
@@ -63,6 +66,7 @@ func DetectWarmPlans(workspaceDir, ecosystem string) ([]WarmPlan, error) {
 				Hosts:     []string{"proxy.golang.org", "sum.golang.org"},
 				Command:   "go",
 				Args:      []string{"mod", "download"},
+				Packages:  parseGoModPackages(filepath.Join(absWS, "go.mod")),
 			})
 		}
 	}
@@ -75,6 +79,7 @@ func DetectWarmPlans(workspaceDir, ecosystem string) ([]WarmPlan, error) {
 				Hosts:     []string{"registry.npmjs.org"},
 				Command:   "npm",
 				Args:      []string{"ci", "--ignore-scripts"},
+				Packages:  parsePackageJSONPackages(filepath.Join(absWS, "package.json")),
 			})
 		} else if fileExists("package.json") {
 			plans = append(plans, WarmPlan{
@@ -83,6 +88,7 @@ func DetectWarmPlans(workspaceDir, ecosystem string) ([]WarmPlan, error) {
 				Hosts:     []string{"registry.npmjs.org"},
 				Command:   "npm",
 				Args:      []string{"install", "--ignore-scripts"},
+				Packages:  parsePackageJSONPackages(filepath.Join(absWS, "package.json")),
 			})
 		}
 	}
@@ -95,6 +101,7 @@ func DetectWarmPlans(workspaceDir, ecosystem string) ([]WarmPlan, error) {
 				Hosts:     []string{"crates.io", "index.crates.io", "static.crates.io"},
 				Command:   "cargo",
 				Args:      []string{"fetch"},
+				Packages:  parseCargoTomlPackages(filepath.Join(absWS, "Cargo.toml")),
 			})
 		}
 	}
@@ -107,6 +114,7 @@ func DetectWarmPlans(workspaceDir, ecosystem string) ([]WarmPlan, error) {
 				Hosts:     []string{"files.pythonhosted.org", "pypi.org"},
 				Command:   "uv",
 				Args:      []string{"sync", "--frozen", "--no-install-project"},
+				Packages:  parsePyprojectPackages(filepath.Join(absWS, "pyproject.toml")),
 			})
 		} else if fileExists("pyproject.toml") {
 			plans = append(plans, WarmPlan{
@@ -115,11 +123,232 @@ func DetectWarmPlans(workspaceDir, ecosystem string) ([]WarmPlan, error) {
 				Hosts:     []string{"files.pythonhosted.org", "pypi.org"},
 				Command:   "uv",
 				Args:      []string{"sync", "--no-install-project"},
+				Packages:  parsePyprojectPackages(filepath.Join(absWS, "pyproject.toml")),
 			})
 		}
 	}
 
 	return plans, nil
+}
+
+// parseGoModPackages extracts require (and replace) entries from go.mod for user audit.
+func parseGoModPackages(path string) []string {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	var pkgs []string
+	inRequire := false
+	inReplace := false
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "//") {
+			continue
+		}
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			comment := strings.TrimSpace(line[idx+2:])
+			line = strings.TrimSpace(line[:idx])
+			if line == "" {
+				continue
+			}
+			_ = comment
+		}
+		if strings.HasPrefix(line, "require (") || line == "require(" {
+			inRequire = true
+			continue
+		}
+		if strings.HasPrefix(line, "replace (") || line == "replace(" {
+			inReplace = true
+			continue
+		}
+		if line == ")" {
+			inRequire = false
+			inReplace = false
+			continue
+		}
+		if strings.HasPrefix(line, "require ") {
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "require "))
+			if rest != "" {
+				pkgs = append(pkgs, rest)
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "replace ") {
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "replace "))
+			if rest != "" {
+				pkgs = append(pkgs, "replace "+rest)
+			}
+			continue
+		}
+		if inRequire {
+			pkgs = append(pkgs, line)
+		} else if inReplace {
+			pkgs = append(pkgs, "replace "+line)
+		}
+	}
+	return pkgs
+}
+
+// parsePackageJSONPackages extracts dependency names and version specs from package.json.
+func parsePackageJSONPackages(path string) []string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var doc struct {
+		Dependencies         map[string]string `json:"dependencies"`
+		DevDependencies      map[string]string `json:"devDependencies"`
+		OptionalDependencies map[string]string `json:"optionalDependencies"`
+		PeerDependencies     map[string]string `json:"peerDependencies"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil
+	}
+	seen := make(map[string]string)
+	for _, m := range []map[string]string{doc.Dependencies, doc.DevDependencies, doc.OptionalDependencies, doc.PeerDependencies} {
+		for k, v := range m {
+			if _, exists := seen[k]; !exists {
+				seen[k] = v
+			}
+		}
+	}
+	names := make([]string, 0, len(seen))
+	for k := range seen {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	out := make([]string, 0, len(names))
+	for _, k := range names {
+		out = append(out, k+"@"+seen[k])
+	}
+	return out
+}
+
+// parseCargoTomlPackages extracts crate names from [dependencies], [dev-dependencies], and [build-dependencies].
+func parseCargoTomlPackages(path string) []string {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	var pkgs []string
+	inDeps := false
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if idx := strings.Index(line, "#"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			sec := strings.TrimSpace(line[1 : len(line)-1])
+			inDeps = sec == "dependencies" || sec == "dev-dependencies" || sec == "build-dependencies" ||
+				strings.HasSuffix(sec, ".dependencies") || strings.HasSuffix(sec, ".dev-dependencies")
+			continue
+		}
+		if !inDeps {
+			continue
+		}
+		if eq := strings.Index(line, "="); eq > 0 {
+			name := strings.TrimSpace(line[:eq])
+			val := strings.TrimSpace(line[eq+1:])
+			if name != "" {
+				pkgs = append(pkgs, name+" = "+val)
+			}
+		}
+	}
+	return pkgs
+}
+
+// parsePyprojectPackages extracts quoted dependency strings from pyproject.toml's dependencies array.
+func parsePyprojectPackages(path string) []string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var pkgs []string
+	inArray := false
+	sc := bufio.NewScanner(strings.NewReader(string(raw)))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if idx := strings.Index(line, "#"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		if line == "" {
+			continue
+		}
+		if !inArray {
+			if strings.HasPrefix(line, "dependencies") && strings.Contains(line, "=") && strings.Contains(line, "[") {
+				rest := line[strings.Index(line, "[")+1:]
+				if end := strings.Index(rest, "]"); end >= 0 {
+					pkgs = append(pkgs, extractQuotedStrings(rest[:end])...)
+				} else {
+					pkgs = append(pkgs, extractQuotedStrings(rest)...)
+					inArray = true
+				}
+			}
+			continue
+		}
+		if end := strings.Index(line, "]"); end >= 0 {
+			pkgs = append(pkgs, extractQuotedStrings(line[:end])...)
+			inArray = false
+		} else {
+			pkgs = append(pkgs, extractQuotedStrings(line)...)
+		}
+	}
+	return pkgs
+}
+
+func extractQuotedStrings(s string) []string {
+	var out []string
+	for i := 0; i < len(s); i++ {
+		q := s[i]
+		if q != '"' && q != '\'' {
+			continue
+		}
+		end := strings.IndexByte(s[i+1:], q)
+		if end < 0 {
+			break
+		}
+		val := strings.TrimSpace(s[i+1 : i+1+end])
+		if val != "" {
+			out = append(out, val)
+		}
+		i = i + 1 + end
+	}
+	return out
+}
+
+// FormatWarmApprovalPreview formats a human-auditable summary of hosts, commands,
+// and every package declared in the detected manifests for the TUI approval banner.
+func FormatWarmApprovalPreview(plans []WarmPlan) (summary string, details string) {
+	if len(plans) == 0 {
+		return "Warm sandbox dependency cache (no supported manifests detected)", ""
+	}
+	var ecos []string
+	var hosts []string
+	var lines []string
+	for _, p := range plans {
+		ecos = append(ecos, fmt.Sprintf("%s (%s)", p.Ecosystem, p.Manifest))
+		hosts = append(hosts, p.Hosts...)
+		lines = append(lines, fmt.Sprintf("%s [%s %s] — %d package(s):", p.Manifest, p.Command, strings.Join(p.Args, " "), len(p.Packages)))
+		if len(p.Packages) == 0 {
+			lines = append(lines, "  (no direct packages listed in manifest)")
+		} else {
+			for _, pkg := range p.Packages {
+				lines = append(lines, "  "+pkg)
+			}
+		}
+	}
+	hosts = normalizeAllowHosts(hosts)
+	summary = fmt.Sprintf("Warm cache: %s — temp hosts: %s", strings.Join(ecos, ", "), strings.Join(hosts, ", "))
+	return summary, strings.Join(lines, "\n")
 }
 
 // addTemporaryScopedAllowRules adds sandbox-scoped TCP allow rules ONLY for hosts that

@@ -95,3 +95,83 @@ func TestAddTemporaryScopedAllowRulesPreservesPreExistingAndRevokesOnlyNew(t *te
 		t.Fatalf("rmCalls = %v, want only [rule-sum.golang.org] (preserving user-permanent-go-proxy)", runner.rmCalls)
 	}
 }
+
+func TestWarmManifestPackageParsingAndPreview(t *testing.T) {
+	ws := t.TempDir()
+
+	goMod := `module example.com/app
+
+go 1.27.0
+
+require (
+	charm.land/bubbletea/v2 v2.0.2
+	github.com/docker/sandbox-sdk/go v0.0.0-20261218185311-f9ea517be02f // indirect
+)
+
+replace evil.example/x => ../local
+`
+	pkgJSON := `{"dependencies":{"react":"^19.0.0"},"devDependencies":{"vitest":"^3.0.0"}}`
+	cargoToml := `[package]
+name = "demo"
+[dependencies]
+serde = "1.0"
+tokio = { version = "1", features = ["full"] }
+`
+	pyproject := `[project]
+name = "demo"
+dependencies = [
+    "httpx>=0.27",
+    "pydantic>=2.0",
+]
+`
+	for name, content := range map[string]string{
+		"go.mod":         goMod,
+		"package.json":   pkgJSON,
+		"Cargo.toml":     cargoToml,
+		"pyproject.toml": pyproject,
+	} {
+		if err := os.WriteFile(filepath.Join(ws, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	plans, err := DetectWarmPlans(ws, "auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary, details := FormatWarmApprovalPreview(plans)
+	for _, want := range []string{
+		"proxy.golang.org",
+		"registry.npmjs.org",
+		"crates.io",
+		"pypi.org",
+	} {
+		if !containsString(summary, want) {
+			t.Errorf("summary missing %q:\n%s", want, summary)
+		}
+	}
+	for _, want := range []string{
+		"charm.land/bubbletea/v2 v2.0.2",
+		"replace evil.example/x => ../local",
+		"react@^19.0.0",
+		"vitest@^3.0.0",
+		`serde = "1.0"`,
+		"httpx>=0.27",
+		"pydantic>=2.0",
+	} {
+		if !containsString(details, want) {
+			t.Errorf("details missing %q:\n%s", want, details)
+		}
+	}
+}
+
+func containsString(haystack, needle string) bool {
+	return len(needle) == 0 || (len(haystack) >= len(needle) && (func() bool {
+		for i := 0; i <= len(haystack)-len(needle); i++ {
+			if haystack[i:i+len(needle)] == needle {
+				return true
+			}
+		}
+		return false
+	})())
+}
