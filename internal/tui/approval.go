@@ -44,7 +44,7 @@ func (a *App) updateApprovalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a.eng.RespondApproval(req.ID, core.ApprovalAllowSession)
-		a.entries = append(a.entries, viewEntry{
+		a.appendLocalEntry(viewEntry{
 			kind: entryInfo,
 			text: fmt.Sprintf("Approved %s for this session.", req.ToolName),
 		})

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1108,5 +1109,106 @@ done:
 	}
 	if truncWarn == nil || !strings.Contains(truncWarn.Message, "mid-thinking") || !strings.Contains(truncWarn.Message, "4096") {
 		t.Fatalf("expected clear mid-thinking output_truncated WarningEvent, got %+v", truncWarn)
+	}
+}
+
+func TestEngineEmitLosslessCoalescingUnderHighThroughputBurst(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {
+			Dialect: config.DialectOpenAICompat,
+			BaseURL: "http://localhost:9999/v1",
+			Model:   "fast-qwen-200tps",
+		},
+	}
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a burst of 1500 thinking tokens + 1500 text tokens — far beyond the 256-slot channel buffer.
+	var wantThinking, wantText strings.Builder
+	stream := make([]llm.StreamEvent, 0, 3002)
+	for i := 0; i < 1500; i++ {
+		tok := fmt.Sprintf("T%04d ", i)
+		wantThinking.WriteString(tok)
+		stream = append(stream, llm.StreamEvent{Type: llm.EventThinkingDelta, Thinking: tok})
+	}
+	for i := 0; i < 1500; i++ {
+		tok := fmt.Sprintf("W%04d ", i)
+		wantText.WriteString(tok)
+		stream = append(stream, llm.StreamEvent{Type: llm.EventTextDelta, Text: tok})
+	}
+	stream = append(stream, llm.StreamEvent{Type: llm.EventDone, StopReason: "stop"})
+
+	scripted := &scriptedProvider{
+		profile: cfg.Settings.Models["test-model"],
+		turns:   [][]llm.StreamEvent{stream},
+	}
+
+	eng, err := NewEngine(Options{
+		Config:          cfg,
+		SandboxProvider: sandbox.NewMockProvider(),
+		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
+			return scripted, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(ctx) }()
+	<-eng.Events() // SessionReadyEvent
+
+	if err := eng.SendMessage("stream fast"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deliberately delay consuming so the 256-slot channel fills and exercises the
+	// lossless coalescing backlog queue (previously this silently dropped tokens!).
+	time.Sleep(50 * time.Millisecond)
+
+	var (
+		gotThinking strings.Builder
+		gotText     strings.Builder
+		sawText     bool
+		turnDone    bool
+	)
+	for !turnDone {
+		select {
+		case ev := <-eng.Events():
+			switch e := ev.(type) {
+			case ThinkingDeltaEvent:
+				if sawText {
+					t.Fatalf("out-of-order ThinkingDeltaEvent received after TextDeltaEvent")
+				}
+				gotThinking.WriteString(e.Text)
+			case TextDeltaEvent:
+				sawText = true
+				gotText.WriteString(e.Text)
+			case TurnFinishedEvent:
+				turnDone = true
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out draining burst events (TurnFinishedEvent lost?)")
+		}
+	}
+
+	if gotThinking.String() != wantThinking.String() {
+		t.Fatalf("thinking stream corrupted or truncated: got len=%d want len=%d", gotThinking.Len(), wantThinking.Len())
+	}
+	if gotText.String() != wantText.String() {
+		t.Fatalf("assistant text stream corrupted or truncated: got len=%d want len=%d", gotText.Len(), wantText.Len())
 	}
 }

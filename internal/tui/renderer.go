@@ -1,0 +1,1245 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+
+	"github.com/LukeKvamme/ovalcode/internal/core"
+)
+
+// defaultRenderCooldown caps background render frequency during high-speed token bursts
+// (~200 tok/s -> ~45-60 fps) so consecutive SSE deltas naturally batch into smooth frames.
+const defaultRenderCooldown = 18 * time.Millisecond
+
+// paneMask identifies which rendered viewports need a render pass.
+type paneMask uint8
+
+const (
+	paneChat paneMask = 1 << iota
+	paneThinking
+	paneTools
+	paneAll = paneChat | paneThinking | paneTools
+)
+
+// renderDoneMsg carries a completed off-thread render frame back to Bubble Tea Update().
+type renderDoneMsg struct {
+	version  uint64
+	themeGen int
+
+	hasChat bool
+	chatW   int
+	chatOut string
+
+	hasThinking bool
+	thinkW      int
+	thinkOut    string
+
+	hasTools bool
+	toolsW   int
+	toolsOut string
+
+	// Synced lightweight metadata for tile headers so View() never touches raw text buffers.
+	toolCount      int
+	toolRunning    bool
+	streamingThink bool
+}
+
+// streamEntry is the lossless raw-text representation stored inside streamPipeline.
+// Active streaming entries append to buf (O(1) amortized strings.Builder) instead of
+// reallocating strings on every token.
+type streamEntry struct {
+	id        uint64
+	rev       uint64
+	kind      entryKind
+	buf       strings.Builder
+	callID    string
+	toolName  string
+	target    string
+	args      string
+	running   bool
+	isError   bool
+	exitCode  int
+	duration  time.Duration
+	truncated bool
+}
+
+func (e *streamEntry) appendText(s string) {
+	if s == "" {
+		return
+	}
+	e.buf.WriteString(s)
+	e.rev++
+}
+
+// entrySnap is an immutable value snapshot of one streamEntry passed to the renderer.
+type entrySnap struct {
+	id        uint64
+	rev       uint64
+	kind      entryKind
+	text      string
+	callID    string
+	toolName  string
+	target    string
+	args      string
+	running   bool
+	isError   bool
+	exitCode  int
+	duration  time.Duration
+	truncated bool
+}
+
+// renderConfig captures layout & styling parameters used by the background renderer.
+type renderConfig struct {
+	ready              bool
+	chatW              int // a.viewport.Width()
+	thinkW             int // a.thinkingVP.Width()
+	toolsW             int // a.toolsVP.Width()
+	railOpen           bool
+	showThinkingTile   bool
+	showToolsTile      bool
+	expandTools        bool
+	turnActive         bool
+	thinkingLevel      string
+	theme              theme
+	themeGen           int
+	hideInlineThinking bool
+	hideInlineTools    bool
+}
+
+type renderSnapshot struct {
+	version uint64
+	// resetGen increments on every entry-list reset so paneRenderer can drop stale cache.
+	resetGen uint64
+	dirty    paneMask
+	cfg      renderConfig
+	entries  []entrySnap
+}
+
+// entryCacheKey uniquely identifies a cached rendered block for one entry in one pane.
+type entryCacheKey struct {
+	id          uint64
+	pane        paneMask
+	width       int
+	themeGen    int
+	expandTools bool
+	streaming   bool
+}
+
+// cachedBlock stores one finalized rendered block.
+//
+// Invalidation relies on `rev` alone: every raw-text/metadata mutation inside
+// streamPipeline bumps the owning entry's revision under p.mu, and a render pass
+// validates hits by comparing (cacheKey, rev). Hashing the entry text on every frame
+// would walk the whole session's bytes per frame and restore O(N^2) work.
+type cachedBlock struct {
+	rev      uint64
+	rendered string
+}
+
+// paneRenderer performs Markdown parsing, syntax highlighting, word wrapping, and
+// per-entry caching completely off the Bubble Tea thread. Owned exclusively by the
+// single-flight render goroutine in async mode (or App in synchronous unit-test mode).
+type paneRenderer struct {
+	cache    map[entryCacheKey]cachedBlock
+	lastW    int
+	lastThW  int
+	lastTlW  int
+	lastTGen int
+	// lastResetGen tracks the pipeline entry-list generation. Any entry-list reset
+	// (/new, /clear, session switch, workspace switch) hands out fresh entry IDs, so every
+	// cached block belonging to the previous list is unreachable and must be dropped to keep
+	// long-lived processes from retaining rendered blocks across many sessions.
+	lastResetGen uint64
+	// Metrics exposed for unit tests verifying O(1) cache reuse on finalized entries.
+	cacheHits   uint64
+	cacheMisses uint64
+}
+
+func newPaneRenderer() *paneRenderer {
+	return &paneRenderer{
+		cache: make(map[entryCacheKey]cachedBlock, 64),
+	}
+}
+
+func (r *paneRenderer) invalidateAll() {
+	clear(r.cache)
+}
+
+func (r *paneRenderer) invalidatePane(p paneMask) {
+	for k := range r.cache {
+		if k.pane == p {
+			delete(r.cache, k)
+		}
+	}
+}
+
+// render computes the requested dirty panes for snap, reusing cached finalized entries
+// so streaming turns are O(active_entry) instead of O(N²).
+func (r *paneRenderer) render(snap renderSnapshot) renderDoneMsg {
+	cfg := snap.cfg
+	// Entry-list reset (new session/workspace, /new, /clear) mints fresh entry IDs, so every
+	// cached block from the previous list is unreachable garbage. Drop the whole cache.
+	if snap.resetGen != r.lastResetGen {
+		r.invalidateAll()
+		r.lastResetGen = snap.resetGen
+		r.lastW, r.lastThW, r.lastTlW, r.lastTGen = 0, 0, 0, 0
+	}
+	if cfg.themeGen != r.lastTGen {
+		r.invalidateAll()
+		r.lastTGen = cfg.themeGen
+	}
+	if cfg.chatW != r.lastW {
+		r.invalidatePane(paneChat)
+		r.lastW = cfg.chatW
+	}
+	if cfg.thinkW != r.lastThW {
+		r.invalidatePane(paneThinking)
+		r.lastThW = cfg.thinkW
+	}
+	if cfg.toolsW != r.lastTlW {
+		r.invalidatePane(paneTools)
+		r.lastTlW = cfg.toolsW
+	}
+
+	toolCount := 0
+	toolRunning := false
+	for i := range snap.entries {
+		if snap.entries[i].kind == entryTool {
+			toolCount++
+			if snap.entries[i].running {
+				toolRunning = true
+			}
+		}
+	}
+
+	msg := renderDoneMsg{
+		version:        snap.version,
+		themeGen:       cfg.themeGen,
+		toolCount:      toolCount,
+		toolRunning:    toolRunning,
+		streamingThink: cfg.turnActive && len(snap.entries) > 0 && snap.entries[len(snap.entries)-1].kind == entryThinking,
+	}
+	if !cfg.ready {
+		return msg
+	}
+
+	if snap.dirty&paneChat != 0 {
+		msg.hasChat = true
+		msg.chatW = cfg.chatW
+		msg.chatOut = r.renderChatPane(snap.entries, cfg)
+	}
+	if snap.dirty&paneThinking != 0 && cfg.showThinkingTile {
+		msg.hasThinking = true
+		msg.thinkW = cfg.thinkW
+		msg.thinkOut = r.renderThinkingPane(snap.entries, cfg)
+	}
+	if snap.dirty&paneTools != 0 && cfg.showToolsTile {
+		msg.hasTools = true
+		msg.toolsW = cfg.toolsW
+		msg.toolsOut = r.renderToolsPane(snap.entries, cfg)
+	}
+	return msg
+}
+
+func (r *paneRenderer) renderChatPane(entries []entrySnap, cfg renderConfig) string {
+	w := max(20, cfg.chatW-1)
+	blocks := make([]string, 0, len(entries))
+	for i := range entries {
+		ent := &entries[i]
+		if ent.kind == entryThinking && cfg.hideInlineThinking {
+			continue
+		}
+		if ent.kind == entryTool && cfg.hideInlineTools {
+			continue
+		}
+		isStreaming := cfg.turnActive && i == len(entries)-1 && ent.kind == entryAssistant
+		blocks = append(blocks, r.renderChatEntryCached(ent, w, cfg, isStreaming))
+	}
+	return strings.Join(blocks, "\n\n")
+}
+
+func (r *paneRenderer) renderChatEntryCached(ent *entrySnap, w int, cfg renderConfig, streaming bool) string {
+	key := entryCacheKey{
+		id:          ent.id,
+		pane:        paneChat,
+		width:       w,
+		themeGen:    cfg.themeGen,
+		expandTools: cfg.expandTools,
+		streaming:   streaming,
+	}
+	if ent.id != 0 {
+		if c, ok := r.cache[key]; ok && c.rev == ent.rev {
+			r.cacheHits++
+			return c.rendered
+		}
+	}
+	r.cacheMisses++
+	rendered := renderChatEntry(ent, w, cfg.theme, cfg.expandTools, streaming)
+	if ent.id != 0 && !streaming {
+		r.cache[key] = cachedBlock{rev: ent.rev, rendered: rendered}
+	}
+	return rendered
+}
+
+func renderChatEntry(ent *entrySnap, w int, th theme, expandTools, streaming bool) string {
+	wrapText := func(s string) string {
+		return lipgloss.NewStyle().Width(w).Render(s)
+	}
+	switch ent.kind {
+	case entryUser:
+		return th.userLabel.Render("You:") + "\n" + wrapText(ent.text)
+	case entryThinking:
+		// Keep a constant 1-line height in compact mode (both while streaming and after) to prevent viewport jumping.
+		if !expandTools {
+			return th.metaMuted.Width(w).Render(fmt.Sprintf("▸ [thinking: %d chars — Ctrl+O to expand]", len(ent.text)))
+		}
+		return th.thinkingBlock.Width(w).Render("thinking: " + strings.TrimSpace(ent.text))
+	case entryAssistant:
+		return th.assistantLabel.Render("ovalcode:") + "\n" + renderMarkdown(ent.text, w, th, streaming)
+	case entryTool:
+		return renderToolEntryAtWidth(ent, w, th, expandTools)
+	case entryCompaction:
+		return th.infoBanner.Width(w).Render("── Compaction Summary ──") + "\n" + renderMarkdown(ent.text, w, th, false)
+	case entryInfo:
+		return th.infoBanner.Width(w).Render("ℹ " + ent.text)
+	case entryWarning:
+		return th.warnBanner.Width(w).Render("⚠ " + ent.text)
+	case entryError:
+		return th.errBanner.Width(w).Render("✖ " + ent.text)
+	default:
+		return wrapText(ent.text)
+	}
+}
+
+func renderToolEntryAtWidth(ent *entrySnap, w int, th theme, expanded bool) string {
+	// Only expand when user toggled Ctrl+O so tools never jump up while running and snap back down on completion.
+	arrow := "▸"
+	if expanded {
+		arrow = "▾"
+	}
+
+	status := ""
+	if ent.running {
+		status = "⋯ running"
+	} else if ent.isError {
+		status = fmt.Sprintf("✖ err (exit %d, %s)", ent.exitCode, ent.duration.Round(time.Millisecond))
+	} else {
+		status = fmt.Sprintf("✓ %s", ent.duration.Round(time.Millisecond))
+	}
+
+	args := ""
+	if ent.args != "" {
+		args = "(" + ent.args + ")"
+	}
+	hdrText := fmt.Sprintf("%s tool[%s]: %s%s  %s", arrow, ent.target, ent.toolName, args, status)
+	hdrStyle := th.toolHeader
+	if ent.isError {
+		hdrStyle = th.toolHeaderErr
+	}
+	header := hdrStyle.Width(w).Render(hdrText)
+
+	if !expanded || strings.TrimSpace(ent.text) == "" {
+		return header
+	}
+	body := strings.TrimRight(ent.text, "\n")
+	lines := strings.Split(body, "\n")
+	if len(lines) > 20 && ent.running {
+		lines = append([]string{fmt.Sprintf("... (%d earlier lines) ...", len(lines)-20)}, lines[len(lines)-20:]...)
+		body = strings.Join(lines, "\n")
+	}
+	return header + "\n" + th.toolOutput.Width(w).Render(body)
+}
+
+func (r *paneRenderer) renderThinkingPane(entries []entrySnap, cfg renderConfig) string {
+	innerW := max(12, cfg.thinkW)
+	proseStyle := cfg.theme.thinkingProse.Width(innerW)
+
+	var blocks []string
+	step := 0
+	for i := range entries {
+		ent := &entries[i]
+		if ent.kind != entryThinking || strings.TrimSpace(ent.text) == "" {
+			continue
+		}
+		step++
+		if step > 1 {
+			blocks = append(blocks, cfg.theme.tileDivider.Render(strings.Repeat("─", min(innerW, 24))))
+		}
+		isStreaming := cfg.turnActive && i == len(entries)-1
+		key := entryCacheKey{
+			id:       ent.id,
+			pane:     paneThinking,
+			width:    innerW,
+			themeGen: cfg.themeGen,
+		}
+		var rendered string
+		cacheHit := false
+		if ent.id != 0 {
+			if c, ok := r.cache[key]; ok && c.rev == ent.rev {
+				rendered = c.rendered
+				cacheHit = true
+				r.cacheHits++
+			}
+		}
+		if !cacheHit {
+			r.cacheMisses++
+			rendered = proseStyle.Render(strings.TrimSpace(ent.text))
+			if ent.id != 0 && !isStreaming {
+				r.cache[key] = cachedBlock{rev: ent.rev, rendered: rendered}
+			}
+		}
+		blocks = append(blocks, rendered)
+	}
+	if len(blocks) == 0 {
+		return cfg.theme.metaMuted.Width(innerW).Render("Live model reasoning streams here.\n\nUse /effort high (or /thinking high) to increase reasoning.")
+	}
+	return strings.Join(blocks, "\n")
+}
+
+func (r *paneRenderer) renderToolsPane(entries []entrySnap, cfg renderConfig) string {
+	innerW := max(12, cfg.toolsW)
+	var blocks []string
+	turnNum := 0
+	lastToolTurn := -1
+	for i := range entries {
+		ent := &entries[i]
+		if ent.kind == entryUser {
+			turnNum++
+			continue
+		}
+		if ent.kind != entryTool {
+			continue
+		}
+		if lastToolTurn != -1 && turnNum != lastToolTurn {
+			blocks = append(blocks, cfg.theme.tileDivider.Render(strings.Repeat("─", min(innerW, 24))))
+		}
+		key := entryCacheKey{
+			id:          ent.id,
+			pane:        paneTools,
+			width:       innerW,
+			themeGen:    cfg.themeGen,
+			expandTools: cfg.expandTools,
+		}
+		var rendered string
+		cacheHit := false
+		if ent.id != 0 {
+			if c, ok := r.cache[key]; ok && c.rev == ent.rev {
+				rendered = c.rendered
+				cacheHit = true
+				r.cacheHits++
+			}
+		}
+		if !cacheHit {
+			r.cacheMisses++
+			rendered = renderToolTileCardAtWidth(ent, innerW, cfg.theme, cfg.expandTools)
+			if ent.id != 0 && !ent.running {
+				r.cache[key] = cachedBlock{rev: ent.rev, rendered: rendered}
+			}
+		}
+		blocks = append(blocks, rendered)
+		lastToolTurn = turnNum
+	}
+	if len(blocks) == 0 {
+		return cfg.theme.metaMuted.Width(innerW).Render("Live sandbox tool calls stream here.\n\nPress Ctrl+O to expand or collapse tool output.")
+	}
+	sep := "\n"
+	if cfg.expandTools {
+		sep = "\n\n"
+	}
+	return strings.Join(blocks, sep)
+}
+
+func renderToolTileCardAtWidth(ent *entrySnap, innerW int, th theme, expandTools bool) string {
+	arrow := "▸"
+	if expandTools {
+		arrow = "▾"
+	}
+	status := fmt.Sprintf("✓ %s", ent.duration.Round(time.Millisecond))
+	hdrStyle := th.toolHeader
+	if ent.running {
+		status = "⋯ running"
+	} else if ent.isError {
+		status = fmt.Sprintf("✖ exit %d (%s)", ent.exitCode, ent.duration.Round(time.Millisecond))
+		hdrStyle = th.toolHeaderErr
+	}
+
+	args := ""
+	if ent.args != "" {
+		args = "(" + truncatePlain(ent.args, max(20, innerW-22)) + ")"
+	}
+	header := hdrStyle.Width(innerW).Render(fmt.Sprintf("%s %s%s  %s", arrow, ent.toolName, args, status))
+	if !expandTools || strings.TrimSpace(ent.text) == "" {
+		return header
+	}
+	lines := strings.Split(strings.TrimRight(ent.text, "\n"), "\n")
+	maxLines := 40
+	if len(lines) > maxLines {
+		lines = append([]string{fmt.Sprintf("… (%d earlier lines)", len(lines)-maxLines)}, lines[len(lines)-maxLines:]...)
+	}
+	return header + "\n" + th.toolOutput.Width(innerW).Render(strings.Join(lines, "\n"))
+}
+
+// streamPipeline coordinates the 3-layer decoupled rendering pipeline:
+//  1. Lossless ingestion: drains engine.Events() on a dedicated goroutine, mutating the
+//     mutex-protected entry slice (with O(1) strings.Builder buffers for streaming deltas)
+//     strictly in order and poking a buffered size-1 trigger channel.
+//  2. Single-flight background render worker: blocks on <-triggerCh, snapshots raw entries
+//     and viewport widths under lock, runs Markdown/highlighting/wrapping with per-entry
+//     caching completely off the Bubble Tea thread, and sends renderDoneMsg via prog.Send().
+//  3. Thin Bubble Tea Update()/View(): receives renderDoneMsg, drops stale frames whose
+//     widths or themeGen no longer match, and calls vp.SetContent() with SoftWrap=false.
+type streamPipeline struct {
+	mu           sync.Mutex
+	nextEntryID  uint64
+	version      uint64
+	resetGen     uint64
+	dirty        paneMask
+	cfg          renderConfig
+	entries      []*streamEntry
+	toolIdxByID  map[string]int
+	triggerCh    chan struct{}
+	cooldown     time.Duration
+	renderer     *paneRenderer
+	asyncRunning bool
+	// heldMask names panes whose repaint is deferred because the user is mid mouse-drag
+	// selection on them. App pushes updates via setHeldMask (never read cross-thread, so the
+	// render goroutine never touches App fields). Raw buffers keep ingesting losslessly and
+	// other panes keep rendering; only the held pane's paint is skipped, and it stays dirty
+	// so releasing the drag repaints it immediately.
+	heldMask paneMask
+}
+
+func newStreamPipeline(initialCfg renderConfig) *streamPipeline {
+	return &streamPipeline{
+		nextEntryID: 1,
+		cfg:         initialCfg,
+		toolIdxByID: make(map[string]int),
+		triggerCh:   make(chan struct{}, 1),
+		cooldown:    defaultRenderCooldown,
+		renderer:    newPaneRenderer(),
+	}
+}
+
+func (p *streamPipeline) poke() {
+	select {
+	case p.triggerCh <- struct{}{}:
+	default:
+		// A render pass is already queued; next pass picks up all newly appended tokens.
+	}
+}
+
+// setHeldMask pushes the set of panes whose repaint must be deferred (mouse-drag selection in
+// progress) from the Bubble Tea thread. Held panes stay dirty, so the pass immediately after
+// the drag is released repaints them with the fully lossless accumulated text.
+func (p *streamPipeline) setHeldMask(mask paneMask) {
+	p.mu.Lock()
+	prev := p.heldMask
+	if prev == mask {
+		p.mu.Unlock()
+		return
+	}
+	p.heldMask = mask
+	async := p.asyncRunning
+	p.mu.Unlock()
+
+	if released := prev &^ mask; released != 0 && async {
+		// A drag finished: paint the content deferred for the released pane(s) immediately.
+		p.poke()
+	}
+}
+
+func (p *streamPipeline) isAsync() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.asyncRunning
+}
+
+// updateConfig updates viewport dimensions/visibility/theme under lock and triggers a render
+// for any affected panes.
+func (p *streamPipeline) updateConfig(cfg renderConfig, forceDirty paneMask) {
+	p.mu.Lock()
+	// Ingested delta/lifecycle events update the lossless pipeline buffers immediately, so
+	// turnActive must NOT be clobbered by a stale App.turnActive when an async pipeline is
+	// running (unless the caller explicitly synced a turn state transition via updateTurnActive).
+	prev := p.cfg
+	if p.asyncRunning {
+		cfg.turnActive = prev.turnActive
+	}
+	// If cfg.thinkingLevel wasn't explicitly populated, keep the latest level seen by ingestion.
+	if p.asyncRunning && prev.thinkingLevel != "" && cfg.thinkingLevel == "" {
+		cfg.thinkingLevel = prev.thinkingLevel
+	}
+	p.cfg = cfg
+
+	dirty := forceDirty
+	if cfg.ready && !prev.ready {
+		dirty |= paneAll
+	}
+	if cfg.themeGen != prev.themeGen {
+		dirty |= paneAll
+	}
+	if cfg.chatW != prev.chatW || cfg.hideInlineThinking != prev.hideInlineThinking || cfg.hideInlineTools != prev.hideInlineTools {
+		dirty |= paneChat
+	}
+	if cfg.thinkW != prev.thinkW || cfg.showThinkingTile != prev.showThinkingTile {
+		dirty |= paneThinking
+	}
+	if cfg.toolsW != prev.toolsW || cfg.showToolsTile != prev.showToolsTile {
+		dirty |= paneTools
+	}
+	if cfg.expandTools != prev.expandTools {
+		dirty |= paneChat | paneTools
+	}
+	if cfg.turnActive != prev.turnActive {
+		// Transitioning out of streaming finalizes Markdown/Mermaid blocks cleanly.
+		dirty |= paneChat
+		if cfg.showThinkingTile {
+			dirty |= paneThinking
+		}
+	}
+	if dirty != 0 {
+		p.dirty |= dirty
+		p.version++
+	}
+	async := p.asyncRunning
+	p.mu.Unlock()
+
+	if dirty != 0 && async {
+		p.poke()
+	}
+}
+
+// ingestCoreEvent applies entry-mutating fields of any core.Event under p.mu in strict
+// arrival order (called on the ingestion goroutine in live mode, or directly in unit tests).
+// It returns true if the event also carries non-entry metadata/UI state that Bubble Tea
+// Update() must process (everything except pure streaming text/thinking/tool deltas).
+func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
+	p.mu.Lock()
+	var dirty paneMask
+	var resetEntries bool
+	switch e := ev.(type) {
+	case core.ThinkingDeltaEvent:
+		if e.Text != "" {
+			if n := len(p.entries); n > 0 && p.entries[n-1].kind == entryThinking {
+				p.entries[n-1].appendText(e.Text)
+			} else {
+				ent := p.newEntryLocked(viewEntry{kind: entryThinking, text: e.Text})
+				p.entries = append(p.entries, ent)
+			}
+			dirty = dirtyForEntryKind(entryThinking, p.cfg)
+		}
+		forwardToUI = false
+
+	case core.TextDeltaEvent:
+		if e.Text != "" {
+			if n := len(p.entries); n > 0 && p.entries[n-1].kind == entryAssistant {
+				p.entries[n-1].appendText(e.Text)
+			} else {
+				ent := p.newEntryLocked(viewEntry{kind: entryAssistant, text: e.Text})
+				p.entries = append(p.entries, ent)
+			}
+			dirty = paneChat
+		}
+		forwardToUI = false
+
+	case core.ToolOutputChunkEvent:
+		if e.Data != "" {
+			if idx, ok := p.toolIdxByID[e.CallID]; ok && idx < len(p.entries) {
+				p.entries[idx].appendText(e.Data)
+				if p.cfg.expandTools {
+					dirty = dirtyForEntryKind(entryTool, p.cfg)
+				}
+			}
+		}
+		forwardToUI = false
+
+	case core.TurnStartedEvent:
+		p.cfg.turnActive = true
+		forwardToUI = true
+
+	case core.TurnFinishedEvent:
+		p.cfg.turnActive = false
+		dirty = paneChat
+		if p.cfg.showThinkingTile {
+			dirty |= paneThinking
+		}
+		forwardToUI = true
+
+	case core.ToolCallStartedEvent:
+		idx := len(p.entries)
+		ent := p.newEntryLocked(viewEntry{
+			kind:     entryTool,
+			callID:   e.CallID,
+			toolName: e.Name,
+			target:   string(e.Target),
+			args:     e.ArgsPreview,
+			running:  true,
+		})
+		p.entries = append(p.entries, ent)
+		p.toolIdxByID[e.CallID] = idx
+		dirty = dirtyForEntryKind(entryTool, p.cfg)
+		forwardToUI = true
+
+	case core.ToolCallFinishedEvent:
+		if idx, ok := p.toolIdxByID[e.CallID]; ok && idx < len(p.entries) {
+			ent := p.entries[idx]
+			ent.running = false
+			ent.isError = e.IsError
+			ent.exitCode = e.ExitCode
+			ent.duration = e.Duration
+			ent.truncated = e.Truncated
+			if strings.TrimSpace(ent.buf.String()) == "" && e.Summary != "" {
+				ent.buf.Reset()
+				ent.buf.WriteString(e.Summary)
+			}
+			ent.rev++
+			dirty = dirtyForEntryKind(entryTool, p.cfg)
+		}
+		forwardToUI = true
+
+	case core.SessionReadyEvent:
+		if e.Thinking != "" {
+			p.cfg.thinkingLevel = e.Thinking
+		}
+		if len(e.ResumedMessages) > 0 {
+			p.appendEntryLocked(viewEntry{
+				kind: entryInfo,
+				text: fmt.Sprintf("Resumed session %s (%d restored entries)", e.SessionID, len(e.ResumedMessages)),
+			})
+			p.appendHistoryItemsLocked(e.ResumedMessages)
+		} else {
+			p.appendEntryLocked(viewEntry{
+				kind: entryInfo,
+				text: fmt.Sprintf("Session %s ready in %s (%s). Type /help for the side guide.", e.SessionID, filepath.Base(e.Workspace), e.Mode),
+			})
+		}
+		dirty = paneAll
+		forwardToUI = true
+
+	case core.SandboxStatusEvent:
+		if e.Message != "" {
+			p.appendEntryLocked(viewEntry{kind: entryInfo, text: e.Message})
+			dirty = paneChat
+		}
+		forwardToUI = true
+
+	case core.ModelSwitchedEvent:
+		if e.Thinking != "" {
+			p.cfg.thinkingLevel = e.Thinking
+		}
+		effort := p.cfg.thinkingLevel
+		if effort == "" {
+			effort = "auto"
+		}
+		p.appendEntryLocked(viewEntry{
+			kind: entryInfo,
+			text: fmt.Sprintf("Switched model to %s (%s / %s, effort: %s)", e.ProfileName, e.Dialect, e.ModelName, effort),
+		})
+		dirty = paneChat
+		forwardToUI = true
+
+	case core.ThinkingChangedEvent:
+		p.cfg.thinkingLevel = e.Level
+		p.appendEntryLocked(viewEntry{
+			kind: entryInfo,
+			text: fmt.Sprintf("Thinking / effort set to %s", e.Level),
+		})
+		dirty = paneChat
+		forwardToUI = true
+
+	case core.AgentSwitchedEvent:
+		msg := fmt.Sprintf("Switched agent to %s", e.AgentName)
+		if e.Description != "" {
+			msg += " — " + e.Description
+		}
+		p.appendEntryLocked(viewEntry{kind: entryInfo, text: msg})
+		dirty = paneChat
+		forwardToUI = true
+
+	case core.CompactionEvent:
+		msg := fmt.Sprintf("Compacted %d earlier messages:\n%s", e.DroppedCount, e.Summary)
+		if e.Auto {
+			msg = fmt.Sprintf("Auto-compacted %d earlier messages (context hit %d%% ≥ %d%%):\n%s", e.DroppedCount, e.TriggerPercent, e.ThresholdPercent, e.Summary)
+		}
+		p.appendEntryLocked(viewEntry{kind: entryCompaction, text: msg})
+		dirty = paneChat
+		forwardToUI = true
+
+	case core.SessionSwitchedEvent:
+		p.entries = nil
+		p.toolIdxByID = make(map[string]int)
+		resetEntries = true
+		p.appendEntryLocked(viewEntry{
+			kind: entryInfo,
+			text: fmt.Sprintf("Switched to session %s (%d entries)", e.SessionID, len(e.Messages)),
+		})
+		p.appendHistoryItemsLocked(e.Messages)
+		dirty = paneAll
+		forwardToUI = true
+
+	case core.WorkspaceSwitchedEvent:
+		p.entries = nil
+		p.toolIdxByID = make(map[string]int)
+		resetEntries = true
+		label := e.Branch
+		if label == "" {
+			label = filepath.Base(e.Workspace)
+		}
+		kindLabel := "workspace"
+		if e.IsWorktree {
+			kindLabel = "worktree"
+		}
+		p.appendEntryLocked(viewEntry{
+			kind: entryInfo,
+			text: fmt.Sprintf("Switched to %s %s (%s) — sandbox %s, session %s", kindLabel, label, e.Workspace, e.SandboxName, e.SessionID),
+		})
+		p.appendHistoryItemsLocked(e.Messages)
+		dirty = paneAll
+		forwardToUI = true
+
+	case core.InfoEvent:
+		p.appendEntryLocked(viewEntry{kind: entryInfo, text: e.Message})
+		dirty = paneChat
+		forwardToUI = true
+
+	case core.WarningEvent:
+		p.appendEntryLocked(viewEntry{kind: entryWarning, text: e.Message})
+		dirty = paneChat
+		forwardToUI = true
+
+	case core.ErrorEvent:
+		p.appendEntryLocked(viewEntry{kind: entryError, text: e.Message})
+		dirty = paneChat
+		forwardToUI = true
+
+	default:
+		// UsageUpdatedEvent, GitStatusEvent, ApprovalRequestedEvent, etc. do not mutate entries.
+		forwardToUI = true
+	}
+
+	if resetEntries {
+		p.resetGen++
+		p.version++
+	}
+	if dirty != 0 {
+		p.dirty |= dirty
+		p.version++
+	}
+	async := p.asyncRunning
+	p.mu.Unlock()
+
+	if dirty != 0 && async {
+		p.poke()
+	}
+	return forwardToUI
+}
+
+func (p *streamPipeline) newEntryLocked(ent viewEntry) *streamEntry {
+	id := ent.id
+	if id == 0 {
+		id = p.nextEntryID
+		p.nextEntryID++
+	}
+	se := &streamEntry{
+		id:        id,
+		rev:       1,
+		kind:      ent.kind,
+		callID:    ent.callID,
+		toolName:  ent.toolName,
+		target:    ent.target,
+		args:      ent.args,
+		running:   ent.running,
+		isError:   ent.isError,
+		exitCode:  ent.exitCode,
+		duration:  ent.duration,
+		truncated: ent.truncated,
+	}
+	se.buf.WriteString(ent.text)
+	return se
+}
+
+func (p *streamPipeline) appendEntryLocked(ent viewEntry) uint64 {
+	se := p.newEntryLocked(ent)
+	idx := len(p.entries)
+	p.entries = append(p.entries, se)
+	if se.kind == entryTool && se.callID != "" {
+		p.toolIdxByID[se.callID] = idx
+	}
+	return se.id
+}
+
+func (p *streamPipeline) appendHistoryItemsLocked(items []core.HistoryItem) {
+	for _, item := range items {
+		switch item.Kind {
+		case "user":
+			p.appendEntryLocked(viewEntry{kind: entryUser, text: item.Text})
+		case "thinking":
+			p.appendEntryLocked(viewEntry{kind: entryThinking, text: item.Text})
+		case "assistant":
+			p.appendEntryLocked(viewEntry{kind: entryAssistant, text: item.Text})
+		case "compaction":
+			p.appendEntryLocked(viewEntry{kind: entryCompaction, text: item.Text})
+		case "tool":
+			p.appendEntryLocked(viewEntry{
+				kind:      entryTool,
+				toolName:  item.ToolName,
+				target:    item.Target,
+				text:      item.Text,
+				isError:   item.IsError,
+				duration:  item.Duration,
+				truncated: item.Truncated,
+			})
+		}
+	}
+}
+
+// addEntry appends a UI-originated entry (user prompt, local slash command info/error, etc.).
+func (p *streamPipeline) addEntry(ent viewEntry) uint64 {
+	p.mu.Lock()
+	id := p.appendEntryLocked(ent)
+	p.dirty |= dirtyForEntryKind(ent.kind, p.cfg)
+	p.version++
+	async := p.asyncRunning
+	p.mu.Unlock()
+
+	if async {
+		p.poke()
+	}
+	return id
+}
+
+// clearEntries clears all buffered entries (e.g. /new or /clear).
+func (p *streamPipeline) clearEntries() {
+	p.mu.Lock()
+	p.entries = nil
+	p.toolIdxByID = make(map[string]int)
+	p.resetGen++
+	p.dirty |= paneAll
+	p.version++
+	async := p.asyncRunning
+	p.mu.Unlock()
+
+	if async {
+		p.poke()
+	}
+}
+
+// snapshotViewEntries returns a lossless []viewEntry copy for /copy commands or tests.
+func (p *streamPipeline) snapshotViewEntries() []viewEntry {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]viewEntry, len(p.entries))
+	for i, e := range p.entries {
+		out[i] = viewEntry{
+			id:        e.id,
+			kind:      e.kind,
+			text:      e.buf.String(),
+			callID:    e.callID,
+			toolName:  e.toolName,
+			target:    e.target,
+			args:      e.args,
+			running:   e.running,
+			isError:   e.isError,
+			exitCode:  e.exitCode,
+			duration:  e.duration,
+			truncated: e.truncated,
+		}
+	}
+	return out
+}
+
+// syncFromLegacyEntries synchronizes test-mutated App.entries into the pipeline in
+// non-async unit test mode so legacy tests that assign `app.entries = ...` directly
+// continue to work identically.
+func (p *streamPipeline) syncFromLegacyEntries(legacy []viewEntry) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.asyncRunning {
+		return
+	}
+	rebuilt := make([]*streamEntry, len(legacy))
+	p.toolIdxByID = make(map[string]int)
+	for i := range legacy {
+		ent := &legacy[i]
+		id := ent.id
+		if id == 0 {
+			id = p.nextEntryID
+			p.nextEntryID++
+			ent.id = id
+		}
+		var rev uint64 = 1
+		if i < len(p.entries) && p.entries[i].id == id {
+			rev = p.entries[i].rev
+			if p.entries[i].buf.String() != ent.text ||
+				p.entries[i].running != ent.running ||
+				p.entries[i].isError != ent.isError ||
+				p.entries[i].exitCode != ent.exitCode ||
+				p.entries[i].duration != ent.duration ||
+				p.entries[i].args != ent.args {
+				rev++
+			}
+		}
+		se := &streamEntry{
+			id:        id,
+			rev:       rev,
+			kind:      ent.kind,
+			callID:    ent.callID,
+			toolName:  ent.toolName,
+			target:    ent.target,
+			args:      ent.args,
+			running:   ent.running,
+			isError:   ent.isError,
+			exitCode:  ent.exitCode,
+			duration:  ent.duration,
+			truncated: ent.truncated,
+		}
+		se.buf.WriteString(ent.text)
+		rebuilt[i] = se
+		if se.kind == entryTool && se.callID != "" {
+			p.toolIdxByID[se.callID] = i
+		}
+	}
+	p.entries = rebuilt
+}
+
+func dirtyForEntryKind(kind entryKind, cfg renderConfig) paneMask {
+	switch kind {
+	case entryThinking:
+		if cfg.showThinkingTile && cfg.railOpen {
+			return paneThinking
+		}
+		m := paneChat
+		if cfg.showThinkingTile {
+			m |= paneThinking
+		}
+		return m
+	case entryTool:
+		if cfg.showToolsTile && cfg.railOpen {
+			return paneTools
+		}
+		m := paneChat
+		if cfg.showToolsTile {
+			m |= paneTools
+		}
+		return m
+	case entryUser:
+		// User turns affect turn dividers in Tools tile as well as Chat.
+		m := paneChat
+		if cfg.showToolsTile {
+			m |= paneTools
+		}
+		return m
+	default:
+		return paneChat
+	}
+}
+
+func (p *streamPipeline) takeSnapshot(forceDirty paneMask) (renderSnapshot, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	dirty := p.dirty | forceDirty
+	if !p.cfg.ready || dirty == 0 {
+		return renderSnapshot{}, false
+	}
+	// Freeze content for panes under an active mouse-drag selection: replacing their body
+	// mid-drag shifts lines under the cursor and copies the wrong text. Deferred bits stay
+	// dirty so the release repaints them; other panes render normally.
+	deferred := p.heldMask & dirty
+	dirty &^= deferred
+	if dirty == 0 {
+		return renderSnapshot{}, false
+	}
+	snaps := make([]entrySnap, len(p.entries))
+	for i, e := range p.entries {
+		snaps[i] = entrySnap{
+			id:        e.id,
+			rev:       e.rev,
+			kind:      e.kind,
+			text:      e.buf.String(),
+			callID:    e.callID,
+			toolName:  e.toolName,
+			target:    e.target,
+			args:      e.args,
+			running:   e.running,
+			isError:   e.isError,
+			exitCode:  e.exitCode,
+			duration:  e.duration,
+			truncated: e.truncated,
+		}
+	}
+	snap := renderSnapshot{
+		version:  p.version,
+		resetGen: p.resetGen,
+		dirty:    dirty,
+		cfg:      p.cfg,
+		entries:  snaps,
+	}
+	// Clear only the bits actually rendered this pass; deferred bits survive.
+	p.dirty &^= dirty
+	return snap, true
+}
+
+// renderSync runs a synchronous render pass in unit tests where no background worker is running.
+func (p *streamPipeline) renderSync(forceDirty paneMask) (renderDoneMsg, bool) {
+	snap, ok := p.takeSnapshot(forceDirty)
+	if !ok {
+		return renderDoneMsg{}, false
+	}
+	return p.renderer.render(snap), true
+}
+
+// cachedChatBlock returns the cached rendered chat block (if any) for an entry ID at the
+// current width/theme/expand settings. Used only by unit-test sync mirroring.
+func (r *paneRenderer) cachedChatBlock(id uint64, chatW, themeGen int, expandTools bool) (string, bool) {
+	if id == 0 {
+		return "", false
+	}
+	w := max(20, chatW-1)
+	key := entryCacheKey{
+		id:          id,
+		pane:        paneChat,
+		width:       w,
+		themeGen:    themeGen,
+		expandTools: expandTools,
+		streaming:   false,
+	}
+	c, ok := r.cache[key]
+	return c.rendered, ok
+}
+
+// start launches the lossless event-ingestion goroutine and the single-flight background
+// render worker. Call the returned stop func when the Bubble Tea program exits.
+func (p *streamPipeline) start(ctx context.Context, events <-chan core.Event, send func(tea.Msg)) func() {
+	runCtx, cancel := context.WithCancel(ctx)
+	p.mu.Lock()
+	p.asyncRunning = true
+	p.mu.Unlock()
+
+	// Bubble Tea's Send may block while its message queue is full or after Run returns.
+	// Dispatch each message independently and never include that send in the worker join.
+	var sendWG sync.WaitGroup
+	dispatch := func(msg tea.Msg) {
+		sendWG.Add(1)
+		go func() {
+			defer sendWG.Done()
+			select {
+			case <-runCtx.Done():
+				return
+			default:
+			}
+			send(msg)
+		}()
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		p.renderLoop(runCtx, dispatch)
+	}()
+
+	if events != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p.ingestLoop(runCtx, events, dispatch)
+		}()
+	}
+
+	var stopOnce sync.Once
+	return func() {
+		stopOnce.Do(func() {
+			cancel()
+			wg.Wait()
+			p.mu.Lock()
+			p.asyncRunning = false
+			p.mu.Unlock()
+		})
+	}
+}
+
+// ingestLoop drains core.Engine.Events() continuously without blocking on Bubble Tea
+// rendering. Every incoming event updates the lossless mutex-protected raw buffers in strict
+// order and pokes triggerCh; non-delta control events are also forwarded to Bubble Tea via send().
+func (p *streamPipeline) ingestLoop(ctx context.Context, events <-chan core.Event, send func(tea.Msg)) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-events:
+			if !ok {
+				return
+			}
+			forward := p.ingestCoreEvent(ev)
+			if !forward {
+				continue
+			}
+			select {
+			case <-ctx.Done():
+				return
+			default:
+				send(coreEventMsg{ev: ev, ok: true, preIngested: true})
+			}
+		}
+	}
+}
+
+// renderLoop is the single-flight background renderer. Exactly one goroutine renders and
+// dispatches frames so frames can never complete out of order and overwrite newer text.
+func (p *streamPipeline) renderLoop(ctx context.Context, send func(tea.Msg)) {
+	var timer *time.Timer
+	for {
+		select {
+		case <-ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
+			return
+		case <-p.triggerCh:
+		}
+
+		snap, ok := p.takeSnapshot(0)
+		if !ok {
+			continue
+		}
+		frame := p.renderer.render(snap)
+		select {
+		case <-ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
+			return
+		default:
+			send(frame)
+		}
+
+		// Frame pacing during active streaming: brief cooldown batches ~200 tok/s bursts
+		// into ~45-60 fps frames without delaying idle/finalized renders.
+		if snap.cfg.turnActive && p.cooldown > 0 {
+			if timer == nil {
+				timer = time.NewTimer(p.cooldown)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(p.cooldown)
+			}
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}
+}

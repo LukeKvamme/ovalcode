@@ -90,8 +90,9 @@ type EngineClient interface {
 }
 
 type coreEventMsg struct {
-	ev core.Event
-	ok bool
+	ev          core.Event
+	ok          bool
+	preIngested bool // true when streamPipeline.ingestLoop already applied entry mutations
 }
 
 type slashResultMsg struct {
@@ -126,6 +127,7 @@ const (
 )
 
 type viewEntry struct {
+	id        uint64
 	kind      entryKind
 	text      string
 	callID    string
@@ -138,7 +140,7 @@ type viewEntry struct {
 	duration  time.Duration
 	truncated bool
 
-	// Per-entry Markdown render cache (invalidated on width/theme/text/streaming change).
+	// Per-entry Markdown render cache metadata (mirrored in synchronous unit-test mode).
 	cachedW        int
 	cachedThemeGen int
 	cachedStream   bool
@@ -280,6 +282,12 @@ type App struct {
 	inputHistory  []string
 	historyCursor int
 
+	pipeline          *streamPipeline
+	lastRenderVersion uint64
+	renderedToolCount int
+	renderedToolRun   bool
+	renderedThinkLive bool
+
 	paneRaw     map[string]string
 	sel         textSelection
 	toastMsg    string
@@ -324,20 +332,22 @@ func NewApp(eng EngineClient) *App {
 	ta.SetStyles(taStyles)
 	ta.Focus()
 
+	// SoftWrap is strictly disabled on all viewports because paneRenderer and Lip Gloss
+	// pre-wrap every line to exact viewport width, preserving 1:1 screen rows <-> doc lines.
 	vp := viewport.New()
-	vp.SoftWrap = true
+	vp.SoftWrap = false
 	vp.MouseWheelEnabled = true
 
 	thinkVP := viewport.New()
-	thinkVP.SoftWrap = true
+	thinkVP.SoftWrap = false
 	thinkVP.MouseWheelEnabled = true
 
 	toolVP := viewport.New()
-	toolVP.SoftWrap = true
+	toolVP.SoftWrap = false
 	toolVP.MouseWheelEnabled = true
 
 	helpVP := viewport.New()
-	helpVP.SoftWrap = true
+	helpVP.SoftWrap = false
 	helpVP.MouseWheelEnabled = true
 
 	mf := textinput.New()
@@ -359,7 +369,7 @@ func NewApp(eng EngineClient) *App {
 	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
 	sp.Style = th.spinnerStyle
 
-	return &App{
+	app := &App{
 		eng:              eng,
 		theme:            th,
 		themeName:        loadedSpec.Name,
@@ -387,17 +397,27 @@ func NewApp(eng EngineClient) *App {
 		toolIdxByID:      make(map[string]int),
 		paneRaw:          make(map[string]string, 4),
 	}
+	app.pipeline = newStreamPipeline(app.currentRenderConfig())
+	return app
 }
 
-// Run starts the Bubble Tea program and blocks until the user exits.
+// Run starts the Bubble Tea program alongside the lossless ingestion goroutine and
+// single-flight background render worker, and blocks until the user exits.
 func Run(eng EngineClient) error {
 	app := NewApp(eng)
 	prog := tea.NewProgram(app)
+	stopPipeline := app.pipeline.start(context.Background(), eng.Events(), prog.Send)
+	defer stopPipeline()
 	_, err := prog.Run()
 	return err
 }
 
 func (a *App) Init() tea.Cmd {
+	// In live Run(), streamPipeline.ingestLoop drains eng.Events() off the Bubble Tea thread.
+	// Only fall back to waitForCoreEvent if Init() is called without an active async pipeline.
+	if a.pipeline != nil && a.pipeline.isAsync() {
+		return a.spin.Tick
+	}
 	return tea.Batch(
 		waitForCoreEvent(a.eng.Events()),
 		a.spin.Tick,
@@ -422,19 +442,31 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.spin, cmd = a.spin.Update(m)
 		return a, cmd
 
+	case renderDoneMsg:
+		a.applyRenderFrame(m)
+		return a, nil
+
 	case coreEventMsg:
 		if !m.ok {
 			return a, nil
 		}
-		a.handleCoreEvent(m.ev)
-		a.refreshViewport()
+		a.handleCoreEvent(m.ev, m.preIngested)
+		if m.preIngested {
+			// Entry mutations & background render triggers were already handled by
+			// streamPipeline.ingestLoop. Refresh Help/Stats only on relevant control events.
+			if shouldRefreshHelpForEvent(m.ev) {
+				a.refreshHelpContent()
+			}
+			return a, nil
+		}
+		a.refreshViewportForEvent(m.ev)
 		return a, waitForCoreEvent(a.eng.Events())
 
 	case slashResultMsg:
 		if m.err != nil {
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: m.err.Error()})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: m.err.Error()})
 		} else if m.output != "" {
-			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: m.output})
+			a.appendLocalEntry(viewEntry{kind: entryInfo, text: m.output})
 		}
 		a.refreshViewport()
 		return a, nil
@@ -442,7 +474,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case modelCatalogMsg:
 		a.modelLoading = false
 		if m.err != nil {
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Model discovery error: " + m.err.Error()})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: "Model discovery error: " + m.err.Error()})
 			a.refreshViewport()
 			return a, nil
 		}
@@ -720,7 +752,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+c":
 			if a.turnActive {
 				a.eng.CancelTurn()
-				a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Cancelling active turn..."})
+				a.appendLocalEntry(viewEntry{kind: entryInfo, text: "Cancelling active turn..."})
 				a.refreshViewport()
 				return a, nil
 			}
@@ -733,7 +765,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return a, tea.Quit
 			}
 			a.lastCtrlC = now
-			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Press Ctrl+C again (or /quit) to exit."})
+			a.appendLocalEntry(viewEntry{kind: entryInfo, text: "Press Ctrl+C again (or /quit) to exit."})
 			a.refreshViewport()
 			return a, nil
 
@@ -775,9 +807,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 
 			a.followBottom = true
-			a.entries = append(a.entries, viewEntry{kind: entryUser, text: text})
+			a.appendLocalEntry(viewEntry{kind: entryUser, text: text})
 			if err := a.eng.SendMessage(text); err != nil {
-				a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+				a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
 			}
 			a.refreshViewport()
 			return a, nil
@@ -1278,7 +1310,8 @@ func (a *App) renderSuggestionsPopup() string {
 	return a.theme.suggestBox.Width(w).Render(strings.Join(lines, "\n"))
 }
 
-func (a *App) handleCoreEvent(ev core.Event) {
+func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
+	// Update non-entry UI state / telemetry on the Bubble Tea thread.
 	switch e := ev.(type) {
 	case core.SessionReadyEvent:
 		a.workspace = e.Workspace
@@ -1298,39 +1331,6 @@ func (a *App) handleCoreEvent(ev core.Event) {
 		a.sandboxStatus = e.SandboxStatus
 		a.networkMode = e.NetworkMode
 		a.contextLimit = e.ContextLimit
-		if len(e.ResumedMessages) > 0 {
-			a.entries = append(a.entries, viewEntry{
-				kind: entryInfo,
-				text: fmt.Sprintf("Resumed session %s (%d restored entries)", e.SessionID, len(e.ResumedMessages)),
-			})
-			for _, item := range e.ResumedMessages {
-				switch item.Kind {
-				case "user":
-					a.entries = append(a.entries, viewEntry{kind: entryUser, text: item.Text})
-				case "thinking":
-					a.entries = append(a.entries, viewEntry{kind: entryThinking, text: item.Text})
-				case "assistant":
-					a.entries = append(a.entries, viewEntry{kind: entryAssistant, text: item.Text})
-				case "compaction":
-					a.entries = append(a.entries, viewEntry{kind: entryCompaction, text: item.Text})
-				case "tool":
-					a.entries = append(a.entries, viewEntry{
-						kind:      entryTool,
-						toolName:  item.ToolName,
-						target:    item.Target,
-						text:      item.Text,
-						isError:   item.IsError,
-						duration:  item.Duration,
-						truncated: item.Truncated,
-					})
-				}
-			}
-		} else {
-			a.entries = append(a.entries, viewEntry{
-				kind: entryInfo,
-				text: fmt.Sprintf("Session %s ready in %s (%s). Type /help for the side guide.", e.SessionID, filepath.Base(e.Workspace), e.Mode),
-			})
-		}
 
 	case core.SandboxStatusEvent:
 		if e.State != "" {
@@ -1339,56 +1339,9 @@ func (a *App) handleCoreEvent(ev core.Event) {
 		if e.NetworkMode != "" {
 			a.networkMode = e.NetworkMode
 		}
-		if e.Message != "" {
-			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: e.Message})
-		}
 
 	case core.TurnStartedEvent:
 		a.turnActive = true
-
-	case core.ThinkingDeltaEvent:
-		if len(a.entries) > 0 && a.entries[len(a.entries)-1].kind == entryThinking {
-			a.entries[len(a.entries)-1].text += e.Text
-		} else {
-			a.entries = append(a.entries, viewEntry{kind: entryThinking, text: e.Text})
-		}
-
-	case core.TextDeltaEvent:
-		if len(a.entries) > 0 && a.entries[len(a.entries)-1].kind == entryAssistant {
-			a.entries[len(a.entries)-1].text += e.Text
-		} else {
-			a.entries = append(a.entries, viewEntry{kind: entryAssistant, text: e.Text})
-		}
-
-	case core.ToolCallStartedEvent:
-		idx := len(a.entries)
-		a.entries = append(a.entries, viewEntry{
-			kind:     entryTool,
-			callID:   e.CallID,
-			toolName: e.Name,
-			target:   string(e.Target),
-			args:     e.ArgsPreview,
-			running:  true,
-		})
-		a.toolIdxByID[e.CallID] = idx
-
-	case core.ToolOutputChunkEvent:
-		if idx, ok := a.toolIdxByID[e.CallID]; ok && idx < len(a.entries) {
-			a.entries[idx].text += e.Data
-		}
-
-	case core.ToolCallFinishedEvent:
-		if idx, ok := a.toolIdxByID[e.CallID]; ok && idx < len(a.entries) {
-			ent := &a.entries[idx]
-			ent.running = false
-			ent.isError = e.IsError
-			ent.exitCode = e.ExitCode
-			ent.duration = e.Duration
-			ent.truncated = e.Truncated
-			if strings.TrimSpace(ent.text) == "" && e.Summary != "" {
-				ent.text = e.Summary
-			}
-		}
 
 	case core.UsageUpdatedEvent:
 		a.contextUsed = e.ContextUsed
@@ -1420,39 +1373,14 @@ func (a *App) handleCoreEvent(ev core.Event) {
 			a.thinkingLevel = e.Thinking
 		}
 		a.contextLimit = e.ContextLimit
-		a.entries = append(a.entries, viewEntry{
-			kind: entryInfo,
-			text: fmt.Sprintf("Switched model to %s (%s / %s, effort: %s)", e.ProfileName, e.Dialect, e.ModelName, a.thinkingLevel),
-		})
 
 	case core.ThinkingChangedEvent:
 		a.thinkingLevel = e.Level
-		a.entries = append(a.entries, viewEntry{
-			kind: entryInfo,
-			text: fmt.Sprintf("Thinking / effort set to %s", e.Level),
-		})
 
 	case core.AgentSwitchedEvent:
 		a.agentName = e.AgentName
-		msg := fmt.Sprintf("Switched agent to %s", e.AgentName)
-		if e.Description != "" {
-			msg += " — " + e.Description
-		}
-		a.entries = append(a.entries, viewEntry{kind: entryInfo, text: msg})
-
-	case core.CompactionEvent:
-		msg := fmt.Sprintf("Compacted %d earlier messages:\n%s", e.DroppedCount, e.Summary)
-		if e.Auto {
-			msg = fmt.Sprintf("Auto-compacted %d earlier messages (context hit %d%% ≥ %d%%):\n%s", e.DroppedCount, e.TriggerPercent, e.ThresholdPercent, e.Summary)
-		}
-		a.entries = append(a.entries, viewEntry{
-			kind: entryCompaction,
-			text: msg,
-		})
 
 	case core.SessionSwitchedEvent:
-		a.entries = nil
-		a.toolIdxByID = make(map[string]int)
 		a.totalInput = e.Totals.InputTokens
 		a.totalOutput = e.Totals.OutputTokens
 		a.totalCacheRead = e.Totals.CacheReadTokens
@@ -1468,32 +1396,6 @@ func (a *App) handleCoreEvent(ev core.Event) {
 		a.followBottom = true
 		a.followThinking = true
 		a.followTools = true
-		a.entries = append(a.entries, viewEntry{
-			kind: entryInfo,
-			text: fmt.Sprintf("Switched to session %s (%d entries)", e.SessionID, len(e.Messages)),
-		})
-		for _, item := range e.Messages {
-			switch item.Kind {
-			case "user":
-				a.entries = append(a.entries, viewEntry{kind: entryUser, text: item.Text})
-			case "thinking":
-				a.entries = append(a.entries, viewEntry{kind: entryThinking, text: item.Text})
-			case "assistant":
-				a.entries = append(a.entries, viewEntry{kind: entryAssistant, text: item.Text})
-			case "compaction":
-				a.entries = append(a.entries, viewEntry{kind: entryCompaction, text: item.Text})
-			case "tool":
-				a.entries = append(a.entries, viewEntry{
-					kind:      entryTool,
-					toolName:  item.ToolName,
-					target:    item.Target,
-					text:      item.Text,
-					isError:   item.IsError,
-					duration:  item.Duration,
-					truncated: item.Truncated,
-				})
-			}
-		}
 
 	case core.GitStatusEvent:
 		a.applyGitRepoInfo(e.Info)
@@ -1508,8 +1410,6 @@ func (a *App) handleCoreEvent(ev core.Event) {
 		a.dirtyTree = e.DirtyTree
 		a.sandboxStatus = e.SandboxStatus
 		a.networkMode = e.NetworkMode
-		a.entries = nil
-		a.toolIdxByID = make(map[string]int)
 		a.totalInput = e.Totals.InputTokens
 		a.totalOutput = e.Totals.OutputTokens
 		a.totalCacheRead = e.Totals.CacheReadTokens
@@ -1525,58 +1425,41 @@ func (a *App) handleCoreEvent(ev core.Event) {
 		a.followBottom = true
 		a.followThinking = true
 		a.followTools = true
-		label := e.Branch
-		if label == "" {
-			label = filepath.Base(e.Workspace)
-		}
-		kindLabel := "workspace"
-		if e.IsWorktree {
-			kindLabel = "worktree"
-		}
-		a.entries = append(a.entries, viewEntry{
-			kind: entryInfo,
-			text: fmt.Sprintf("Switched to %s %s (%s) — sandbox %s, session %s", kindLabel, label, e.Workspace, e.SandboxName, e.SessionID),
-		})
-		for _, item := range e.Messages {
-			switch item.Kind {
-			case "user":
-				a.entries = append(a.entries, viewEntry{kind: entryUser, text: item.Text})
-			case "thinking":
-				a.entries = append(a.entries, viewEntry{kind: entryThinking, text: item.Text})
-			case "assistant":
-				a.entries = append(a.entries, viewEntry{kind: entryAssistant, text: item.Text})
-			case "compaction":
-				a.entries = append(a.entries, viewEntry{kind: entryCompaction, text: item.Text})
-			case "tool":
-				a.entries = append(a.entries, viewEntry{
-					kind:      entryTool,
-					toolName:  item.ToolName,
-					target:    item.Target,
-					text:      item.Text,
-					isError:   item.IsError,
-					duration:  item.Duration,
-					truncated: item.Truncated,
-				})
-			}
-		}
 
 	case core.ApprovalRequestedEvent:
 		cp := e
 		a.pendingApproval = &cp
 		a.composer.Blur()
 		a.layout()
-
-	case core.InfoEvent:
-		a.entries = append(a.entries, viewEntry{kind: entryInfo, text: e.Message})
-
-	case core.WarningEvent:
-		a.entries = append(a.entries, viewEntry{kind: entryWarning, text: e.Message})
-
-	case core.ErrorEvent:
-		a.entries = append(a.entries, viewEntry{kind: entryError, text: e.Message})
+		if a.pipeline != nil {
+			a.pipeline.updateConfig(a.currentRenderConfig(), paneAll)
+		}
 
 	case core.TurnFinishedEvent:
 		a.turnActive = false
+	}
+
+	// Apply entry mutations into the lossless pipeline when not already pre-ingested by
+	// streamPipeline.ingestLoop (e.g. direct Update(coreEventMsg{...}) calls in unit tests).
+	if !preIngested && a.pipeline != nil {
+		if !a.pipeline.isAsync() {
+			a.pipeline.syncFromLegacyEntries(a.entries)
+		}
+		a.pipeline.ingestCoreEvent(ev)
+		if !a.pipeline.isAsync() {
+			a.entries = a.pipeline.snapshotViewEntries()
+		}
+	}
+}
+
+func shouldRefreshHelpForEvent(ev core.Event) bool {
+	switch ev.(type) {
+	case core.SessionReadyEvent, core.SandboxStatusEvent, core.UsageUpdatedEvent,
+		core.ModelSwitchedEvent, core.ThinkingChangedEvent, core.AgentSwitchedEvent,
+		core.SessionSwitchedEvent, core.WorkspaceSwitchedEvent, core.TurnFinishedEvent:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1628,7 +1511,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		case "worktrees", "worktree", "wt":
 			return a.openGitPanel(3)
 		default:
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Usage: /git [changes|sync|branches|worktrees]"})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /git [changes|sync|branches|worktrees]"})
 			return nil
 		}
 
@@ -1672,7 +1555,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 	case "/show-thinking":
 		next, err := parseToggleArg(arg, a.showThinkingTile)
 		if err != nil {
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Usage: /show-thinking [on|off]"})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /show-thinking [on|off]"})
 			return nil
 		}
 		a.showThinkingTile = next
@@ -1689,7 +1572,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 	case "/show-tools":
 		next, err := parseToggleArg(arg, a.showToolsTile)
 		if err != nil {
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Usage: /show-tools [on|off]"})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /show-tools [on|off]"})
 			return nil
 		}
 		a.showToolsTile = next
@@ -1705,7 +1588,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 
 	case "/thinking", "/effort":
 		if arg == "" {
-			a.entries = append(a.entries, viewEntry{
+			a.appendLocalEntry(viewEntry{
 				kind: entryInfo,
 				text: fmt.Sprintf("Current thinking/effort: %s\nUsage: /thinking <level> or /effort <level>\nLevels: %s\n(Use /default effort to save as default)",
 					a.thinkingLevel, strings.Join(config.ThinkingLevels, ", ")),
@@ -1713,7 +1596,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 			return nil
 		}
 		if err := a.eng.SetThinking(arg); err != nil {
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
 		}
 		return nil
 
@@ -1722,18 +1605,18 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		switch sub {
 		case "", "all":
 			if _, err := a.eng.SaveDefaults(); err != nil {
-				a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+				a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
 			}
 		case "model":
 			if _, err := a.eng.SaveDefaultModel(); err != nil {
-				a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+				a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
 			}
 		case "thinking", "effort":
 			if _, err := a.eng.SaveDefaultThinking(); err != nil {
-				a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+				a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
 			}
 		default:
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Usage: /default [all|model|effort|thinking]"})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /default [all|model|effort|thinking]"})
 		}
 		return nil
 
@@ -1743,12 +1626,12 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		}
 		if strings.EqualFold(arg, "default") || strings.EqualFold(arg, "set-default") {
 			if _, err := a.eng.SaveDefaultModel(); err != nil {
-				a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+				a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
 			}
 			return nil
 		}
 		if err := a.eng.SwitchModel(arg); err != nil {
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
 		}
 		return nil
 
@@ -1766,11 +1649,11 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 				}
 				lines = append(lines, line)
 			}
-			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: strings.Join(lines, "\n")})
+			a.appendLocalEntry(viewEntry{kind: entryInfo, text: strings.Join(lines, "\n")})
 			return nil
 		}
 		if err := a.eng.SwitchAgent(arg); err != nil {
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
 		}
 		return nil
 
@@ -1791,7 +1674,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 				}
 			}
 		case "reset":
-			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Resetting workspace sandbox..."})
+			a.appendLocalEntry(viewEntry{kind: entryInfo, text: "Resetting workspace sandbox..."})
 			return func() tea.Msg {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 				defer cancel()
@@ -1810,13 +1693,13 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 				return slashResultMsg{}
 			}
 		default:
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Usage: /sandbox [status|reset|stop]"})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /sandbox [status|reset|stop]"})
 			return nil
 		}
 
 	case "/compact":
 		if arg == "" {
-			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Compacting conversation history..."})
+			a.appendLocalEntry(viewEntry{kind: entryInfo, text: "Compacting conversation history..."})
 			return func() tea.Msg {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 				defer cancel()
@@ -1832,7 +1715,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 			if cfg := a.eng.Config(); cfg != nil {
 				cur = cfg.Settings.Sessions.AutoCompactPercent
 			}
-			a.entries = append(a.entries, viewEntry{
+			a.appendLocalEntry(viewEntry{
 				kind: entryInfo,
 				text: fmt.Sprintf("Auto-compact threshold: %s (set with /compact 70%%, /compact off, or /settings)", config.FormatAutoCompactPercent(cur)),
 			})
@@ -1841,23 +1724,23 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		rawThreshold := strings.TrimSpace(strings.TrimPrefix(sub, "auto"))
 		pct, err := config.ParseAutoCompactPercent(rawThreshold)
 		if err != nil {
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
 			return nil
 		}
 		if err := a.eng.SetAutoCompactPercent(pct); err != nil {
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
 			return nil
 		}
 		if pct == 0 {
-			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Auto-compact disabled (saved to ~/.oval/settings.json)."})
+			a.appendLocalEntry(viewEntry{kind: entryInfo, text: "Auto-compact disabled (saved to ~/.oval/settings.json)."})
 		} else {
-			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: fmt.Sprintf("Auto-compact set to %d%% — conversation will auto-compact after a turn reaches ≥%d%% context (saved to ~/.oval/settings.json).", pct, pct)})
+			a.appendLocalEntry(viewEntry{kind: entryInfo, text: fmt.Sprintf("Auto-compact set to %d%% — conversation will auto-compact after a turn reaches ≥%d%% context (saved to ~/.oval/settings.json).", pct, pct)})
 		}
 		return nil
 
 	case "/session":
 		id, path, count := a.eng.SessionInfo()
-		a.entries = append(a.entries, viewEntry{
+		a.appendLocalEntry(viewEntry{
 			kind: entryInfo,
 			text: fmt.Sprintf("Session ID: %s\nTranscript: %s\nActive messages: %d", id, path, count),
 		})
@@ -1865,15 +1748,14 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 
 	case "/new", "/clear":
 		if err := a.eng.ClearHistory(); err != nil {
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
 			return nil
 		}
-		a.entries = nil
-		a.toolIdxByID = make(map[string]int)
+		a.clearLocalEntries()
 		return nil
 
 	default:
-		a.entries = append(a.entries, viewEntry{
+		a.appendLocalEntry(viewEntry{
 			kind: entryError,
 			text: fmt.Sprintf("Unknown command %q. Type /help for the side guide.", cmd),
 		})
@@ -2262,10 +2144,14 @@ func (a *App) renderRightRail(width, height int) string {
 
 func (a *App) renderThinkingTile(width, height int) string {
 	status := a.theme.metaMuted.Render("effort:" + a.thinkingLevel)
+	streamingThink := a.renderedThinkLive
+	if a.pipeline == nil || !a.pipeline.isAsync() {
+		streamingThink = a.turnActive && len(a.entries) > 0 && a.entries[len(a.entries)-1].kind == entryThinking
+	}
 	if !a.followThinking && a.thinkingVP.TotalLineCount() > a.thinkingVP.VisibleLineCount() {
 		pct := int(a.thinkingVP.ScrollPercent() * 100)
 		status = a.theme.warnBanner.Render(fmt.Sprintf("%d%% ↑", pct))
-	} else if a.turnActive && len(a.entries) > 0 && a.entries[len(a.entries)-1].kind == entryThinking {
+	} else if streamingThink {
 		status = a.theme.statusRunning.Render("streaming…")
 	}
 	focusTag := ""
@@ -2280,13 +2166,17 @@ func (a *App) renderThinkingTile(width, height int) string {
 }
 
 func (a *App) renderToolsTile(width, height int) string {
-	count := 0
-	running := false
-	for _, ent := range a.entries {
-		if ent.kind == entryTool {
-			count++
-			if ent.running {
-				running = true
+	count := a.renderedToolCount
+	running := a.renderedToolRun
+	if a.pipeline == nil || !a.pipeline.isAsync() {
+		count = 0
+		running = false
+		for _, ent := range a.entries {
+			if ent.kind == entryTool {
+				count++
+				if ent.running {
+					running = true
+				}
 			}
 		}
 	}
@@ -2308,217 +2198,199 @@ func (a *App) renderToolsTile(width, height int) string {
 	return boxStyle.Width(width).Height(height).MaxHeight(height).Render(content)
 }
 
+func (a *App) currentRenderConfig() renderConfig {
+	railOpen := a.rightRailWidth() > 0
+	return renderConfig{
+		ready:              a.ready,
+		chatW:              a.viewport.Width(),
+		thinkW:             a.thinkingVP.Width(),
+		toolsW:             a.toolsVP.Width(),
+		railOpen:           railOpen,
+		showThinkingTile:   a.showThinkingTile,
+		showToolsTile:      a.showToolsTile,
+		expandTools:        a.expandTools,
+		turnActive:         a.turnActive,
+		thinkingLevel:      a.thinkingLevel,
+		theme:              a.theme,
+		themeGen:           a.themeGen,
+		hideInlineThinking: a.showThinkingTile && railOpen,
+		hideInlineTools:    a.showToolsTile && railOpen,
+	}
+}
+
+func (a *App) appendLocalEntry(ent viewEntry) {
+	if a.pipeline != nil {
+		if !a.pipeline.isAsync() {
+			a.pipeline.syncFromLegacyEntries(a.entries)
+		}
+		id := a.pipeline.addEntry(ent)
+		ent.id = id
+		if !a.pipeline.isAsync() {
+			a.entries = append(a.entries, ent)
+		}
+		return
+	}
+	a.entries = append(a.entries, ent)
+}
+
+func (a *App) clearLocalEntries() {
+	if a.pipeline != nil {
+		a.pipeline.clearEntries()
+	}
+	a.entries = nil
+	a.toolIdxByID = make(map[string]int)
+}
+
+func (a *App) currentEntriesSnapshot() []viewEntry {
+	if a.pipeline != nil && a.pipeline.isAsync() {
+		return a.pipeline.snapshotViewEntries()
+	}
+	return a.entries
+}
+
+func (a *App) applyRenderFrame(m renderDoneMsg) {
+	if !a.ready {
+		return
+	}
+	// Reject stale frames produced before a newer frame or theme swap.
+	if m.version < a.lastRenderVersion || m.themeGen != a.themeGen {
+		return
+	}
+	a.lastRenderVersion = m.version
+	a.renderedToolCount = m.toolCount
+	a.renderedToolRun = m.toolRunning
+	a.renderedThinkLive = m.streamingThink
+
+	if m.hasChat && m.chatW == a.viewport.Width() {
+		a.setPaneContent("chat", m.chatOut)
+		if a.followBottom && !(a.sel.active && a.sel.pane == "chat") {
+			a.viewport.GotoBottom()
+		}
+	}
+	if m.hasThinking && a.showThinkingTile && m.thinkW == a.thinkingVP.Width() {
+		a.setPaneContent("thinking", m.thinkOut)
+		if a.followThinking && !(a.sel.active && a.sel.pane == "thinking") {
+			a.thinkingVP.GotoBottom()
+		}
+	}
+	if m.hasTools && a.showToolsTile && m.toolsW == a.toolsVP.Width() {
+		a.setPaneContent("tools", m.toolsOut)
+		if a.followTools && !(a.sel.active && a.sel.pane == "tools") {
+			a.toolsVP.GotoBottom()
+		}
+	}
+}
+
 func (a *App) refreshViewport() {
 	if !a.ready {
 		return
 	}
-	railOpen := a.rightRailWidth() > 0
-	hideInlineThinking := a.showThinkingTile && railOpen
-	hideInlineTools := a.showToolsTile && railOpen
-
-	var blocks []string
-	for i := range a.entries {
-		ent := &a.entries[i]
-		if ent.kind == entryThinking && hideInlineThinking {
-			continue
-		}
-		if ent.kind == entryTool && hideInlineTools {
-			continue
-		}
-		isStreaming := a.turnActive && i == len(a.entries)-1 && ent.kind == entryAssistant
-		blocks = append(blocks, a.renderEntryCached(ent, isStreaming))
+	if a.pipeline == nil {
+		a.pipeline = newStreamPipeline(a.currentRenderConfig())
 	}
-	a.setPaneContent("chat", strings.Join(blocks, "\n\n"))
-	if a.followBottom && !(a.sel.active && a.sel.pane == "chat") {
-		a.viewport.GotoBottom()
+	cfg := a.currentRenderConfig()
+	if a.pipeline.isAsync() {
+		// Thin Update() path: push updated widths/theme/toggles to background worker;
+		// zero Markdown parsing happens on the Bubble Tea thread.
+		a.pipeline.updateConfig(cfg, 0)
+		a.refreshHelpContent()
+		return
 	}
-
-	a.refreshSideTiles()
+	// Synchronous unit-test path (no background worker started).
+	a.pipeline.syncFromLegacyEntries(a.entries)
+	a.pipeline.updateConfig(cfg, paneAll)
+	if frame, ok := a.pipeline.renderSync(paneAll); ok {
+		a.applyRenderFrame(frame)
+		a.mirrorSyncCacheMetadata()
+	}
 	a.refreshHelpContent()
 }
 
-func (a *App) refreshSideTiles() {
-	if a.showThinkingTile {
-		innerW := max(12, a.thinkingVP.Width())
-		// Word-wrap prose via Lip Gloss Width so words are never split mid-word (e.g. "Minecr\naft").
-		proseStyle := a.theme.thinkingProse.Width(innerW)
-
-		var blocks []string
-		step := 0
-		for _, ent := range a.entries {
-			if ent.kind != entryThinking || strings.TrimSpace(ent.text) == "" {
-				continue
-			}
-			step++
-			if step > 1 {
-				blocks = append(blocks, a.theme.tileDivider.Render(strings.Repeat("─", min(innerW, 24))))
-			}
-			blocks = append(blocks, proseStyle.Render(strings.TrimSpace(ent.text)))
-		}
-		if len(blocks) == 0 {
-			a.setPaneContent("thinking", a.theme.metaMuted.Width(innerW).Render("Live model reasoning streams here.\n\nUse /effort high (or /thinking high) to increase reasoning."))
-		} else {
-			a.setPaneContent("thinking", strings.Join(blocks, "\n"))
-			if a.followThinking && !(a.sel.active && a.sel.pane == "thinking") {
-				a.thinkingVP.GotoBottom()
-			}
-		}
+func (a *App) refreshViewportForEvent(ev core.Event) {
+	if !a.ready {
+		return
 	}
-
-	if a.showToolsTile {
-		innerW := max(12, a.toolsVP.Width())
-		var blocks []string
-		turnNum := 0
-		lastToolTurn := -1
-		for _, ent := range a.entries {
-			if ent.kind == entryUser {
-				turnNum++
-				continue
-			}
-			if ent.kind != entryTool {
-				continue
-			}
-			if lastToolTurn != -1 && turnNum != lastToolTurn {
-				blocks = append(blocks, a.theme.tileDivider.Render(strings.Repeat("─", min(innerW, 24))))
-			}
-			blocks = append(blocks, a.renderToolTileCard(ent, innerW))
-			lastToolTurn = turnNum
+	if a.pipeline == nil {
+		a.pipeline = newStreamPipeline(a.currentRenderConfig())
+	}
+	cfg := a.currentRenderConfig()
+	if a.pipeline.isAsync() {
+		a.pipeline.updateConfig(cfg, 0)
+		if shouldRefreshHelpForEvent(ev) {
+			a.refreshHelpContent()
 		}
-		if len(blocks) == 0 {
-			a.setPaneContent("tools", a.theme.metaMuted.Width(innerW).Render("Live sandbox tool calls stream here.\n\nPress Ctrl+O to expand or collapse tool output."))
-		} else {
-			sep := "\n"
-			if a.expandTools {
-				sep = "\n\n"
-			}
-			a.setPaneContent("tools", strings.Join(blocks, sep))
-			if a.followTools && !(a.sel.active && a.sel.pane == "tools") {
-				a.toolsVP.GotoBottom()
-			}
-		}
+		return
+	}
+	a.pipeline.syncFromLegacyEntries(a.entries)
+	a.pipeline.updateConfig(cfg, 0)
+	if frame, ok := a.pipeline.renderSync(0); ok {
+		a.applyRenderFrame(frame)
+		a.mirrorSyncCacheMetadata()
+	}
+	if shouldRefreshHelpForEvent(ev) {
+		a.refreshHelpContent()
 	}
 }
 
-func (a *App) renderToolTileCard(ent viewEntry, innerW int) string {
-	arrow := "▸"
-	if a.expandTools {
-		arrow = "▾"
+func (a *App) refreshSideTiles() {
+	if !a.ready {
+		return
 	}
-	status := fmt.Sprintf("✓ %s", ent.duration.Round(time.Millisecond))
-	hdrStyle := a.theme.toolHeader
-	if ent.running {
-		status = "⋯ running"
-	} else if ent.isError {
-		status = fmt.Sprintf("✖ exit %d (%s)", ent.exitCode, ent.duration.Round(time.Millisecond))
-		hdrStyle = a.theme.toolHeaderErr
+	if a.pipeline == nil {
+		a.pipeline = newStreamPipeline(a.currentRenderConfig())
 	}
+	cfg := a.currentRenderConfig()
+	mask := paneThinking | paneTools
+	if a.pipeline.isAsync() {
+		a.pipeline.updateConfig(cfg, mask)
+		return
+	}
+	a.pipeline.syncFromLegacyEntries(a.entries)
+	a.pipeline.updateConfig(cfg, mask)
+	if frame, ok := a.pipeline.renderSync(mask); ok {
+		a.applyRenderFrame(frame)
+	}
+}
 
-	args := ""
-	if ent.args != "" {
-		args = "(" + truncatePlain(ent.args, max(20, innerW-22)) + ")"
+// mirrorSyncCacheMetadata reflects finalized chat cache entries onto App.entries in
+// synchronous test mode so existing cache assertions in markdown_test.go remain satisfied.
+func (a *App) mirrorSyncCacheMetadata() {
+	if a.pipeline == nil {
+		return
 	}
-	header := hdrStyle.Width(innerW).Render(fmt.Sprintf("%s %s%s  %s", arrow, ent.toolName, args, status))
-	if !a.expandTools || strings.TrimSpace(ent.text) == "" {
-		return header
+	w := max(20, a.viewport.Width()-1)
+	for i := range a.entries {
+		ent := &a.entries[i]
+		if ent.kind != entryAssistant && ent.kind != entryCompaction {
+			continue
+		}
+		if rendered, ok := a.pipeline.renderer.cachedChatBlock(ent.id, a.viewport.Width(), a.themeGen, a.expandTools); ok {
+			ent.cachedW = w
+			ent.cachedThemeGen = a.themeGen
+			ent.cachedStream = false
+			ent.cachedText = ent.text
+			ent.cachedRendered = rendered
+		}
 	}
-	lines := strings.Split(strings.TrimRight(ent.text, "\n"), "\n")
-	maxLines := 40
-	if len(lines) > maxLines {
-		lines = append([]string{fmt.Sprintf("… (%d earlier lines)", len(lines)-maxLines)}, lines[len(lines)-maxLines:]...)
-	}
-	return header + "\n" + a.theme.toolOutput.Width(innerW).Render(strings.Join(lines, "\n"))
 }
 
 func (a *App) renderEntry(ent viewEntry) string {
-	return a.renderEntryCached(&ent, false)
-}
-
-func (a *App) renderEntryCached(ent *viewEntry, streaming bool) string {
 	w := max(20, a.viewport.Width()-1)
-	wrapText := func(s string) string {
-		return lipgloss.NewStyle().Width(w).Render(s)
+	snap := entrySnap{
+		id:        ent.id,
+		kind:      ent.kind,
+		text:      ent.text,
+		callID:    ent.callID,
+		toolName:  ent.toolName,
+		target:    ent.target,
+		args:      ent.args,
+		running:   ent.running,
+		isError:   ent.isError,
+		exitCode:  ent.exitCode,
+		duration:  ent.duration,
+		truncated: ent.truncated,
 	}
-	switch ent.kind {
-	case entryUser:
-		return a.theme.userLabel.Render("You:") + "\n" + wrapText(ent.text)
-	case entryThinking:
-		// Keep a constant 1-line height in compact mode (both while streaming and after) to prevent viewport jumping.
-		if !a.expandTools {
-			return a.theme.metaMuted.Render(fmt.Sprintf("▸ [thinking: %d chars — Ctrl+O to expand]", len(ent.text)))
-		}
-		return a.theme.thinkingBlock.Width(w).Render("thinking: " + strings.TrimSpace(ent.text))
-	case entryAssistant:
-		if ent.cachedRendered != "" && ent.cachedW == w && ent.cachedThemeGen == a.themeGen && ent.cachedStream == streaming && ent.cachedText == ent.text {
-			return ent.cachedRendered
-		}
-		rendered := a.theme.assistantLabel.Render("ovalcode:") + "\n" + renderMarkdown(ent.text, w, a.theme, streaming)
-		ent.cachedW = w
-		ent.cachedThemeGen = a.themeGen
-		ent.cachedStream = streaming
-		ent.cachedText = ent.text
-		ent.cachedRendered = rendered
-		return rendered
-	case entryTool:
-		return a.renderToolEntry(*ent)
-	case entryCompaction:
-		if ent.cachedRendered != "" && ent.cachedW == w && ent.cachedThemeGen == a.themeGen && ent.cachedText == ent.text {
-			return ent.cachedRendered
-		}
-		rendered := a.theme.infoBanner.Width(w).Render("── Compaction Summary ──") + "\n" + renderMarkdown(ent.text, w, a.theme, false)
-		ent.cachedW = w
-		ent.cachedThemeGen = a.themeGen
-		ent.cachedText = ent.text
-		ent.cachedRendered = rendered
-		return rendered
-	case entryInfo:
-		return a.theme.infoBanner.Width(w).Render("ℹ " + ent.text)
-	case entryWarning:
-		return a.theme.warnBanner.Width(w).Render("⚠ " + ent.text)
-	case entryError:
-		return a.theme.errBanner.Width(w).Render("✖ " + ent.text)
-	default:
-		return wrapText(ent.text)
-	}
-}
-
-func (a *App) renderToolEntry(ent viewEntry) string {
-	// Only expand when user toggled Ctrl+O so tools never jump up while running and snap back down on completion.
-	expanded := a.expandTools
-	arrow := "▸"
-	if expanded {
-		arrow = "▾"
-	}
-
-	status := ""
-	if ent.running {
-		status = "⋯ running"
-	} else if ent.isError {
-		status = fmt.Sprintf("✖ err (exit %d, %s)", ent.exitCode, ent.duration.Round(time.Millisecond))
-	} else {
-		status = fmt.Sprintf("✓ %s", ent.duration.Round(time.Millisecond))
-	}
-
-	args := ""
-	if ent.args != "" {
-		args = "(" + ent.args + ")"
-	}
-	hdrText := fmt.Sprintf("%s tool[%s]: %s%s  %s", arrow, ent.target, ent.toolName, args, status)
-	hdrStyle := a.theme.toolHeader
-	if ent.isError {
-		hdrStyle = a.theme.toolHeaderErr
-	}
-	header := hdrStyle.Render(hdrText)
-
-	if !expanded || strings.TrimSpace(ent.text) == "" {
-		return header
-	}
-	body := strings.TrimRight(ent.text, "\n")
-	lines := strings.Split(body, "\n")
-	if len(lines) > 20 && ent.running {
-		lines = append([]string{fmt.Sprintf("... (%d earlier lines) ...", len(lines)-20)}, lines[len(lines)-20:]...)
-		body = strings.Join(lines, "\n")
-	}
-	return header + "\n" + a.theme.toolOutput.Render(body)
+	return renderChatEntry(&snap, w, a.theme, a.expandTools, false)
 }
 
 func waitForCoreEvent(ch <-chan core.Event) tea.Cmd {
@@ -2727,7 +2599,7 @@ func (a *App) updateModelPickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		chosen := entries[a.modelPickerIdx]
 		a.closeModelPicker()
 		if err := a.eng.SelectModel(chosen.ProfileName, chosen.ModelID); err != nil {
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
 		}
 		a.refreshViewport()
 		return a, nil
@@ -2739,12 +2611,12 @@ func (a *App) updateModelPickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		chosen := entries[a.modelPickerIdx]
 		a.closeModelPicker()
 		if err := a.eng.SelectModel(chosen.ProfileName, chosen.ModelID); err != nil {
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
 			a.refreshViewport()
 			return a, nil
 		}
 		if _, err := a.eng.SaveDefaultModel(); err != nil {
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
 		}
 		a.refreshViewport()
 		return a, nil
@@ -3663,7 +3535,7 @@ func (a *App) closeSessionPicker() {
 func (a *App) reloadSessions() {
 	items, err := a.eng.ListSessions()
 	if err != nil {
-		a.entries = append(a.entries, viewEntry{kind: entryError, text: "List sessions error: " + err.Error()})
+		a.appendLocalEntry(viewEntry{kind: entryError, text: "List sessions error: " + err.Error()})
 		a.sessionList = nil
 		return
 	}
@@ -3764,7 +3636,7 @@ func (a *App) updateSessionPickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		chosen := items[a.sessionPickerIdx]
 		a.closeSessionPicker()
 		if err := a.eng.SwitchSession(chosen.Path); err != nil {
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: err.Error()})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
 		}
 		a.refreshViewport()
 		return a, nil

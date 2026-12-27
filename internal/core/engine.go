@@ -51,8 +51,15 @@ type Engine struct {
 	llmFactory LLMFactory
 	registry   *tools.Registry
 
-	events   chan Event
-	closeEvt sync.Once
+	events          chan Event
+	eventMu         sync.Mutex
+	eventQueue      []*queuedEvent
+	eventClosed     bool
+	eventStop       chan struct{}
+	eventDone       chan struct{}
+	eventPumpOn     bool
+	eventPumpActive bool
+	closeEvt        sync.Once
 
 	mu            sync.Mutex
 	started       bool
@@ -153,18 +160,20 @@ func NewEngine(opts Options) (*Engine, error) {
 	}
 
 	return &Engine{
-		opts:           opts,
-		cfg:            opts.Config,
-		sbxProv:        opts.SandboxProvider,
-		llmFactory:     factory,
-		registry:       reg,
-		events:         make(chan Event, 256),
-		sbxMode:        mode,
-		ephemeral:      ephemeral,
-		provider:       provider,
-		activeModel:    modelProfileName,
-		activeThinking: thinkingLevel,
-		activeAgent:    agentName,
+		opts:            opts,
+		cfg:             opts.Config,
+		sbxProv:         opts.SandboxProvider,
+		llmFactory:      factory,
+		registry:        reg,
+		events:          make(chan Event, 256),
+		eventStop:       make(chan struct{}),
+		eventDone:       make(chan struct{}),
+		sbxMode:         mode,
+		ephemeral:       ephemeral,
+		provider:        provider,
+		activeModel:     modelProfileName,
+		activeThinking:  thinkingLevel,
+		activeAgent:     agentName,
 		contextLimit:    profile.EffectiveContextWindow(),
 		modelCtxCache:   make(map[string]int),
 		approvals:       make(map[string]chan ApprovalDecision),
@@ -1387,6 +1396,16 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	}
 
 	e.closeEvt.Do(func() {
+		e.eventMu.Lock()
+		e.eventClosed = true
+		pumpOn := e.eventPumpOn
+		e.eventQueue = nil
+		e.eventMu.Unlock()
+
+		close(e.eventStop)
+		if pumpOn {
+			<-e.eventDone
+		}
 		close(e.events)
 	})
 
@@ -2103,10 +2122,149 @@ func (e *Engine) emit(ev Event) {
 	if shuttingDown {
 		return
 	}
-	select {
-	case e.events <- ev:
+
+	e.eventMu.Lock()
+	if e.eventClosed {
+		e.eventMu.Unlock()
+		return
+	}
+	// Fast path: when no backlog exists and the pump isn't actively holding an in-flight
+	// event (e.eventPumpActive), send directly into the buffered channel so synchronous
+	// callers and tests observe the event immediately with zero latency.
+	if len(e.eventQueue) == 0 && !e.eventPumpActive {
+		select {
+		case e.events <- ev:
+			e.eventMu.Unlock()
+			return
+		default:
+		}
+	}
+	// Slow-consumer path: buffer losslessly in order (coalescing adjacent text/thinking/tool
+	// chunks via strings.Builder so bursts at 200+ tok/s never drop tokens, reorder events,
+	// incur O(N²) string copying, or deadlock the LLM stream).
+	if n := len(e.eventQueue); n > 0 && e.eventQueue[n-1].tryAppend(ev) {
+		e.eventMu.Unlock()
+		return
+	}
+	e.eventQueue = append(e.eventQueue, newQueuedEvent(ev))
+	if !e.eventPumpOn {
+		e.eventPumpOn = true
+		e.eventDone = make(chan struct{})
+		go e.pumpEvents(e.eventDone)
+	}
+	e.eventMu.Unlock()
+}
+
+// queuedEvent holds either a single control Event or an O(1)-appendable coalesced delta buffer.
+type queuedEvent struct {
+	ev     Event
+	kind   uint8 // 0=plain ev, 1=TextDeltaEvent, 2=ThinkingDeltaEvent, 3=ToolOutputChunkEvent
+	callID string
+	stream string
+	buf    strings.Builder
+}
+
+const (
+	queuedPlain uint8 = iota
+	queuedTextDelta
+	queuedThinkingDelta
+	queuedToolChunk
+)
+
+func newQueuedEvent(ev Event) *queuedEvent {
+	switch d := ev.(type) {
+	case TextDeltaEvent:
+		q := &queuedEvent{kind: queuedTextDelta}
+		q.buf.WriteString(d.Text)
+		return q
+	case ThinkingDeltaEvent:
+		q := &queuedEvent{kind: queuedThinkingDelta}
+		q.buf.WriteString(d.Text)
+		return q
+	case ToolOutputChunkEvent:
+		q := &queuedEvent{kind: queuedToolChunk, callID: d.CallID, stream: d.Stream}
+		q.buf.WriteString(d.Data)
+		return q
 	default:
-		// Never deadlock engine loop if frontend lags temporarily.
+		return &queuedEvent{ev: ev, kind: queuedPlain}
+	}
+}
+
+func (q *queuedEvent) tryAppend(next Event) bool {
+	switch q.kind {
+	case queuedTextDelta:
+		if d, ok := next.(TextDeltaEvent); ok {
+			q.buf.WriteString(d.Text)
+			return true
+		}
+	case queuedThinkingDelta:
+		if d, ok := next.(ThinkingDeltaEvent); ok {
+			q.buf.WriteString(d.Text)
+			return true
+		}
+	case queuedToolChunk:
+		if d, ok := next.(ToolOutputChunkEvent); ok && q.callID == d.CallID && q.stream == d.Stream {
+			q.buf.WriteString(d.Data)
+			return true
+		}
+	}
+	return false
+}
+
+func (q *queuedEvent) materialize() Event {
+	switch q.kind {
+	case queuedTextDelta:
+		return TextDeltaEvent{Text: q.buf.String()}
+	case queuedThinkingDelta:
+		return ThinkingDeltaEvent{Text: q.buf.String()}
+	case queuedToolChunk:
+		return ToolOutputChunkEvent{CallID: q.callID, Stream: q.stream, Data: q.buf.String()}
+	default:
+		return q.ev
+	}
+}
+
+// pumpEvents drains the lossless backlog without ever dropping or reordering events.
+// It exits as soon as the queue is empty; a later overflow starts a new pump. This avoids
+// leaving an idle goroutine behind after every slow-consumer burst.
+func (e *Engine) pumpEvents(done chan struct{}) {
+	defer func() {
+		e.eventMu.Lock()
+		e.eventPumpOn = false
+		e.eventPumpActive = false
+		// An emit may have appended while this pump was sending its final item. Start a
+		// replacement before releasing the lock so no queued event is left without a reader.
+		if !e.eventClosed && len(e.eventQueue) > 0 {
+			e.eventPumpOn = true
+			e.eventDone = make(chan struct{})
+			go e.pumpEvents(e.eventDone)
+		}
+		e.eventMu.Unlock()
+		close(done)
+	}()
+
+	for {
+		e.eventMu.Lock()
+		if e.eventClosed || len(e.eventQueue) == 0 {
+			e.eventMu.Unlock()
+			return
+		}
+		item := e.eventQueue[0]
+		e.eventQueue[0] = nil // release reference for GC
+		e.eventQueue = e.eventQueue[1:]
+		if len(e.eventQueue) == 0 {
+			e.eventQueue = nil
+		}
+		// Keep this true across the channel send. Otherwise emit could observe an empty
+		// queue and slip a newer event ahead of the item currently being delivered.
+		e.eventPumpActive = true
+		e.eventMu.Unlock()
+
+		select {
+		case e.events <- item.materialize():
+		case <-e.eventStop:
+			return
+		}
 	}
 }
 
