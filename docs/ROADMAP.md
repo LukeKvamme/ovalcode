@@ -4,39 +4,26 @@ This guide gives future developers and AI agents concrete, file-level implementa
 
 ---
 
-## Phase 2: Git Integration, Bundle-Synced Clone Mode & Worktrees
+## Phase 2: Git Integration, OS-Native Sandboxing, Worktrees & Web Tools
 
-> **Full Design Specification**: See [`docs/GIT_DESIGN.md`](GIT_DESIGN.md) for the complete architecture, host SSH agent model, `~/.oval/worktrees/<repo>/<branch>` layout, `git bundle` microVM sync protocol, and `approved_tools` trust-boundary rules.
+> **Design Specifications**: See [`docs/GIT_DESIGN.md`](GIT_DESIGN.md), [`docs/SANDBOX.md`](SANDBOX.md), and [`docs/WEB_TOOLS.md`](WEB_TOOLS.md).
 
 ### Phase 2A — Host Git Service, `approved_tools`, & `/git` TUI Drawer (**DONE**)
 **Files**: `internal/git/` (`git.go`, `ops.go`, `branch.go`, `worktree.go`), `internal/config/config.go`, `internal/tools/git_tools.go`, `internal/core/git.go`, `internal/tui/git_panel.go`, `internal/tui/approval.go`
 - Shipped: host `internal/git` service (`Status`, `Diff`, `Stage`/`Unstage`/`Discard`/`Remove`/`Commit`, `Fetch`/`PullFF`/`PushPreview`/`Push`, `BranchList`/`BranchCreate`/`BranchSwitch`/`BranchDelete`/`BranchDiff`/`BranchMergePreview`/`BranchMerge`, managed `~/.oval/worktrees/<repo>/<branch>`, `CheckMerge`, `MergeBranch`), global-only `approved_tools` trust boundary, **12** host-mediated `git_*` tools (7 repo tools + 5 workspace branch tools), strict per-call approvals for high-impact operations (`git_branch_merge` implements `PerCallApprovalTool`, so `[a]` Allow-for-session never applies), interactive approval banner (`[y]`/`[a]`/`[n]`), live header `↑↓`/`wt:` telemetry, tabbed `/git` drawer (with `Enter` live worktree switching + `Ctrl+G` AI commit drafting).
 
-### Phase 2B — Bundle-Synced Clone Mode & `Review` Tab
-**Files**: `internal/sandbox/clone.go` (new), `internal/sandbox/sandbox.go`, `internal/core/engine.go`, `internal/tui/git_panel.go`
-
-1. **Implement `CloneStrategy` in `internal/sandbox/clone.go`** (avoids broken worktree `.git` pointers, prevents host `.git/hooks` RCE, and prevents leaking untracked `.env` files into the microVM):
-   - Solo Clone Mode stays in the main repo without creating an extra worktree (only creates an empty scratch dir `~/.oval/scratch/<sandbox-name>` as `StorageRoleWorkspace`).
-   - In `CloneStrategy.Prepare`: host runs `git bundle create - HEAD` (with optional shallow depth for huge repos) streamed over `Cmd.Stdin` into the microVM → `git clone /tmp/seed.bundle . && git checkout -b oval/task-<id> && rm /tmp/seed.bundle`, plus sandbox-local `user.name`/`user.email`.
-   - Add `ExportBundle(ctx, baseSHA)` helper: inside VM runs `git bundle create - <baseSHA>..HEAD` piping ONLY new commits via `Cmd.Stdout` to a temp host `.bundle` file.
-   - Clean up `~/.oval/scratch/<sandbox-name>` on `Reset` / `Delete`.
-2. **Wire Clone Review Lifecycle**:
-   - Add `ReviewChanges(ctx)` on `core.Engine`: exports bundle → `git.FetchBundle` → `git.CheckMerge` (`git merge-tree`) → emits `ApprovalRequestedEvent{Kind: "clone_merge", Summary, Diff}` → applies `[m] Merge`, `[b] Save as branch`, `[r] Revise`, or `[x] Reject`.
-   - Add **`Review`** tab in `/git` drawer, per-repo **Sandbox mode (`direct` / `clone`)** toggle in `/settings`, and global default toggle in `oval setup` Step 3.
+### Phase 2B — OS-Native Sandboxing (`bwrap` + macOS Seatbelt + `--no-sandbox`) (**DONE**)
+> **Full Specification**: See [`docs/SANDBOX.md`](SANDBOX.md).
+- Shipped: zero-daemon OS-native sandboxing (`bwrap` on Linux/WSL2, Seatbelt `sandbox-exec` on macOS, plus explicit opt-in `--no-sandbox` / `backend: "none"`).
+- Host developer toolchains and caches are mounted read-only automatically (plus global-only `sandbox.ro_paths`), workspace + private per-session `/tmp` are mounted read-write, `~/.oval`/`~/.ssh`/`~/.aws`/`/mnt/c` stay hidden, environment variables are sanitized (`--clearenv`), and network defaults to `deny_all` with instant live toggling via `/sandbox net online|offline`, `/settings`, or `--sandbox-net`.
 
 ### Phase 2C — One-TUI Multi-Lane Worktree Orchestration
 - Add `LaneManager` in `internal/tui` (orchestrating multiple independent `*core.Engine` instances inside one TUI launched from the main repo, zero changes to `core.Engine` decoupling):
   - Header lane pills (`[1: main] [2: enemy-ai ⋯] [3: ui-shaders ✓]`) with `Alt+1`..`Alt+9` instant switching and live running (`⋯`), done (`✓`), and needs-approval (`!`) indicators.
-  - Supports creating worktree lanes under `~/.oval/worktrees/<repo>/<branch>` in either **Direct Worktree Mount** mode (zero-copy for game dev / live Godot preview) or **Bundle-Synced Clone** mode (full in-VM `git` isolation).
-  - Enforces configurable `sandbox.max_concurrent` (default `3`) and stops/deletes completed task VMs promptly while keeping `~/.oval/worktrees/<repo>/<branch>` on disk until merged/removed.
+  - Creates zero-copy worktree lanes under `~/.oval/worktrees/<repo>/<branch>`, each with its own lightweight OS-native sandbox, JSONL session, and Chat/Thinking/Tools buffers.
   - Also supports `ov --worktree <branch>` for users who want a standalone terminal window attached to a worktree.
 
-### Phase 2D — OS-Native Sandboxing (`bwrap` + macOS Seatbelt + `--no-sandbox`) (**DONE**)
-> **Full Specification**: See [`docs/SANDBOX.md`](SANDBOX.md).
-- Replaced Docker Sandboxes (`sbx`), `github.com/docker/sandbox-sdk/go`, local kit builds, `sandbox_warm`, and daemon recovery/cleanup complexity with lightweight, zero-daemon OS-native sandboxing (`bwrap` on Linux/WSL2, Seatbelt `sandbox-exec` on macOS, plus explicit opt-in `--no-sandbox` / `backend: "none"`).
-- Host developer toolchains and caches are mounted read-only automatically (plus global-only `sandbox.ro_paths`), workspace + private per-session `/tmp` are mounted read-write, `~/.oval`/`~/.ssh`/`~/.aws`/`/mnt/c` stay hidden, environment variables are sanitized (`--clearenv`), and network defaults to `deny_all` with instant live toggling via `/sandbox net online|offline`, `/settings`, or `--sandbox-net`.
-
-### Phase 2E — Host-Mediated Web Search (LAN SearXNG + Tavily) & Web Fetch
+### Phase 2D — Host-Mediated Web Search (LAN SearXNG + Tavily) & Web Fetch
 > **Full Specification**: See [`docs/WEB_TOOLS.md`](WEB_TOOLS.md).
 - Keep sandbox egress strictly `deny_all` by default (zero LAN access, zero Tavily API keys in sandbox).
 - Add global-only `web` config block in `~/.oval/settings.json` (`provider`, `searxng_url`, `tavily_api_key`, `allow_private_fetch: false`; strictly ignored in repo `.oval/settings.json`).
@@ -51,7 +38,7 @@ Because `internal/core.Engine` has zero UI dependencies, all Phase 3 frontends a
 ### Phase 3A — Headless / Non-Interactive CLI (`oval run "..."`)
 **Files**: `cmd/oval/run.go` (new), `cmd/oval/main.go`
 - Add `oval run [flags] "<prompt>"` subcommand (also supports piping prompt from stdin when `-` or piped).
-- Flags: `--json` (stream raw NDJSON `core.Event` lines to stdout for CI/scripting), `--ephemeral`, `--mode direct|clone`, `--model`, `--effort`, `--max-steps`.
+- Flags: `--json` (stream raw NDJSON `core.Event` lines to stdout for CI/scripting), `--no-sandbox`, `--sandbox-net`, `--model`, `--effort`, `--max-steps`.
 - Consumes `engine.Events()` in a simple loop: prints `TextDeltaEvent` to stdout, optional tool summaries to stderr, exits `0` on `TurnFinishedEvent{StopReason: "stop"}` or non-zero on error/max_steps/cancel.
 
 ### Phase 3B — HTTP / WebSocket Daemon & Web UI
@@ -66,13 +53,13 @@ Because `internal/core.Engine` has zero UI dependencies, all Phase 3 frontends a
 - Interactive approval banner (`[y]` Allow once • `[a]` Allow for session • `[n]` Deny), `ApprovalAllowSession`, and per-agent global `approved_tools` are already implemented (Phase 2A).
 - Remaining polish: expose `approval_policy` (`auto` / `tiered` / `strict`) as a row inside `/settings` and allow toggling per-agent `approved_tools` directly from `/settings`.
 
-### Phase 3D — Optional Persistent In-VM Tool Worker (`ToolRunner`)
+### Phase 3D — Optional Persistent Sandboxed Tool Worker (`ToolRunner`)
 **Files**: `internal/tools/runner.go` (new), `cmd/oval-worker/` (optional)
-- Right now each structured file tool (`read_file`, `write_file`, `edit_file`, `list_files`, `grep`) spawns one `box.Command(...)` call (~15–40ms overhead per call).
-- Introduce a `ToolRunner` interface in `internal/tools` keeping current `ExecToolRunner` as the zero-setup cross-platform default, with an optional persistent JSON-RPC worker running over a single `box.Command` stdin/stdout pipe inside the VM for sub-millisecond batched file operations and rich AST/ripgrep search.
+- Right now each structured file tool (`read_file`, `write_file`, `edit_file`, `list_files`, `grep`) spawns one `sandbox.Instance.Exec(...)` call (~5 ms overhead per call).
+- If needed for high-frequency batched edits or AST search, introduce a `ToolRunner` interface in `internal/tools` keeping current `ExecToolRunner` as the zero-setup default, with an optional persistent JSON-RPC worker running inside the OS-native sandbox over stdin/stdout.
 
 ### Phase 3E — MCP Tools & Direct-API Pricing Fallback
-- **MCP Integration**: Carefully evaluate trust boundaries before wiring MCP servers — host-side stdio MCP servers run *outside* the microVM (see Docker Sandboxes isolation docs), so any host-side MCP tool MUST be gated by the explicit global `tools.host_allowlist` invariant!
+- **MCP Integration**: Carefully evaluate trust boundaries before wiring MCP servers — host-side stdio MCP servers run *outside* the OS-native sandbox, so any host-side MCP tool MUST be gated by the explicit global `tools.host_allowlist` invariant (or spawned inside the sandbox when feasible)!
 - **Per-Provider Pricing Fallback Table**: Currently OpenRouter reports exact `usage.cost` live. For direct Anthropic and OpenAI APIs (which return token counts without `cost`), optionally add an overridable pricing map in `~/.oval/settings.json` (or `internal/llm/pricing.go`) to compute estimated USD cost for direct API keys as well.
 
 ---

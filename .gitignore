@@ -7,7 +7,6 @@
 *.out
 
 # Local runtime scratch
-.oval/scratch/
 __pycache__/
 *.pyc
 /dist/

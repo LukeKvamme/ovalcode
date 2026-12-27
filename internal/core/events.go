@@ -67,7 +67,6 @@ type SessionReadyEvent struct {
 	SessionID       string
 	SessionPath     string
 	Workspace       string
-	Mode            sandbox.Mode
 	Branch          string
 	Upstream        string
 	Ahead           int

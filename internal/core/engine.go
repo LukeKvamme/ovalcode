@@ -46,11 +46,11 @@ type Options struct {
 // Engine owns agent orchestration, sandbox lifecycle, session persistence, and tool dispatch.
 // It has zero TUI or terminal dependencies.
 type Engine struct {
-	opts       Options
-	cfg        *config.Resolved
-	sbxProv    sandbox.Provider
-	llmFactory LLMFactory
-	registry   *tools.Registry
+	opts        Options
+	cfg         *config.Resolved
+	sandboxProv sandbox.Provider
+	llmFactory  LLMFactory
+	registry    *tools.Registry
 
 	events          chan Event
 	eventMu         sync.Mutex
@@ -67,9 +67,8 @@ type Engine struct {
 	mu              sync.Mutex
 	started         bool
 	shuttingDown    bool
-	sbx             sandbox.Instance
-	sbxErr          error
-	sbxMode         sandbox.Mode
+	sandboxInst     sandbox.Instance
+	sandboxErr      error
 	networkOverride string
 	store           *session.Store
 	provider        llm.Provider
@@ -124,11 +123,6 @@ func NewEngine(opts Options) (*Engine, error) {
 		return nil, fmt.Errorf("register built-in self-documentation tool: %w", err)
 	}
 
-	mode := sandbox.Mode(opts.Config.Settings.Sandbox.Mode)
-	if mode == "" {
-		mode = sandbox.ModeDirect
-	}
-
 	netOverride := strings.ToLower(strings.TrimSpace(opts.NetworkOverride))
 	if netOverride != "" && netOverride != config.NetworkPolicyDenyAll && netOverride != config.NetworkPolicyAllowAll {
 		return nil, fmt.Errorf("invalid network override %q (expected deny_all or allow_all)", opts.NetworkOverride)
@@ -169,14 +163,13 @@ func NewEngine(opts Options) (*Engine, error) {
 	return &Engine{
 		opts:            opts,
 		cfg:             opts.Config,
-		sbxProv:         opts.SandboxProvider,
+		sandboxProv:     opts.SandboxProvider,
 		llmFactory:      factory,
 		registry:        reg,
 		events:          make(chan Event, 256),
 		eventWake:       make(chan struct{}, 1),
 		eventStop:       make(chan struct{}),
 		eventDone:       make(chan struct{}),
-		sbxMode:         mode,
 		networkOverride: netOverride,
 		provider:        provider,
 		activeModel:     modelProfileName,
@@ -215,31 +208,31 @@ func (e *Engine) Start(ctx context.Context) error {
 	}
 
 	var (
-		inst       sandbox.Instance
-		sbxErr     error
-		sbxID      string
-		sbxName    string
-		sbxBackend = e.sbxProv.Backend()
-		sbxStatus  = "unavailable"
-		netMode    = "unavailable"
+		inst           sandbox.Instance
+		sandboxErr     error
+		sandboxID      string
+		sandboxName    string
+		sandboxBackend = e.sandboxProv.Backend()
+		sandboxStatus  = "unavailable"
+		netMode        = "unavailable"
 	)
 
-	if _, err := e.sbxProv.Preflight(ctx); err != nil {
-		sbxErr = fmt.Errorf("sandbox preflight failed: %w", err)
+	if _, err := e.sandboxProv.Preflight(ctx); err != nil {
+		sandboxErr = fmt.Errorf("sandbox preflight failed: %w", err)
 	} else {
 		spec := e.sandboxSpec()
 		var startErr error
-		inst, startErr = e.sbxProv.Ensure(ctx, spec)
+		inst, startErr = e.sandboxProv.Ensure(ctx, spec)
 		if startErr != nil {
-			sbxErr = fmt.Errorf("start workspace sandbox: %w", startErr)
+			sandboxErr = fmt.Errorf("start workspace sandbox: %w", startErr)
 		}
 	}
 
 	if inst != nil {
-		sbxID = inst.ID()
-		sbxName = inst.DisplayName()
-		sbxBackend = inst.Backend()
-		sbxStatus = inst.Status()
+		sandboxID = inst.ID()
+		sandboxName = inst.DisplayName()
+		sandboxBackend = inst.Backend()
+		sandboxStatus = inst.Status()
 		netSum, netErr := inst.NetworkPolicy(ctx)
 		netMode = sandbox.ResolveNetworkMode(netSum, netErr, e.effectiveNetworkPolicy())
 	}
@@ -263,10 +256,9 @@ func (e *Engine) Start(ctx context.Context) error {
 	} else {
 		store, err = session.New(e.cfg.GlobalDir, e.cfg.WorkspaceDir, session.Meta{
 			Workspace:   e.cfg.WorkspaceDir,
-			Mode:        string(e.sbxMode),
 			Model:       e.activeModel,
 			Agent:       e.activeAgent,
-			SandboxName: sbxName,
+			SandboxName: sandboxName,
 		})
 		if err != nil {
 			_ = e.cleanupSandboxOnError(ctx, inst)
@@ -276,14 +268,14 @@ func (e *Engine) Start(ctx context.Context) error {
 
 	_ = store.Append(session.Record{
 		Type:        session.TypeSandboxEvent,
-		SandboxName: sbxName,
-		State:       sbxStatus,
-		Detail:      fmt.Sprintf("mode=%s network=%s", e.sbxMode, netMode),
+		SandboxName: sandboxName,
+		State:       sandboxStatus,
+		Detail:      fmt.Sprintf("backend=%s network=%s", sandboxBackend, netMode),
 	})
 
 	e.mu.Lock()
-	e.sbx = inst
-	e.sbxErr = sbxErr
+	e.sandboxInst = inst
+	e.sandboxErr = sandboxErr
 	e.store = store
 	e.gitInfo = gitInfo
 	e.messages = replayedMsgs
@@ -305,7 +297,6 @@ func (e *Engine) Start(ctx context.Context) error {
 		SessionID:       store.ID(),
 		SessionPath:     store.Path(),
 		Workspace:       e.cfg.WorkspaceDir,
-		Mode:            e.sbxMode,
 		Branch:          gitInfo.Branch,
 		Upstream:        gitInfo.Upstream,
 		Ahead:           gitInfo.Ahead,
@@ -318,21 +309,21 @@ func (e *Engine) Start(ctx context.Context) error {
 		Dialect:         prof.Dialect,
 		Thinking:        activeThinking,
 		AgentName:       activeAgent,
-		SandboxID:       sbxID,
-		SandboxName:     sbxName,
-		SandboxBackend:  sbxBackend,
-		SandboxStatus:   sbxStatus,
+		SandboxID:       sandboxID,
+		SandboxName:     sandboxName,
+		SandboxBackend:  sandboxBackend,
+		SandboxStatus:   sandboxStatus,
 		NetworkMode:     netMode,
 		ContextLimit:    ctxLimit,
 		ResumedMessages: resumedItems,
 	})
 
-	if sbxErr != nil {
+	if sandboxErr != nil {
 		e.emit(WarningEvent{
 			Code: "sandbox_unavailable",
 			Message: fmt.Sprintf(
 				"Sandbox unavailable — opened in chat-only mode (file & shell tools disabled):\n  %v\nRun `oval doctor` / `oval setup --sandbox` to fix, or launch with `oval --no-sandbox`.",
-				sbxErr,
+				sandboxErr,
 			),
 		})
 	} else if inst != nil && inst.Backend() == sandbox.BackendNone {
@@ -663,7 +654,7 @@ func (e *Engine) SetSandboxNetwork(policy string) error {
 		return ErrTurnInProgress
 	}
 	globalDir := e.cfg.GlobalDir
-	oldInst := e.sbx
+	oldInst := e.sandboxInst
 	started := e.started
 	e.mu.Unlock()
 
@@ -688,10 +679,10 @@ func (e *Engine) SetSandboxNetwork(policy string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := e.sbxProv.Preflight(ctx); err != nil {
+	if _, err := e.sandboxProv.Preflight(ctx); err != nil {
 		return nil
 	}
-	newInst, err := e.sbxProv.Ensure(ctx, spec)
+	newInst, err := e.sandboxProv.Ensure(ctx, spec)
 	if err != nil {
 		return fmt.Errorf("refresh sandbox with network=%s: %w", norm, err)
 	}
@@ -703,8 +694,8 @@ func (e *Engine) SetSandboxNetwork(policy string) error {
 	}
 
 	e.mu.Lock()
-	e.sbx = newInst
-	e.sbxErr = nil
+	e.sandboxInst = newInst
+	e.sandboxErr = nil
 	store := e.store
 	e.mu.Unlock()
 
@@ -1295,18 +1286,18 @@ func (e *Engine) maybeAutoCompact(ctx context.Context, used, limit int) bool {
 func (e *Engine) SandboxStatus(ctx context.Context) (SandboxStatusEvent, error) {
 	e.mu.Lock()
 	started := e.started
-	inst := e.sbx
-	sbxErr := e.sbxErr
+	inst := e.sandboxInst
+	sandboxErr := e.sandboxErr
 	configuredNet := e.effectiveNetworkPolicyLocked()
-	backend := e.sbxProv.Backend()
+	backend := e.sandboxProv.Backend()
 	e.mu.Unlock()
 	if !started {
 		return SandboxStatusEvent{}, ErrNotStarted
 	}
 	if inst == nil {
 		msg := "sandbox is unavailable (chat-only mode)"
-		if sbxErr != nil {
-			msg = sbxErr.Error()
+		if sandboxErr != nil {
+			msg = sandboxErr.Error()
 		}
 		return SandboxStatusEvent{
 			State:       "unavailable",
@@ -1337,21 +1328,20 @@ func (e *Engine) ClearHistory() error {
 		return ErrTurnInProgress
 	}
 	oldStore := e.store
-	inst := e.sbx
+	inst := e.sandboxInst
 	model := e.activeModel
 	agent := e.activeAgent
 	e.mu.Unlock()
 
-	sbxName := ""
+	sandboxName := ""
 	if inst != nil {
-		sbxName = inst.DisplayName()
+		sandboxName = inst.DisplayName()
 	}
 	newStore, err := session.New(e.cfg.GlobalDir, e.cfg.WorkspaceDir, session.Meta{
 		Workspace:   e.cfg.WorkspaceDir,
-		Mode:        string(e.sbxMode),
 		Model:       model,
 		Agent:       agent,
-		SandboxName: sbxName,
+		SandboxName: sandboxName,
 	})
 	if err != nil {
 		return err
@@ -1470,7 +1460,7 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	e.shuttingDown = true
 	cancel := e.cancelTurn
 	done := e.turnDone
-	inst := e.sbx
+	inst := e.sandboxInst
 	store := e.store
 	e.mu.Unlock()
 
@@ -1566,7 +1556,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 		msgs := make([]llm.Message, len(e.messages))
 		copy(msgs, e.messages)
 		sysPrompt := e.buildSystemPromptLocked()
-		inst := e.sbx
+		inst := e.sandboxInst
 		e.mu.Unlock()
 
 		toolDefs := e.registry.DefinitionsFor(inst != nil)
@@ -1802,7 +1792,6 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 			callID := tc.ID
 			res, actualTarget := e.registry.Execute(ctx, tools.ExecEnv{
 				Sandbox:        inst,
-				SandboxMode:    e.sbxMode,
 				WorkspaceDir:   e.cfg.WorkspaceDir,
 				GlobalDir:      e.cfg.GlobalDir,
 				MaxOutputBytes: e.cfg.Settings.Tools.MaxOutputBytes,
@@ -2206,25 +2195,25 @@ func (e *Engine) buildSystemPromptLocked() string {
 	}
 
 	workDir := e.cfg.WorkspaceDir
-	if e.sbx != nil {
-		workDir = e.sbx.WorkDir()
+	if e.sandboxInst != nil {
+		workDir = e.sandboxInst.WorkDir()
 	}
 	envLines := []string{
 		"## Runtime Environment",
 		fmt.Sprintf("- Workspace root: %s", workDir),
 	}
-	if e.sbx != nil {
-		if e.sbx.Backend() == sandbox.BackendNone {
+	if e.sandboxInst != nil {
+		if e.sandboxInst.Backend() == sandbox.BackendNone {
 			envLines = append(envLines, "- Sandbox status: UNSANDBOXED (host execution via --no-sandbox / backend=none). Commands run directly on the host.")
 		} else {
 			envLines = append(envLines,
-				fmt.Sprintf("- Sandbox backend: %s (OS-native isolation: workspace RW, system/toolchains RO, network=%s).", e.sbx.Backend(), e.effectiveNetworkPolicyLocked()),
+				fmt.Sprintf("- Sandbox backend: %s (OS-native isolation: workspace RW, system/toolchains RO, network=%s).", e.sandboxInst.Backend(), e.effectiveNetworkPolicyLocked()),
 			)
 		}
 	} else {
 		reason := "not initialized"
-		if e.sbxErr != nil {
-			reason = e.sbxErr.Error()
+		if e.sandboxErr != nil {
+			reason = e.sandboxErr.Error()
 		}
 		envLines = append(envLines, fmt.Sprintf("- Sandbox status: UNAVAILABLE (%s). Workspace file and shell tools (bash, read_file, write_file, edit_file, list_files, grep) are disabled in chat-only mode. You can still answer questions and discuss code; the user can run `oval doctor` or launch with `oval --no-sandbox`.", reason))
 	}
@@ -2262,12 +2251,11 @@ func (e *Engine) sandboxSpec() sandbox.Spec {
 }
 
 func (e *Engine) sandboxSpecLocked() sandbox.Spec {
-	sbxCfg := e.cfg.Settings.Sandbox
+	sandboxCfg := e.cfg.Settings.Sandbox
 	return sandbox.Spec{
 		WorkspaceDir: e.cfg.WorkspaceDir,
-		Backend:      e.sbxProv.Backend(),
-		Mode:         e.sbxMode,
-		ROPaths:      slices.Clone(sbxCfg.ROPaths),
+		Backend:      e.sandboxProv.Backend(),
+		ROPaths:      slices.Clone(sandboxCfg.ROPaths),
 		Network: sandbox.NetworkSpec{
 			DefaultPolicy: e.effectiveNetworkPolicyLocked(),
 		},

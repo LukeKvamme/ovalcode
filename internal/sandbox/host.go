@@ -58,7 +58,6 @@ type hostInstance struct {
 func (h *hostInstance) ID() string          { return h.id }
 func (h *hostInstance) DisplayName() string { return h.displayName }
 func (h *hostInstance) Backend() Backend    { return BackendNone }
-func (h *hostInstance) Mode() Mode          { return ModeDirect }
 func (h *hostInstance) WorkDir() string     { return h.workDir }
 
 func (h *hostInstance) Status() string {

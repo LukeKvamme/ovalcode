@@ -69,7 +69,7 @@ This document explains how `ovalcode` is structured, how data and control flow t
 4. **Provider Selection**: Resolves `sandbox.backend` (`auto` → `bwrap` on Linux/WSL2, `seatbelt` on macOS; `--no-sandbox` forces `none`). If `bwrap` is missing or blocked on Linux, wraps the error in `UnavailableProvider` so `oval` opens cleanly in degraded chat-only mode.
 5. **Engine Start**:
    - Inspects host Git repo (`git.Inspect`) for branch & dirty-tree telemetry.
-   - Runs `sbxProv.Preflight(ctx)` and `sbxProv.Ensure(ctx, spec)` (~5 ms) to prepare the sandbox configuration and private per-session temp directory.
+   - Runs `sandboxProv.Preflight(ctx)` and `sandboxProv.Ensure(ctx, spec)` (~5 ms) to prepare the sandbox configuration and private per-session temp directory.
    - Opens existing JSONL store (replaying messages from last `compaction` boundary + summing cumulative `ReplayTotals`) or creates a new `.jsonl` file with `session_meta`.
    - Emits `SessionReadyEvent` (plus `UsageUpdatedEvent` if resumed totals > 0, plus `WarningEvent` if unsandboxed or degraded chat-only).
    - If `contextLimit == 0` (provider-managed cloud model like OpenRouter), spawns a background goroutine `resolveActiveContextWindow` to fetch `/models` metadata and emit `ContextLimit` seamlessly.
@@ -100,18 +100,18 @@ This document explains how `ovalcode` is structured, how data and control flow t
 
 ### ADR-01: Go Single Binary + Bubble Tea v2 + Decoupled Core Engine
 - **Decision**: Implement as a single Go binary with Bubble Tea v2 (`charm.land/bubbletea/v2`, `bubbles/v2`, `lipgloss/v2`), keeping `internal/core` strictly free of UI imports.
-- **Reasoning**: Single-binary cross-platform distribution with zero runtime interpreters (no Node/Python on host). Using Charm v2 avoids deprecated `github.com/charmbracelet/*` v1 modules and gives native `tea.View`, `tea.KeyPressMsg`, `tea.MouseWheelMsg`/`MouseClickMsg`, and `tea.ExecProcess` for interactive `sudo`/`sbx login` provisioning. Strict `core.Engine` isolation lets Phase 3 headless CLI and HTTP/WebSocket frontends plug directly into the exact same orchestration engine.
+- **Reasoning**: Single-binary cross-platform distribution with zero runtime interpreters (no Node/Python on host). Using Charm v2 avoids deprecated `github.com/charmbracelet/*` v1 modules and gives native `tea.View`, `tea.KeyPressMsg`, `tea.MouseWheelMsg`/`MouseClickMsg`, and `tea.ExecProcess` for interactive package install / `$EDITOR` workflows. Strict `core.Engine` isolation lets Phase 3 headless CLI and HTTP/WebSocket frontends plug directly into the exact same orchestration engine.
 
 ### ADR-02: OS-Native Sandboxing (`bwrap` + macOS Seatbelt + Opt-In `--no-sandbox`)
-- **Decision**: Replace Docker Sandboxes (`sbx`) and `github.com/docker/sandbox-sdk/go` with lightweight OS-native sandboxes behind `sandbox.Provider` and `sandbox.Instance`:
+- **Decision**: Use lightweight, zero-daemon OS-native sandboxes behind `sandbox.Provider` and `sandbox.Instance`:
   - **Linux / WSL2**: `bwrap` (Bubblewrap) allowlist mount/PID/IPC/UTS/network namespaces (`--clearenv`, `--die-with-parent`, `--new-session`).
   - **macOS**: `/usr/bin/sandbox-exec` (Seatbelt) generated deny-by-default SBPL profiles.
   - **Opt-in bypass**: `--no-sandbox` / `sandbox.backend: "none"` for direct host execution when explicitly requested.
-- **Reasoning**: Eliminates heavyweight background daemons (`sandboxd`), kit-builder VMs (`sbx-kit-builder`), HTTP 500/504 startup timeouts, persistent VM config-drift mismatches, and multi-second cold starts — while delivering ~5 ms isolation, strict workspace-only RW access, complete hiding of `~/.oval`/`~/.ssh`/`/mnt/c`, default-off networking, instant access to host-installed toolchains read-only, and zero third-party SDK dependencies.
+- **Reasoning**: Delivers ~5 ms per-command isolation with zero background daemons, strict workspace-only RW access, complete hiding of `~/.oval`/`~/.ssh`/`/mnt/c`, default-off networking, instant read-only access to host-installed toolchains, and zero third-party sandbox SDK dependencies.
 
-### ADR-03: Direct Workspaces + Managed Git Worktrees
-- **Decision**: Pair Direct Mode workspaces with host-managed Git worktrees (`~/.oval/worktrees/<repo>/<branch>`) via `/git` Worktrees for branch isolation.
-- **Reasoning**: Each worktree gets its own directory mounted RW inside the OS-native sandbox (while `~/.oval/settings.json` stays invisible/denied), giving fast parallel branch isolation with zero VM copy or bundle-sync overhead.
+### ADR-03: Workspace Isolation + Managed Git Worktrees
+- **Decision**: Isolate the active workspace directory inside the OS-native sandbox and pair it with host-managed Git worktrees (`~/.oval/worktrees/<repo>/<branch>`) via `/git` Worktrees for parallel branch isolation.
+- **Reasoning**: Each worktree gets its own directory mounted RW inside the OS-native sandbox (while `~/.oval/settings.json` stays invisible/denied), giving instant zero-copy branch isolation with host-mediated Git operations (`git_*` tools and `/git` drawer).
 
 ### ADR-04: Sandbox-by-Default Tooling & Host Allowlist
 - **Decision**: Every tool defaults to `TargetSandbox`; registering a `TargetHost` tool fails with `ErrHostToolNotAllowed` unless explicitly listed in global `tools.host_allowlist` (empty by default). Built-in audited host tools (`git_*`, `oval_docs`) register via an internal package-private path with strict path/flag validation. File tools (`read_file`, `write_file`, `edit_file`, `list_files`, `grep`) and `bash` execute via `sandbox.Instance.Exec` using argv-safe POSIX commands and binary-safe stdin/stdout streaming, with `edit_file`'s exact unique matching computed in Go on the host.

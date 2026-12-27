@@ -168,21 +168,18 @@ func TestSandboxBackendAndROPathsGlobalOnlyTrustBoundary(t *testing.T) {
 	}
 }
 
-func TestLegacySBXSettingsIgnoredCleanly(t *testing.T) {
+func TestLegacySandboxSettingsIgnoredCleanly(t *testing.T) {
 	globalDir := t.TempDir()
 	workspaceDir := t.TempDir()
 	legacy := `{
   "sandbox": {
     "mode": "direct",
-    "lifecycle": "persist",
-    "kit": "sbx/shell",
-    "features": ["go", "python-uv"],
-    "socket_path": "/tmp/old.sock",
+    "deprecated_field": "ignored",
+    "features": ["go"],
     "cpus": 4,
-    "memory_mib": 4096,
     "network": {
       "default_policy": "deny_all",
-      "allow_hosts": ["proxy.golang.org"]
+      "legacy_list": ["example.com"]
     }
   }
 }`
@@ -191,7 +188,7 @@ func TestLegacySBXSettingsIgnoredCleanly(t *testing.T) {
 	}
 	cfg, err := Load(globalDir, workspaceDir)
 	if err != nil {
-		t.Fatalf("Load() failed on legacy sbx settings.json: %v", err)
+		t.Fatalf("Load() failed on legacy sandbox settings.json: %v", err)
 	}
 	if cfg.Settings.Sandbox.Backend != SandboxBackendAuto {
 		t.Errorf("Backend = %q, want auto", cfg.Settings.Sandbox.Backend)

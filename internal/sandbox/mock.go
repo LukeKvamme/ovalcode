@@ -82,7 +82,6 @@ func (m *MockProvider) Ensure(_ context.Context, spec Spec) (Instance, error) {
 		id:             "mock-" + name,
 		displayName:    name,
 		backend:        backend,
-		mode:           ModeDirect,
 		workDir:        absDir,
 		status:         status,
 		networkPolicy:  netPolicy,
@@ -99,7 +98,6 @@ type MockInstance struct {
 	id             string
 	displayName    string
 	backend        Backend
-	mode           Mode
 	workDir        string
 	status         string
 	networkPolicy  string
@@ -113,7 +111,6 @@ type MockInstance struct {
 func (i *MockInstance) ID() string          { return i.id }
 func (i *MockInstance) DisplayName() string { return i.displayName }
 func (i *MockInstance) Backend() Backend    { return i.backend }
-func (i *MockInstance) Mode() Mode          { return i.mode }
 func (i *MockInstance) WorkDir() string     { return i.workDir }
 
 func (i *MockInstance) Status() string {

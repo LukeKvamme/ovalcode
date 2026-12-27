@@ -155,7 +155,6 @@ type bwrapInstance struct {
 func (b *bwrapInstance) ID() string          { return b.id }
 func (b *bwrapInstance) DisplayName() string { return b.displayName }
 func (b *bwrapInstance) Backend() Backend    { return BackendBwrap }
-func (b *bwrapInstance) Mode() Mode          { return ModeDirect }
 func (b *bwrapInstance) WorkDir() string     { return b.workDir }
 
 func (b *bwrapInstance) Status() string {

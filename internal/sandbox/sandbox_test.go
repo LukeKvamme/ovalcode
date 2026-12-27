@@ -192,7 +192,6 @@ func TestBwrapLiveIsolation(t *testing.T) {
 	inst, err := prov.Ensure(ctx, Spec{
 		WorkspaceDir: ws,
 		Backend:      BackendBwrap,
-		Mode:         ModeDirect,
 		ROPaths:      []string{roExtra},
 		Network:      NetworkSpec{DefaultPolicy: NetworkDenyAll},
 	})
@@ -289,7 +288,6 @@ func TestBwrapLiveIsolation(t *testing.T) {
 		onlineInst, err := prov.Ensure(ctx, Spec{
 			WorkspaceDir: ws,
 			Backend:      BackendBwrap,
-			Mode:         ModeDirect,
 			Network:      NetworkSpec{DefaultPolicy: NetworkAllowAll},
 		})
 		if err != nil {
@@ -321,8 +319,8 @@ func TestBwrapLiveIsolation(t *testing.T) {
 func TestSeatbeltProfileGeneration(t *testing.T) {
 	home := "/Users/alice"
 	worktreeWS := "/Users/alice/.oval/worktrees/ovalcode-1234/feat-branch"
-	privTmp := "/var/folders/xx/oval-sbx-1"
-	realTmp := "/private/var/folders/xx/oval-sbx-1"
+	privTmp := "/var/folders/xx/oval-sandbox-1"
+	realTmp := "/private/var/folders/xx/oval-sandbox-1"
 
 	offline := buildSeatbeltProfile(seatbeltProfileConfig{
 		HomeDir:       home,
@@ -431,7 +429,6 @@ func TestMockProviderLocalExec(t *testing.T) {
 	inst, err := prov.Ensure(ctx, Spec{
 		WorkspaceDir: ws,
 		Backend:      BackendBwrap,
-		Mode:         ModeDirect,
 		Network:      NetworkSpec{DefaultPolicy: NetworkDenyAll},
 	})
 	if err != nil {

@@ -8,7 +8,7 @@
 | **macOS** | `seatbelt` (`sandbox-exec`) | Kernel MAC Seatbelt (SBPL) deny-by-default profile | ~5 ms |
 | **Any OS (opt-in)** | `none` (`--no-sandbox`) | Direct host execution (clearly flagged `⚠ UNSANDBOXED`) | 0 ms |
 
-No background daemon, no Docker Desktop, no VM disk images, no kit builders, and zero leftover state on exit.
+No background daemon, no container runtime, no disk images, and zero leftover state on exit.
 
 ---
 

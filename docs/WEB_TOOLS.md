@@ -1,6 +1,6 @@
 # Host-Mediated Web Search & Fetch Design (`ovalcode`)
 
-This document specifies how `ovalcode` adds web search (**LAN SearXNG** and **Tavily**) and readable web page fetching (`web_search` and `web_fetch`) while keeping sandbox microVMs completely offline (`deny-all`) and home-LAN services unreachable from untrusted sandbox code.
+This document specifies how `ovalcode` adds web search (**LAN SearXNG** and **Tavily**) and readable web page fetching (`web_search` and `web_fetch`) while keeping OS-native sandboxes completely offline (`deny_all`) and home-LAN services unreachable from untrusted sandbox code.
 
 > **Status**: Design finalized — ready for implementation in Phase 2/3 (see [`docs/ROADMAP.md`](ROADMAP.md)).
 
@@ -8,7 +8,7 @@ This document specifies how `ovalcode` adds web search (**LAN SearXNG** and **Ta
 
 ## 1. Core Security Principle: Host-Mediated Web Tools, Zero Sandbox Networking
 
-**Never open sandbox microVM networking (especially never LAN networking!) just to give the agent web search or documentation lookup.**
+**Never open sandbox networking (especially never LAN networking!) just to give the agent web search or documentation lookup.**
 
 Instead, `web_search` and `web_fetch` follow the **exact same host-mediated pattern** established by `internal/tools/git_tools.go`:
 
@@ -18,15 +18,15 @@ Host (`ovalcode` Go binary)
   ├─ web_search tool ──► LAN SearXNG JSON API  and/or  HTTPS Tavily Search API
   ├─ web_fetch  tool ──► Public HTTPS/HTTP only (strict SSRF guard blocks private/LAN/loopback IPs)
   │
-  └─ MicroVM Sandbox (`sandboxd`)
-       ⛔ Network policy stays `deny-all`
+  └─ OS-Native Sandbox (`bwrap` / Seatbelt)
+       ⛔ Network policy stays `deny_all`
        ⛔ Zero access to Tavily API key
        ⛔ Zero access to LAN SearXNG, Ollama/oMLX, NAS, router, or localhost services
 ```
 
 ### Why this architecture wins
-1. **Credentials stay on the host**: Your Tavily API key lives strictly in `~/.oval/settings.json` (`0600`) or host env var `TAVILY_API_KEY` — never injected into the microVM.
-2. **Zero LAN lateral movement**: Untrusted code or prompt-injected `bash` commands inside the microVM still have **zero** network access and cannot reach your SearXNG server or scan your home LAN.
+1. **Credentials stay on the host**: Your Tavily API key lives strictly in `~/.oval/settings.json` (`0600`) or host env var `TAVILY_API_KEY` — never injected into the sandbox.
+2. **Zero LAN lateral movement**: Untrusted code or prompt-injected `bash` commands inside the sandbox still have **zero** network access and cannot reach your SearXNG server or scan your home LAN.
 3. **Uniform approval & audit trail**: Both tools implement `tools.ApprovalAwareTool`, plugging directly into per-agent global `approved_tools` (`~/.oval/agents.json`), the interactive TUI approval banner (`[y] / [a] / [n]`), and append-only JSONL `tool_result` logs.
 
 ---

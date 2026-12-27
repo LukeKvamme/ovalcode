@@ -71,10 +71,9 @@ func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
 	globalDir := e.cfg.GlobalDir
 	activeModel := e.activeModel
 	activeAgent := e.activeAgent
-	sbxMode := e.sbxMode
 	netOverride := e.networkOverride
 	ctxLimit := e.contextLimit
-	oldSbx := e.sbx
+	oldSandbox := e.sandboxInst
 	oldStore := e.store
 	e.mu.Unlock()
 
@@ -93,8 +92,7 @@ func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
 	}
 	newSpec := sandbox.Spec{
 		WorkspaceDir: newCfg.WorkspaceDir,
-		Backend:      e.sbxProv.Backend(),
-		Mode:         sbxMode,
+		Backend:      e.sandboxProv.Backend(),
 		ROPaths:      slices.Clone(newCfg.Settings.Sandbox.ROPaths),
 		Network: sandbox.NetworkSpec{
 			DefaultPolicy: netPolicy,
@@ -102,25 +100,25 @@ func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
 	}
 
 	var (
-		newInst       sandbox.Instance
-		newSbxErr     error
-		sbxID         string
-		sbxName       string
-		sbxBackend    = e.sbxProv.Backend()
-		sbxStatus     = "unavailable"
-		netMode       = "unavailable"
+		newInst        sandbox.Instance
+		newSandboxErr  error
+		sandboxID      string
+		sandboxName    string
+		sandboxBackend = e.sandboxProv.Backend()
+		sandboxStatus  = "unavailable"
+		netMode        = "unavailable"
 	)
-	if _, perr := e.sbxProv.Preflight(ctx); perr != nil {
-		newSbxErr = fmt.Errorf("sandbox preflight failed: %w", perr)
+	if _, perr := e.sandboxProv.Preflight(ctx); perr != nil {
+		newSandboxErr = fmt.Errorf("sandbox preflight failed: %w", perr)
 	} else {
-		newInst, err = e.sbxProv.Ensure(ctx, newSpec)
+		newInst, err = e.sandboxProv.Ensure(ctx, newSpec)
 		if err != nil {
 			return fmt.Errorf("ensure sandbox for %s: %w", absTarget, err)
 		}
-		sbxID = newInst.ID()
-		sbxName = newInst.DisplayName()
-		sbxBackend = newInst.Backend()
-		sbxStatus = newInst.Status()
+		sandboxID = newInst.ID()
+		sandboxName = newInst.DisplayName()
+		sandboxBackend = newInst.Backend()
+		sandboxStatus = newInst.Status()
 		netSum, netErr := newInst.NetworkPolicy(ctx)
 		netMode = sandbox.ResolveNetworkMode(netSum, netErr, netPolicy)
 	}
@@ -144,10 +142,9 @@ func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
 	if newStore == nil {
 		newStore, err = session.New(globalDir, absTarget, session.Meta{
 			Workspace:   absTarget,
-			Mode:        string(sbxMode),
 			Model:       activeModel,
 			Agent:       activeAgent,
-			SandboxName: sbxName,
+			SandboxName: sandboxName,
 		})
 		if err != nil {
 			_ = e.cleanupSandboxOnError(ctx, newInst)
@@ -157,14 +154,14 @@ func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
 
 	_ = newStore.Append(session.Record{
 		Type:        session.TypeSandboxEvent,
-		SandboxName: sbxName,
-		State:       sbxStatus,
-		Detail:      fmt.Sprintf("switch mode=%s network=%s", sbxMode, netMode),
+		SandboxName: sandboxName,
+		State:       sandboxStatus,
+		Detail:      fmt.Sprintf("switch backend=%s network=%s", sandboxBackend, netMode),
 	})
 
 	// Clean up the previous sandbox temp dir & close the previous session store cleanly.
-	if oldSbx != nil {
-		_ = oldSbx.Stop(ctx)
+	if oldSandbox != nil {
+		_ = oldSandbox.Stop(ctx)
 	}
 	if oldStore != nil {
 		_ = oldStore.Close()
@@ -174,8 +171,8 @@ func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
 
 	e.mu.Lock()
 	e.cfg = newCfg
-	e.sbx = newInst
-	e.sbxErr = newSbxErr
+	e.sandboxInst = newInst
+	e.sandboxErr = newSandboxErr
 	e.store = newStore
 	e.gitInfo = gitInfo
 	e.messages = replayedMsgs
@@ -198,10 +195,10 @@ func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
 		Behind:         gitInfo.Behind,
 		IsWorktree:     gitInfo.IsWorktree,
 		DirtyTree:      gitInfo.Dirty,
-		SandboxID:      sbxID,
-		SandboxName:    sbxName,
-		SandboxBackend: sbxBackend,
-		SandboxStatus:  sbxStatus,
+		SandboxID:      sandboxID,
+		SandboxName:    sandboxName,
+		SandboxBackend: sandboxBackend,
+		SandboxStatus:  sandboxStatus,
 		NetworkMode:    netMode,
 		SessionID:      newStore.ID(),
 		SessionPath:    newStore.Path(),

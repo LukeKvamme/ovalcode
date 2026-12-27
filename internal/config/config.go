@@ -34,8 +34,6 @@ const (
 	SandboxBackendSeatbelt = "seatbelt"
 	SandboxBackendNone     = "none"
 
-	SandboxModeDirect = "direct"
-
 	NetworkPolicyDenyAll  = "deny_all"
 	NetworkPolicyAllowAll = "allow_all"
 
@@ -294,7 +292,6 @@ type TimeoutsConfig struct {
 // SandboxConfig configures OS-native sandbox execution (bwrap on Linux/WSL2, Seatbelt on macOS, or opt-in none).
 type SandboxConfig struct {
 	Backend string        `json:"backend,omitempty"`
-	Mode    string        `json:"mode,omitempty"`
 	ROPaths []string      `json:"ro_paths,omitempty"`
 	Network NetworkConfig `json:"network,omitzero"`
 }
@@ -590,11 +587,6 @@ func (r *Resolved) Validate() error {
 	default:
 		return fmt.Errorf("invalid sandbox.backend %q (expected auto, bwrap, seatbelt, or none)", r.Settings.Sandbox.Backend)
 	}
-	switch r.Settings.Sandbox.Mode {
-	case SandboxModeDirect:
-	default:
-		return fmt.Errorf("invalid sandbox.mode %q (expected direct)", r.Settings.Sandbox.Mode)
-	}
 	switch r.Settings.Sandbox.Network.DefaultPolicy {
 	case NetworkPolicyDenyAll, NetworkPolicyAllowAll:
 	default:
@@ -775,9 +767,6 @@ func InitProject(workspaceDir string) (created []string, err error) {
 	if _, err := os.Stat(settingsPath); errors.Is(err, os.ErrNotExist) {
 		projectSettings := map[string]any{
 			"default_agent": DefaultAgentName,
-			"sandbox": map[string]any{
-				"mode": SandboxModeDirect,
-			},
 		}
 		if err := writeJSONFile(settingsPath, projectSettings, 0o644); err != nil {
 			return created, err
@@ -880,7 +869,6 @@ func defaultSettings() Settings {
 		Models:         map[string]ModelProfile{},
 		Sandbox: SandboxConfig{
 			Backend: SandboxBackendAuto,
-			Mode:    SandboxModeDirect,
 			Network: NetworkConfig{
 				DefaultPolicy: NetworkPolicyDenyAll,
 			},
@@ -973,9 +961,6 @@ func mergeGlobalSettings(dst *Settings, src Settings) {
 	}
 	if src.Sandbox.Backend != "" {
 		dst.Sandbox.Backend = strings.ToLower(strings.TrimSpace(src.Sandbox.Backend))
-	}
-	if src.Sandbox.Mode != "" {
-		dst.Sandbox.Mode = strings.ToLower(strings.TrimSpace(src.Sandbox.Mode))
 	}
 	if len(src.Sandbox.ROPaths) > 0 {
 		seen := make(map[string]struct{}, len(src.Sandbox.ROPaths))
@@ -1070,9 +1055,6 @@ func mergeRepoSettings(dst *Settings, repo Settings) (warnings []string) {
 	}
 	if repo.DefaultAgent != "" {
 		dst.DefaultAgent = repo.DefaultAgent
-	}
-	if repo.Sandbox.Mode != "" {
-		dst.Sandbox.Mode = repo.Sandbox.Mode
 	}
 	if repo.Tools.MaxOutputBytes > 0 && (dst.Tools.MaxOutputBytes == 0 || repo.Tools.MaxOutputBytes < dst.Tools.MaxOutputBytes) {
 		dst.Tools.MaxOutputBytes = repo.Tools.MaxOutputBytes

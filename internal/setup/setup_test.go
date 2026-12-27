@@ -29,11 +29,11 @@ func TestSetupWizardOllamaFlowAndSave(t *testing.T) {
 	defer srv.Close()
 
 	globalDir := t.TempDir()
-	mockSbx := sandbox.NewMockProvider()
+	mockSandbox := sandbox.NewMockProvider()
 
 	m, err := NewModel(Options{
 		GlobalDir:       globalDir,
-		SandboxProvider: mockSbx,
+		SandboxProvider: mockSandbox,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -109,11 +109,11 @@ func TestSetupWizardOpenRouterEnvDetectedAndLiteralOverride(t *testing.T) {
 	defer srv.Close()
 
 	globalDir := t.TempDir()
-	mockSbx := sandbox.NewMockProvider()
+	mockSandbox := sandbox.NewMockProvider()
 
 	m, err := NewModel(Options{
 		GlobalDir:       globalDir,
-		SandboxProvider: mockSbx,
+		SandboxProvider: mockSandbox,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -182,7 +182,7 @@ func TestSetupWizardOpenRouterEnvDetectedAndLiteralOverride(t *testing.T) {
 	}
 
 	// Case 2: User explicitly pastes an override key -> stored directly in settings.json and used at runtime.
-	m2, err := NewModel(Options{GlobalDir: globalDir, SandboxProvider: mockSbx})
+	m2, err := NewModel(Options{GlobalDir: globalDir, SandboxProvider: mockSandbox})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,11 +251,11 @@ func TestBuildProvisionPlanAndConfirmFlow(t *testing.T) {
 	}
 
 	// 4. Verify SandboxOnly jump + 'i' confirm preview + Esc back.
-	mockSbx := sandbox.NewMockProvider()
-	mockSbx.PreflightErr = os.ErrNotExist
+	mockSandbox := sandbox.NewMockProvider()
+	mockSandbox.PreflightErr = os.ErrNotExist
 	m, err := NewModel(Options{
 		GlobalDir:       t.TempDir(),
-		SandboxProvider: mockSbx,
+		SandboxProvider: mockSandbox,
 		SandboxOnly:     true,
 	})
 	if err != nil {
@@ -265,8 +265,8 @@ func TestBuildProvisionPlanAndConfirmFlow(t *testing.T) {
 		t.Fatalf("expected SandboxOnly to start on stepReview, got %v", m.step)
 	}
 	next, _ := m.Update(systemCheckMsg{
-		hostEnv: sandbox.HostEnvStatus{GOOS: "linux", BwrapInstalled: false},
-		sbxErr:  os.ErrNotExist,
+		hostEnv:    sandbox.HostEnvStatus{GOOS: "linux", BwrapInstalled: false},
+		sandboxErr: os.ErrNotExist,
 	})
 	m = next.(*Model)
 	if len(m.provisionPlan) != 1 {

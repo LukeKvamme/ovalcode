@@ -296,7 +296,6 @@ type seatbeltInstance struct {
 func (s *seatbeltInstance) ID() string          { return s.id }
 func (s *seatbeltInstance) DisplayName() string { return s.displayName }
 func (s *seatbeltInstance) Backend() Backend    { return BackendSeatbelt }
-func (s *seatbeltInstance) Mode() Mode          { return ModeDirect }
 func (s *seatbeltInstance) WorkDir() string     { return s.workDir }
 
 func (s *seatbeltInstance) Status() string {

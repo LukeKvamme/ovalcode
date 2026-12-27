@@ -524,7 +524,7 @@ func TestHeadlessBubbleTeaPipelineStartupAndShutdown(t *testing.T) {
 		runDone <- err
 	}()
 
-	events <- core.SessionReadyEvent{SessionID: "headless", Workspace: t.TempDir(), Mode: "direct"}
+	events <- core.SessionReadyEvent{SessionID: "headless", Workspace: t.TempDir()}
 	events <- core.TurnStartedEvent{TurnID: 1}
 	events <- core.TextDeltaEvent{Text: "headless answer"}
 	events <- core.TurnFinishedEvent{TurnID: 1, StopReason: "stop"}

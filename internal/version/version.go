@@ -49,7 +49,7 @@ type DepInfo struct {
 	Replace string `json:"replace,omitempty"`
 }
 
-// ToolInfo captures a detected external host CLI tool (e.g. sbx, git).
+// ToolInfo captures a detected external host CLI tool (e.g. git, bwrap).
 type ToolInfo struct {
 	Name       string `json:"name"`
 	Path       string `json:"path,omitempty"`
@@ -254,7 +254,7 @@ func DetectTool(ctx context.Context, name string, args []string, minVersion stri
 var semverRe = regexp.MustCompile(`v?(\d+)\.(\d+)(?:\.(\d+))?`)
 
 // ParseSemver extracts the first MAJOR.MINOR[.PATCH] version triple from command output
-// (e.g. "sbx version v0.57.0 ..." -> "0.57.0", "git version 2.47.1.windows.1" -> "2.47.1").
+// (e.g. "bwrap 0.11.1" -> "0.11.1", "git version 2.47.1.windows.1" -> "2.47.1").
 func ParseSemver(raw string) (string, bool) {
 	m := semverRe.FindStringSubmatch(raw)
 	if len(m) < 3 {

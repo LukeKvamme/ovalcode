@@ -210,7 +210,7 @@ func TestEngineMultiStepToolLoopAndResume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mockSbx := sandbox.NewMockProvider()
+	mockSandbox := sandbox.NewMockProvider()
 	scripted := &scriptedProvider{
 		profile: config.ModelProfile{
 			Dialect:       config.DialectOllama,
@@ -254,7 +254,7 @@ func TestEngineMultiStepToolLoopAndResume(t *testing.T) {
 
 	eng, err := NewEngine(Options{
 		Config:          cfg,
-		SandboxProvider: mockSbx,
+		SandboxProvider: mockSandbox,
 		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
 			return scripted, nil
 		},
@@ -323,7 +323,7 @@ func TestEngineMultiStepToolLoopAndResume(t *testing.T) {
 		t.Errorf("assistantText = %q", assistantText.String())
 	}
 
-	// Verify file written in Direct Mode workspace.
+	// Verify file written in the active workspace.
 	gotBytes, err := os.ReadFile(filepath.Join(ws, "greeting.txt"))
 	if err != nil || strings.TrimSpace(string(gotBytes)) != "hello from ovalcode" {
 		t.Fatalf("greeting.txt = (%q, %v)", string(gotBytes), err)
@@ -342,7 +342,7 @@ func TestEngineMultiStepToolLoopAndResume(t *testing.T) {
 	// Resume from the JSONL file and verify compaction replay works.
 	eng2, err := NewEngine(Options{
 		Config:            cfg,
-		SandboxProvider:   mockSbx,
+		SandboxProvider:   mockSandbox,
 		ResumeSessionPath: sessionPath,
 		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
 			return scripted, nil

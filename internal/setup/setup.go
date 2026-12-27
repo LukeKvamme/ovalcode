@@ -183,11 +183,11 @@ type probeModelsMsg struct {
 }
 
 type systemCheckMsg struct {
-	hostEnv   sandbox.HostEnvStatus
-	report    *sandbox.PreflightReport
-	sbxErr    error
-	llmOK     bool
-	llmStatus string
+	hostEnv    sandbox.HostEnvStatus
+	report     *sandbox.PreflightReport
+	sandboxErr error
+	llmOK      bool
+	llmStatus  string
 }
 
 type wizardStyles struct {
@@ -256,7 +256,7 @@ type Model struct {
 	dropdownActive bool
 
 	// Sandbox step state
-	sbxFocus   int // 0=backend, 1=network, 2=ro_paths
+	sandboxFocus int // 0=backend, 1=network, 2=ro_paths
 	backendIdx int // 0=auto (bwrap/seatbelt), 1=none (unsandboxed)
 	networkIdx int // 0=deny_all, 1=allow_all
 	roPathsIn  textinput.Model
@@ -524,7 +524,7 @@ func (m *Model) focusModelField(idx int) {
 }
 
 func (m *Model) focusSandboxField(idx int) {
-	m.sbxFocus = idx
+	m.sandboxFocus = idx
 	if idx == 2 {
 		m.roPathsIn.Focus()
 	} else {
@@ -573,11 +573,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.checkDone = true
 		m.hostEnv = msg.hostEnv
 		m.preflight = msg.report
-		m.preflightEr = msg.sbxErr
+		m.preflightEr = msg.sandboxErr
 		m.llmCheckOK = msg.llmOK
 		m.llmCheckMsg = msg.llmStatus
-		sbx := m.buildSandboxConfig()
-		m.provisionPlan = BuildProvisionPlan(msg.hostEnv, sbx.Backend)
+		sandboxCfg := m.buildSandboxConfig()
+		m.provisionPlan = BuildProvisionPlan(msg.hostEnv, sandboxCfg.Backend)
 		return m, nil
 
 	case provisionDoneMsg:
@@ -615,7 +615,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.fields[m.formFocus].input, cmd = m.fields[m.formFocus].input.Update(msg)
 		return m, cmd
 	}
-	if m.step == stepSandbox && m.sbxFocus == 2 {
+	if m.step == stepSandbox && m.sandboxFocus == 2 {
 		var cmd tea.Cmd
 		m.roPathsIn, cmd = m.roPathsIn.Update(msg)
 		return m, cmd
@@ -744,21 +744,21 @@ func (m *Model) updateSandboxStep(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.focusSandboxField(0)
 			return m, nil
 		}
-		m.focusSandboxField((m.sbxFocus + 1) % 3)
+		m.focusSandboxField((m.sandboxFocus + 1) % 3)
 		return m, nil
 	case "shift+tab", "up":
 		if m.backendIdx == 1 {
 			m.focusSandboxField(0)
 			return m, nil
 		}
-		m.focusSandboxField((m.sbxFocus - 1 + 3) % 3)
+		m.focusSandboxField((m.sandboxFocus - 1 + 3) % 3)
 		return m, nil
 	case "left", "right", "space":
-		if m.sbxFocus == 0 {
+		if m.sandboxFocus == 0 {
 			m.backendIdx = 1 - m.backendIdx
 			return m, nil
 		}
-		if m.sbxFocus == 1 {
+		if m.sandboxFocus == 1 {
 			m.networkIdx = 1 - m.networkIdx
 			return m, nil
 		}
@@ -770,7 +770,7 @@ func (m *Model) updateSandboxStep(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, m.runSystemCheckCmd()
 	}
 
-	if m.sbxFocus == 2 {
+	if m.sandboxFocus == 2 {
 		var cmd tea.Cmd
 		m.roPathsIn, cmd = m.roPathsIn.Update(msg)
 		return m, cmd
@@ -892,18 +892,16 @@ func (m *Model) buildModelProfile() (profileName string, prof config.ModelProfil
 }
 
 func (m *Model) buildSandboxConfig() config.SandboxConfig {
-	sbx := config.SandboxConfig{
-		Mode: config.SandboxModeDirect,
-	}
+	sandboxCfg := config.SandboxConfig{}
 	if m.backendIdx == 1 {
-		sbx.Backend = config.SandboxBackendNone
+		sandboxCfg.Backend = config.SandboxBackendNone
 	} else {
-		sbx.Backend = config.SandboxBackendAuto
+		sandboxCfg.Backend = config.SandboxBackendAuto
 	}
 	if m.networkIdx == 1 {
-		sbx.Network.DefaultPolicy = config.NetworkPolicyAllowAll
+		sandboxCfg.Network.DefaultPolicy = config.NetworkPolicyAllowAll
 	} else {
-		sbx.Network.DefaultPolicy = config.NetworkPolicyDenyAll
+		sandboxCfg.Network.DefaultPolicy = config.NetworkPolicyDenyAll
 	}
 	var roPaths []string
 	for _, part := range strings.Split(m.roPathsIn.Value(), ",") {
@@ -911,12 +909,12 @@ func (m *Model) buildSandboxConfig() config.SandboxConfig {
 			roPaths = append(roPaths, p)
 		}
 	}
-	sbx.ROPaths = roPaths
-	return sbx
+	sandboxCfg.ROPaths = roPaths
+	return sandboxCfg
 }
 
 func (m *Model) saveSettings() error {
-	sbx := m.buildSandboxConfig()
+	sandboxCfg := m.buildSandboxConfig()
 
 	settings := m.existing
 	if settings.Models == nil {
@@ -947,7 +945,7 @@ func (m *Model) saveSettings() error {
 	if settings.ApprovalPolicy == "" {
 		settings.ApprovalPolicy = config.ApprovalAuto
 	}
-	settings.Sandbox = sbx
+	settings.Sandbox = sandboxCfg
 
 	path, err := config.SaveGlobalSettings(m.opts.GlobalDir, settings)
 	if err != nil {
@@ -959,7 +957,7 @@ func (m *Model) saveSettings() error {
 		SettingsPath:    path,
 		ProfileName:     profileName,
 		Profile:         prof,
-		Sandbox:         sbx,
+		Sandbox:         sandboxCfg,
 		HostEnv:         m.hostEnv,
 		PreflightReport: m.preflight,
 		PreflightErr:    m.preflightEr,
@@ -999,8 +997,8 @@ func (m *Model) runSystemCheckCmd() tea.Cmd {
 		name = m.existing.DefaultModel
 		prof = m.existing.Models[name]
 	}
-	sbxProv := m.opts.SandboxProvider
-	sbxCfg := m.buildSandboxConfig()
+	sandboxProv := m.opts.SandboxProvider
+	sandboxCfg := m.buildSandboxConfig()
 
 	return func() tea.Msg {
 		msg := systemCheckMsg{
@@ -1033,19 +1031,19 @@ func (m *Model) runSystemCheckCmd() tea.Cmd {
 		}
 
 		// 2. Check OS-native sandbox backend preflight.
-		if sbxProv == nil {
-			if p, err := sandbox.NewProvider(sandbox.Backend(sbxCfg.Backend)); err == nil {
-				sbxProv = p
+		if sandboxProv == nil {
+			if p, err := sandbox.NewProvider(sandbox.Backend(sandboxCfg.Backend)); err == nil {
+				sandboxProv = p
 			} else {
-				msg.sbxErr = err
+				msg.sandboxErr = err
 				return msg
 			}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		rep, err := sbxProv.Preflight(ctx)
+		rep, err := sandboxProv.Preflight(ctx)
 		msg.report = rep
-		msg.sbxErr = err
+		msg.sandboxErr = err
 		return msg
 	}
 }
@@ -1223,7 +1221,7 @@ func (m *Model) viewSandboxStep() string {
 	b.WriteString("\n\n")
 
 	l0 := m.styles.label
-	if m.sbxFocus == 0 {
+	if m.sandboxFocus == 0 {
 		l0 = m.styles.labelAct
 	}
 	autoBtn := m.styles.toggleOff.Render("OS-Native Auto (bwrap / Seatbelt)")
@@ -1237,7 +1235,7 @@ func (m *Model) viewSandboxStep() string {
 
 	if m.backendIdx == 0 {
 		l1 := m.styles.label
-		if m.sbxFocus == 1 {
+		if m.sandboxFocus == 1 {
 			l1 = m.styles.labelAct
 		}
 		denyBtn := m.styles.toggleOff.Render("Deny all / Offline (Recommended)")
@@ -1250,7 +1248,7 @@ func (m *Model) viewSandboxStep() string {
 		fmt.Fprintf(&b, "%s %s %s\n", l1.Render("Network Egress:"), denyBtn, allowBtn)
 
 		l2 := m.styles.label
-		if m.sbxFocus == 2 {
+		if m.sandboxFocus == 2 {
 			l2 = m.styles.labelAct
 		}
 		fmt.Fprintf(&b, "%s %s\n", l2.Render("Extra RO Paths:"), m.roPathsIn.View())
@@ -1269,7 +1267,7 @@ func (m *Model) viewReviewStep() string {
 		profileName = m.existing.DefaultModel
 		prof = m.existing.Models[profileName]
 	}
-	sbx := m.buildSandboxConfig()
+	sandboxCfg := m.buildSandboxConfig()
 
 	var b strings.Builder
 	b.WriteString(m.styles.subtitle.Render("Review configuration & environment checks:"))
@@ -1287,9 +1285,9 @@ func (m *Model) viewReviewStep() string {
 		fmt.Fprintf(&b, "%s %d tokens\n", m.styles.label.Render("Context Window:"), prof.ContextWindow)
 	}
 	fmt.Fprintf(&b, "%s backend=%s, network=%s\n",
-		m.styles.label.Render("Sandbox:"), sbx.Backend, sbx.Network.DefaultPolicy)
-	if len(sbx.ROPaths) > 0 {
-		fmt.Fprintf(&b, "%s %s\n", m.styles.label.Render("Extra RO Paths:"), strings.Join(sbx.ROPaths, ", "))
+		m.styles.label.Render("Sandbox:"), sandboxCfg.Backend, sandboxCfg.Network.DefaultPolicy)
+	if len(sandboxCfg.ROPaths) > 0 {
+		fmt.Fprintf(&b, "%s %s\n", m.styles.label.Render("Extra RO Paths:"), strings.Join(sandboxCfg.ROPaths, ", "))
 	}
 
 	b.WriteString("\n")
@@ -1302,7 +1300,7 @@ func (m *Model) viewReviewStep() string {
 			fmt.Fprintf(&b, "%s %s\n", m.styles.warn.Render("! LLM:"), m.llmCheckMsg)
 		}
 
-		if sbx.Backend == config.SandboxBackendNone {
+		if sandboxCfg.Backend == config.SandboxBackendNone {
 			fmt.Fprintf(&b, "%s unsandboxed host execution enabled (opt-in)\n", m.styles.warn.Render("! Sandbox:"))
 		} else if m.preflightEr == nil && m.preflight != nil {
 			detail := string(m.preflight.Backend)

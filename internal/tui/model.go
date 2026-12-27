@@ -185,7 +185,6 @@ type App struct {
 
 	// Live telemetry mirrored from core events.
 	workspace       string
-	mode            sandbox.Mode
 	branch          string
 	upstream        string
 	ahead           int
@@ -389,7 +388,6 @@ func NewApp(eng EngineClient) *App {
 		gitInput:         gi,
 		composer:         ta,
 		spin:             sp,
-		mode:             sandbox.ModeDirect,
 		thinkingLevel:    config.ThinkingAuto,
 		sandboxStatus:    "starting",
 		networkMode:      "deny_all",
@@ -962,7 +960,6 @@ var slashCommands = []slashCmdMeta{
 	{name: "/stats", desc: "cumulative session, project, sandbox & global cost/tokens", insertText: "/stats", primary: true},
 	{name: "/git", desc: "stage, diff, commit, sync, branches & worktrees", insertText: "/git", primary: true},
 	{name: "/sandbox", desc: "inspect sandbox status or toggle offline/online network", insertText: "/sandbox ", primary: true},
-	{name: "/sbx", desc: "alias for /sandbox", insertText: "/sbx ", primary: false},
 	{name: "/copy", desc: "copy last agent turn output (/copy, /copy code, /copy all)", insertText: "/copy", primary: true},
 	{name: "/compact", desc: "compact now, or set auto-compact limit (e.g. /compact 70%)", insertText: "/compact", primary: true},
 	{name: "/new", desc: "start a fresh session", insertText: "/new", primary: true},
@@ -1189,27 +1186,25 @@ func (a *App) computeSuggestions() []suggestion {
 		return out
 	}
 
-	// /sandbox and /sbx -> show subcommands.
-	for _, prefix := range []string{"/sandbox", "/sbx"} {
-		if lower == prefix || strings.HasPrefix(lower, prefix+" ") {
-			argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, prefix))
-			subs := []struct{ name, desc string }{
-				{"status", "inspect active OS-native sandbox backend & network policy"},
-				{"net offline", "block outbound network (deny_all; recommended)"},
-				{"net online", "allow outbound network (allow_all) for package downloads"},
-			}
-			var out []suggestion
-			for _, s := range subs {
-				if argPrefix == "" || strings.HasPrefix(s.name, argPrefix) {
-					out = append(out, suggestion{
-						label:       s.name,
-						description: s.desc,
-						insertText:  prefix + " " + s.name,
-					})
-				}
-			}
-			return out
+	// /sandbox -> show subcommands.
+	if lower == "/sandbox" || strings.HasPrefix(lower, "/sandbox ") {
+		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/sandbox"))
+		subs := []struct{ name, desc string }{
+			{"status", "inspect active OS-native sandbox backend & network policy"},
+			{"net offline", "block outbound network (deny_all; recommended)"},
+			{"net online", "allow outbound network (allow_all) for package downloads"},
 		}
+		var out []suggestion
+		for _, s := range subs {
+			if argPrefix == "" || strings.HasPrefix(s.name, argPrefix) {
+				out = append(out, suggestion{
+					label:       s.name,
+					description: s.desc,
+					insertText:  "/sandbox " + s.name,
+				})
+			}
+		}
+		return out
 	}
 
 	// /model -> show configured model profiles
@@ -1352,7 +1347,6 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 	switch e := ev.(type) {
 	case core.SessionReadyEvent:
 		a.workspace = e.Workspace
-		a.mode = e.Mode
 		a.branch = e.Branch
 		a.upstream = e.Upstream
 		a.ahead = e.Ahead
@@ -1699,7 +1693,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		}
 		return nil
 
-	case "/sbx", "/sandbox":
+	case "/sandbox":
 		return a.handleSandboxSlashCommand(cmd, arg)
 
 	case "/compact":
@@ -1852,10 +1846,10 @@ func (a *App) renderHeader() string {
 	}
 	branchPart := a.theme.metaMuted.Render("git:" + truncatePlain(branchText, 24))
 
-	var sbxPart string
+	var sandboxPart string
 	switch {
 	case a.sandboxBackend == sandbox.BackendNone || a.sandboxStatus == "unsandboxed":
-		sbxPart = a.theme.warnBanner.Render("⚠ UNSANDBOXED")
+		sandboxPart = a.theme.warnBanner.Render("⚠ UNSANDBOXED")
 	case a.sandboxStatus == "running":
 		backendLbl := string(a.sandboxBackend)
 		if backendLbl == "" {
@@ -1865,9 +1859,9 @@ func (a *App) renderHeader() string {
 		if a.networkMode == config.NetworkPolicyAllowAll {
 			netTag = "online"
 		}
-		sbxPart = a.theme.statusRunning.Render(fmt.Sprintf("● %s (%s)", backendLbl, netTag))
+		sandboxPart = a.theme.statusRunning.Render(fmt.Sprintf("● %s (%s)", backendLbl, netTag))
 	default:
-		sbxPart = a.theme.statusStopped.Render("○ " + a.sandboxStatus)
+		sandboxPart = a.theme.statusStopped.Render("○ " + a.sandboxStatus)
 	}
 
 	modelDisplay := a.modelName
@@ -1883,7 +1877,7 @@ func (a *App) renderHeader() string {
 	effortPart := a.theme.effortPill.Render("effort:" + effortVal)
 
 	sep := a.theme.metaMuted.Render(" │ ")
-	parts := []string{brand, branchPart, sbxPart, modelPart + " " + effortPart}
+	parts := []string{brand, branchPart, sandboxPart, modelPart + " " + effortPart}
 	line := strings.Join(parts, sep)
 	return a.theme.headerBar.Width(a.width).MaxWidth(a.width).MaxHeight(1).Render(line)
 }
@@ -2007,7 +2001,7 @@ func (a *App) refreshHelpContent() {
 			row("/sessions [query]  (or /resume)", "Search & switch between past sessions for this project"),
 			row("/settings", "Toggle Thinking/Tools tiles, auto-resume, defaults & sandbox network"),
 			row("/git [changes|sync|branches|worktrees]", "Stage, diff, commit, fetch/pull/push, branches & worktrees"),
-			row("/sandbox [status|net offline|net online]", "Inspect OS-native sandbox or toggle offline/online network (alias: /sbx)"),
+			row("/sandbox [status|net offline|net online]", "Inspect OS-native sandbox or toggle offline/online network"),
 			row("/copy [code|all]", "Copy all assistant output since your last prompt (or last code block / transcript)"),
 			row("/stats", "Cumulative Session / Project / Sandbox / Global cost & tokens"),
 			row("/compact [N%|off]", "Compact now, or set auto-compact threshold checked at turn/tool boundaries (e.g. /compact 70%)"),
@@ -2140,7 +2134,7 @@ func (a *App) renderStatsTab(innerW int) string {
 		parts = append(parts, "  "+a.theme.helpDesc.Render(fmtTotals(wsRep.Totals)))
 		if len(wsRep.Sandboxes) > 0 {
 			for _, sb := range wsRep.Sandboxes {
-				parts = append(parts, "  "+a.theme.metaMuted.Render("sbx: "+truncatePlain(sb.Key, max(12, innerW-8))))
+				parts = append(parts, "  "+a.theme.metaMuted.Render("sandbox: "+truncatePlain(sb.Key, max(12, innerW-12))))
 				parts = append(parts, "    "+a.theme.helpDesc.Render(fmtTotals(sb.Totals)))
 			}
 		}

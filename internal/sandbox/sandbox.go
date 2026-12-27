@@ -28,13 +28,6 @@ const (
 	BackendNone     Backend = "none"
 )
 
-// Mode identifies how the workspace directory is exposed to tool execution.
-type Mode string
-
-const (
-	ModeDirect Mode = "direct"
-)
-
 const (
 	NetworkDenyAll  = "deny_all"
 	NetworkAllowAll = "allow_all"
@@ -44,7 +37,6 @@ const (
 type Spec struct {
 	WorkspaceDir string
 	Backend      Backend
-	Mode         Mode
 	ROPaths      []string
 	Network      NetworkSpec
 }
@@ -114,7 +106,6 @@ type Instance interface {
 	ID() string
 	DisplayName() string
 	Backend() Backend
-	Mode() Mode
 	WorkDir() string
 	Status() string
 	Exec(ctx context.Context, req ExecRequest) (*ExecResult, error)
@@ -592,7 +583,7 @@ func resolveExecDir(workDir, requested string) string {
 }
 
 func createPrivateTempDir() (string, error) {
-	dir, err := os.MkdirTemp("", "oval-sbx-*")
+	dir, err := os.MkdirTemp("", "oval-sandbox-*")
 	if err != nil {
 		return "", fmt.Errorf("create sandbox temp dir: %w", err)
 	}

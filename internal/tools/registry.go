@@ -29,9 +29,8 @@ var (
 // ExecEnv provides execution capabilities and limits for a tool invocation.
 type ExecEnv struct {
 	Sandbox        sandbox.Instance
-	SandboxMode    sandbox.Mode // Direct vs future Clone mode (guards host-side branch mutations)
-	WorkspaceDir   string       // Host workspace directory (used only by audited host-mediated tools such as git_*)
-	GlobalDir      string       // Host ~/.oval directory (used only by audited read-only tools such as oval_docs)
+	WorkspaceDir   string // Host workspace directory (used only by audited host-mediated tools such as git_*)
+	GlobalDir      string // Host ~/.oval directory (used only by audited read-only tools such as oval_docs)
 	MaxOutputBytes int
 	DefaultTimeout time.Duration
 	OnOutput       func(stream string, chunk []byte)

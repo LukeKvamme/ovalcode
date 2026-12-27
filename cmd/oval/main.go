@@ -125,9 +125,9 @@ func run(args []string) error {
 	if noSandbox {
 		backend = sandbox.BackendNone
 	}
-	sbxProvider, err := sandbox.NewProvider(backend)
+	sandboxProvider, err := sandbox.NewProvider(backend)
 	if err != nil {
-		sbxProvider = sandbox.NewUnavailableProvider(backend, err)
+		sandboxProvider = sandbox.NewUnavailableProvider(backend, err)
 	}
 
 	netOverride := ""
@@ -159,7 +159,7 @@ func run(args []string) error {
 
 	engine, err := core.NewEngine(core.Options{
 		Config:            cfg,
-		SandboxProvider:   sbxProvider,
+		SandboxProvider:   sandboxProvider,
 		ResumeSessionPath: resumePath,
 		ModelOverride:     modelName,
 		AgentOverride:     agentName,
@@ -172,7 +172,7 @@ func run(args []string) error {
 	startCtx, cancelStart := context.WithTimeout(ctx, 15*time.Second)
 	if err := engine.Start(startCtx); err != nil {
 		cancelStart()
-		reportStartupFailure(ctx, sbxProvider, err)
+		reportStartupFailure(ctx, sandboxProvider, err)
 		return errAlreadyReported
 	}
 	cancelStart()
@@ -628,16 +628,16 @@ func runDoctor(args []string) error {
 
 	// Check OS-native sandbox backend (bwrap on Linux/WSL2, Seatbelt on macOS, or opt-in none).
 	backend := sandbox.Backend(cfg.Settings.Sandbox.Backend)
-	sbxProvider, err := sandbox.NewProvider(backend)
+	sandboxProvider, err := sandbox.NewProvider(backend)
 	if err != nil {
 		fmt.Printf("✗ Sandbox:     %v\n", err)
 		return errAlreadyReported
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	report, err := sbxProvider.Preflight(ctx)
+	report, err := sandboxProvider.Preflight(ctx)
 	if err != nil {
-		fmt.Printf("✗ Sandbox:     %s not ready (%v)\n", sbxProvider.Backend(), err)
+		fmt.Printf("✗ Sandbox:     %s not ready (%v)\n", sandboxProvider.Backend(), err)
 		if report != nil && len(report.Remediation) > 0 {
 			fmt.Printf("\nNext steps:\n")
 			for _, step := range report.Remediation {
@@ -646,14 +646,14 @@ func runDoctor(args []string) error {
 		}
 		return errAlreadyReported
 	}
-	if sbxProvider.Backend() == sandbox.BackendNone {
+	if sandboxProvider.Backend() == sandbox.BackendNone {
 		fmt.Printf("! Sandbox:     UNSANDBOXED (backend=none; commands execute directly on host)\n")
 	} else {
 		toolNote := ""
 		if report != nil && report.ToolPath != "" {
 			toolNote = " (" + report.ToolPath + ")"
 		}
-		fmt.Printf("✓ Sandbox:     %s ready%s (network=%s)\n", sbxProvider.Backend(), toolNote, cfg.Settings.Sandbox.Network.DefaultPolicy)
+		fmt.Printf("✓ Sandbox:     %s ready%s (network=%s)\n", sandboxProvider.Backend(), toolNote, cfg.Settings.Sandbox.Network.DefaultPolicy)
 	}
 
 	if verbose && len(verInfo.DirectDeps) > 0 {

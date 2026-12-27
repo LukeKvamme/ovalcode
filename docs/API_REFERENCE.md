@@ -16,7 +16,6 @@ Complete reference for:
 - Dialects: `DialectOpenAICompat` (`"openai_compat"`), `DialectAnthropic` (`"anthropic"`), `DialectOllama` (`"ollama"`)
 - Thinking/Effort (`ThinkingLevels`): `ThinkingAuto` (`"auto"`), `ThinkingOff` (`"off"`), `ThinkingLow` (`"low"`), `ThinkingMedium` (`"medium"`), `ThinkingHigh` (`"high"`), `ThinkingMax` (`"max"`)
 - Sandbox backends: `SandboxBackendAuto` (`"auto"`), `SandboxBackendBwrap` (`"bwrap"`), `SandboxBackendSeatbelt` (`"seatbelt"`), `SandboxBackendNone` (`"none"`)
-- Sandbox mode: `SandboxModeDirect` (`"direct"`)
 - Approval policies: `ApprovalAuto` (`"auto"`), `ApprovalTiered` (`"tiered"`), `ApprovalStrict` (`"strict"`)
 - Network policies: `NetworkPolicyDenyAll` (`"deny_all"`), `NetworkPolicyAllowAll` (`"allow_all"`)
 
@@ -104,7 +103,6 @@ type Instance interface {
     ID() string
     DisplayName() string
     Backend() Backend
-    Mode() Mode
     WorkDir() string
     Status() string
     Exec(ctx context.Context, req ExecRequest) (*ExecResult, error)
@@ -197,7 +195,7 @@ type Tool interface {
   - `BuildExecCommand(steps []ProvisionStep) *exec.Cmd` — builds interactive shell script run via `tea.ExecProcess`.
 - `internal/tui`:
   - `EngineClient` interface — narrow frontend boundary satisfied by `*core.Engine` and unit-tested with `stubEngine`.
-  - `/sandbox [status|net offline|net online]` (alias `/sbx`) inspects sandbox status or instantaneously toggles offline/online network egress.
+  - `/sandbox [status|net offline|net online]` inspects sandbox status or instantaneously toggles offline/online network egress.
   - `/quit`, `/exit`, and confirmed double-`Ctrl+C` exit immediately via `tea.Quit`, letting `Engine.Shutdown` wipe the ephemeral sandbox temp dir.
   - `Run(eng EngineClient) error` / `NewApp(eng EngineClient) *App` — Bubble Tea v2 AltScreen + `MouseModeCellMotion` tiled workspace.
 
@@ -310,7 +308,7 @@ All 6 built-ins have `Target() == TargetSandbox`. File tools validate paths via 
 | `git_pull` | `false` | `true` | `remote` | Host `git pull --ff-only` |
 | `git_push` | `false` | `true` | `remote`, `branch` | Host `git push` (never `--force`; configured named remotes only; protected branches enforce per-call confirmation) |
 | `git_branches` | `true` | `false` | _(none)_ | Read-only local branch list with current marker, SHA, upstream `↑/↓`, subject, and linked worktree path |
-| `git_branch_create` | `false` | `true` | **`name`**, `base_ref`, `switch` | Create local branch from `HEAD` or validated commit ref; Direct Mode only; rejects flag injection |
+| `git_branch_create` | `false` | `true` | **`name`**, `base_ref`, `switch` | Create local branch from `HEAD` or validated commit ref; rejects flag injection |
 | `git_branch_switch` | `false` | `true` | **`name`** | In-place `git switch` preserving workspace/session/sandbox; refuses dirty tracked tree or branch checked out in another worktree |
 | `git_branch_delete` | `false` | `true` | **`name`** | Safe delete (`git branch -d` only — never `-D`); refuses current branch, unmerged branches, or branches checked out in another worktree |
 | `git_branch_merge` | `false` | **`per-call`** | **`branch`** | Runs non-destructive `git merge-tree` preflight; implements `PerCallApprovalTool` (`AlwaysPrompt() == true` — ignores `[a]` session allow and global `approved_tools`) |

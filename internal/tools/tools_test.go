@@ -56,7 +56,7 @@ func TestBuiltinsEndToEndInMockSandbox(t *testing.T) {
 	ctx := context.Background()
 	ws := t.TempDir()
 	mp := sandbox.NewMockProvider()
-	inst, err := mp.Ensure(ctx, sandbox.Spec{WorkspaceDir: ws, Mode: sandbox.ModeDirect})
+	inst, err := mp.Ensure(ctx, sandbox.Spec{WorkspaceDir: ws})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +232,7 @@ func TestBuiltinGitToolsAndApprovalFlags(t *testing.T) {
 		t.Fatalf("git_branch_merge MUST implement PerCallApprovalTool with AlwaysPrompt()==true")
 	}
 
-	// Create and switch to feat/llm-branch in Direct Mode.
+	// Create and switch to feat/llm-branch in the active workspace.
 	res, _ = reg.Execute(ctx, env, "git_branch_create", json.RawMessage(`{"name":"feat/llm-branch","switch":true}`))
 	if res.IsError || !strings.Contains(res.Content, "feat/llm-branch") {
 		t.Fatalf("git_branch_create unexpected: %+v", res)
@@ -312,7 +312,7 @@ func TestOvalDocsToolAndDocDriftGuard(t *testing.T) {
 	}
 
 	// search locates known keywords.
-	res, _ = reg.Execute(ctx, env, "oval_docs", json.RawMessage(`{"action":"search","query":"git bundle"}`))
+	res, _ = reg.Execute(ctx, env, "oval_docs", json.RawMessage(`{"action":"search","query":"git merge-tree"}`))
 	if res.IsError || !strings.Contains(res.Content, "GIT_DESIGN.md:") {
 		t.Fatalf("oval_docs search unexpected: %+v", res)
 	}

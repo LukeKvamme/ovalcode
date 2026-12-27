@@ -300,7 +300,6 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 		core.SessionReadyEvent{
 			SessionID:     "20260701-abc123",
 			Workspace:     "/tmp/my-game",
-			Mode:          sandbox.ModeDirect,
 			Branch:        "main",
 			DirtyTree:     true,
 			ModelProfile:  "openrouter",

@@ -12,19 +12,19 @@ func TestMermaidSystemArchitectureWithSubgraphs(t *testing.T) {
         UI[Bubble Tea TUI] --> Engine[core.Engine]
         Engine --> LLM[(Cloud / Local LLM)]
     end
-    subgraph VM["MicroVM Sandbox (Isolated)"]
+    subgraph Box["OS-Native Sandbox (Isolated)"]
         Tools[Built-in Tools]
         FS[(Workspace Files)]
         Tools --> FS
     end
-    Engine -->|SDK Exec| Tools`
+    Engine -->|Sandbox Exec| Tools`
 
 	out, ok := renderMermaidDiagram(code, 84, th)
 	if !ok {
 		t.Fatal("expected architecture flowchart with subgraphs to render")
 	}
 	plain := stripANSI(out)
-	for _, want := range []string{"Host Machine (Trusted)", "MicroVM Sandbox (Isolated)", "Bubble Tea TUI", "core.Engine", "Cloud / Local LLM", "Built-in Tools", "Workspace Files", "SDK Exec", "▼"} {
+	for _, want := range []string{"Host Machine (Trusted)", "OS-Native Sandbox (Isolated)", "Bubble Tea TUI", "core.Engine", "Cloud / Local LLM", "Built-in Tools", "Workspace Files", "Sandbox Exec", "▼"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("expected %q in rendered architecture diagram:\n%s", want, plain)
 		}
@@ -92,12 +92,12 @@ func TestMermaidSequenceDiagramAndCompactFallback(t *testing.T) {
     actor User
     participant Engine as core.Engine
     participant LLM as LLM API
-    participant VM as MicroVM
+    participant Box as Sandbox
     User->>Engine: Send prompt
     Engine->>LLM: POST /chat/completions
     LLM-->>Engine: ToolCall(read_file)
-    Engine->>VM: SDK Exec(cat)
-    VM-->>Engine: file contents
+    Engine->>Box: Sandbox Exec(cat)
+    Box-->>Engine: file contents
     Note over Engine,LLM: Stream final response`
 
 	// Wide pane (84 cols): renders participant header boxes + vertical lifelines + arrows!
@@ -106,7 +106,7 @@ func TestMermaidSequenceDiagramAndCompactFallback(t *testing.T) {
 		t.Fatal("expected sequenceDiagram to render")
 	}
 	plainWide := stripANSI(wide)
-	for _, want := range []string{"User", "core.Engine", "LLM API", "MicroVM", "▶", "◀", "Stream final response"} {
+	for _, want := range []string{"User", "core.Engine", "LLM API", "Sandbox", "▶", "◀", "Stream final response"} {
 		if !strings.Contains(plainWide, want) {
 			t.Errorf("expected %q in sequence diagram:\n%s", want, plainWide)
 		}

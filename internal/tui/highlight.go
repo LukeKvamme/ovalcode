@@ -46,7 +46,7 @@ var langRegistry = map[string]langSpec{
 	"bash": {
 		lineComment: "#", backtickStr: true, singleStr: true,
 		keywords: wordSet("if then else elif fi for while until do done case esac in function select time local export readonly unset return exit break continue shift trap eval exec source set"),
-		builtins: wordSet("echo printf cd pwd ls cp mv rm mkdir rmdir cat grep rg sed awk find xargs sort uniq head tail cut tr wc chmod chown curl wget git go make docker sbx sudo env test true false"),
+		builtins: wordSet("echo printf cd pwd ls cp mv rm mkdir rmdir cat grep rg sed awk find xargs sort uniq head tail cut tr wc chmod chown curl wget git go make docker bwrap sudo env test true false"),
 	},
 	"rust": {
 		lineComment: "//", blockOpen: "/*", blockClose: "*/",

@@ -74,8 +74,8 @@ func TestMarkdownHeadingsListsBlockquotesAndCodeHighlight(t *testing.T) {
 
 ## Key Invariants
 
-- [x] **Host-side inference** keeps credentials off the microVM and wraps cleanly across narrow lines without breaking words.
-- [ ] *Clone Mode* uses git bundles.
+- [x] **Host-side inference** keeps credentials out of the sandbox and wraps cleanly across narrow lines without breaking words.
+- [ ] *Worktree lanes* run isolated feature branches.
   - Nested bullet detail.
 
 > Keep ` + "`internal/core`" + ` decoupled from UI packages.
@@ -110,7 +110,7 @@ func TestStreamingMermaidCalmAndCopyRemainsRawMarkdown(t *testing.T) {
 	app.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 
 	// 1. Mid-stream unclosed Mermaid block renders calmly without broken boxes.
-	partial := "Architecture:\n```mermaid\nflowchart TD\n    A[Host] --> B[VM]"
+	partial := "Architecture:\n```mermaid\nflowchart TD\n    A[Host] --> B[Sandbox]"
 	app.turnActive = true
 	app.entries = []viewEntry{
 		{kind: entryUser, text: "Draw architecture"},
@@ -127,7 +127,7 @@ func TestStreamingMermaidCalmAndCopyRemainsRawMarkdown(t *testing.T) {
 	app.entries[1].text = complete
 	app.refreshViewport()
 	renderedChat := stripANSI(app.paneRaw["chat"])
-	if !strings.Contains(renderedChat, "Host") || !strings.Contains(renderedChat, "VM") || !strings.Contains(renderedChat, "▼") {
+	if !strings.Contains(renderedChat, "Host") || !strings.Contains(renderedChat, "Sandbox") || !strings.Contains(renderedChat, "▼") {
 		t.Fatalf("expected rendered Mermaid box diagram after close:\n%s", renderedChat)
 	}
 	cachedBeforeTheme := app.entries[1].cachedRendered
@@ -148,7 +148,7 @@ func TestStreamingMermaidCalmAndCopyRemainsRawMarkdown(t *testing.T) {
 		t.Fatalf("/copy altered raw Markdown source:\ngot:  %q\nwant: %q", copied, complete)
 	}
 	app.handleSlashCommand("/copy code")
-	if !strings.Contains(copied, "flowchart TD") || !strings.Contains(copied, "A[Host] --> B[VM]") {
+	if !strings.Contains(copied, "flowchart TD") || !strings.Contains(copied, "A[Host] --> B[Sandbox]") {
 		t.Fatalf("/copy code did not return raw Mermaid source: %q", copied)
 	}
 }
