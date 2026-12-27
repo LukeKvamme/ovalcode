@@ -61,6 +61,11 @@ Do **not** violate these invariants when adding features or refactoring:
 5. **Local-LLM Resilience**:
    - Never attach a short total `http.Client.Timeout` to streaming LLM requests (local prompt prefill can take 60–180s before first token). Use `DialContext` timeout + `ResponseHeaderTimeout` + per-chunk `scanLinesWithIdleTimeout`.
    - Unknown tool names or malformed tool JSON arguments must return `tools.Result{IsError: true}` back to the model so local models can self-correct rather than aborting the turn.
+6. **Lossless Event Delivery & Render Ownership**:
+   - `Engine.emit` must never silently drop token or control events. Backlogged adjacent deltas may coalesce, but their bytes and control-event ordering must remain lossless.
+   - In async TUI mode, `streamPipeline` owns entry text and `turnActive`; Bubble Tea owns layout, theme, selection, and telemetry. Do not read `App.entries` or selection state from render goroutines.
+   - Start pipeline workers from `App.Init`, not before `prog.Run`: Bubble Tea v2 `Program.Send` blocks before startup. Keep sends ordered and rely on the program context for teardown cancellation.
+   - All streaming viewports use `SoftWrap = false`; every pane line must fit its viewport so mouse selection retains one screen row per document line.
 
 ---
 
@@ -76,10 +81,10 @@ Do **not** violate these invariants when adding features or refactoring:
 | `internal/sandbox` | `Provider`, `Instance`, `WorkspaceStrategy` (`DirectStrategy`, Phase 2 `CloneStrategy` seam), Go SDK wrapper, host KVM/policy diagnostics, `MockProvider` | `sandbox.go`, `sdk.go`, `mock.go` |
 | `internal/tools` | Sandbox-default `Registry`, host allowlist guard, output truncation, workspace escape check, 6 built-in tools | `registry.go`, `builtins.go` |
 | `internal/git` | Host Git inspection, diff/stage/commit/sync, local branches (`branch.go`), worktrees & `git merge-tree` conflict checks | `git.go`, `ops.go`, `branch.go`, `worktree.go` |
-| `internal/core` | Frontend-agnostic `Engine`, agent tool loop, event bus, multi-provider model discovery, compaction, live session switching, settings persistence | `engine.go`, `events.go` |
+| `internal/core` | Frontend-agnostic `Engine`, agent tool loop, lossless coalescing event bus, multi-provider model discovery, compaction, live session switching, settings persistence | `engine.go`, `events.go` |
 | `internal/setup` | Bubble Tea v2 interactive `oval setup` wizard + OS-aware `sbx`/KVM/policy provisioning via `tea.ExecProcess` | `setup.go`, `provision.go` |
 | `internal/version` | Build metadata (`-ldflags` + `runtime/debug.ReadBuildInfo`), compiled Go deps, and host `git`/`sbx` version checks | `version.go` |
-| `internal/tui` | Bubble Tea v2 tiled UI (Chat + Thinking/Tools/Help/Models/Sessions/Settings right rail, predictive `/` popup, telemetry footer) | `model.go`, `styles.go` |
+| `internal/tui` | Bubble Tea v2 tiled UI plus decoupled lossless ingestion, single-flight background rendering, revision-based entry cache, and thin frame application | `model.go`, `renderer.go`, `selection.go`, `styles.go` |
 
 ---
 
@@ -87,7 +92,8 @@ Do **not** violate these invariants when adding features or refactoring:
 
 - **Testability**: Every external boundary is mocked in unit tests (`httptest.NewServer` for all 3 LLM dialects, `sandbox.MockProvider` for `tools`/`core`/`setup`, `stubEngine` implementing `tui.EngineClient` for `tui`). All tests must pass under `go test -race -count=1 ./...`.
 - **Lip Gloss v2 Sizing**: In Lip Gloss v2 (`charm.land/lipgloss/v2`), `Style.Width(w)` and `Style.Height(h)` specify **outer dimensions including border and padding** (unlike v1). Always wrap prose via Lip Gloss `.Width(innerW)` before inserting into `viewport.Model` (do not rely on `viewport.SoftWrap`, which hard-breaks mid-word).
-- **Zero TUI Flicker**: Keep header and footer locked to `MaxHeight(1)`, never rebuild `viewport.SetContent` on `spinner.TickMsg`, and never auto-expand/collapse tool cards mid-turn.
+- **Zero TUI Flicker**: Keep header and footer locked to `MaxHeight(1)`, never rebuild `viewport.SetContent` on `spinner.TickMsg`, and never auto-expand/collapse tool cards mid-turn. During live streaming, render off the Bubble Tea thread and coalesce frames; do not parse Markdown per token in `Update()`.
+- **Render Cache & Selection**: Validate finalized entry cache blocks by entry revision, not by hashing all text every frame. Clear the cache on `resetGen` changes. While dragging a selection, defer only that pane's repaint and repaint it on release; raw ingestion remains lossless.
 - **No Raw Secrets in Logs/Output**: Never echo raw API keys to stdout, stderr, or JSONL transcripts; use `config.MaskSecret` or `ModelProfile.APIKeySource()`.
 - **Documentation Maintenance Rule (Single Source of Truth)**:
   - `README.md`, `AGENTS.md`, and `docs/*.md` in this repository are embedded directly into the `oval` binary via `docsembed.go` (`//go:embed`) and automatically synced into `~/.oval/documentation/` whenever `oval` runs (powering the `oval_docs` self-documentation tool).

@@ -55,34 +55,36 @@ type Engine struct {
 	eventMu         sync.Mutex
 	eventQueue      []*queuedEvent
 	eventClosed     bool
+	eventWake       chan struct{}
+	eventWakeGen    uint64
 	eventStop       chan struct{}
 	eventDone       chan struct{}
 	eventPumpOn     bool
 	eventPumpActive bool
 	closeEvt        sync.Once
 
-	mu            sync.Mutex
-	started       bool
-	shuttingDown  bool
-	sbx           sandbox.Instance
-	sbxMode       sandbox.Mode
-	ephemeral     bool
-	store          *session.Store
-	provider       llm.Provider
-	activeModel    string
-	activeThinking string
-	activeAgent    string
-	gitInfo        *git.RepoInfo
-	messages       []llm.Message
-	contextUsed    int
-	contextLimit   int // discovered or configured context window for the active model
-	totalInput     int
-	totalOutput    int
-	totalCacheRead int
-	totalCacheWr   int
-	totalCostUSD   float64
-	modelCtxCache  map[string]int // "profile:model" -> discovered context window
-	turnSeq        int
+	mu              sync.Mutex
+	started         bool
+	shuttingDown    bool
+	sbx             sandbox.Instance
+	sbxMode         sandbox.Mode
+	ephemeral       bool
+	store           *session.Store
+	provider        llm.Provider
+	activeModel     string
+	activeThinking  string
+	activeAgent     string
+	gitInfo         *git.RepoInfo
+	messages        []llm.Message
+	contextUsed     int
+	contextLimit    int // discovered or configured context window for the active model
+	totalInput      int
+	totalOutput     int
+	totalCacheRead  int
+	totalCacheWr    int
+	totalCostUSD    float64
+	modelCtxCache   map[string]int // "profile:model" -> discovered context window
+	turnSeq         int
 	turnActive      bool
 	cancelTurn      context.CancelFunc
 	turnDone        chan struct{}
@@ -166,6 +168,7 @@ func NewEngine(opts Options) (*Engine, error) {
 		llmFactory:      factory,
 		registry:        reg,
 		events:          make(chan Event, 256),
+		eventWake:       make(chan struct{}, 1),
 		eventStop:       make(chan struct{}),
 		eventDone:       make(chan struct{}),
 		sbxMode:         mode,
@@ -1399,14 +1402,30 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 		e.eventMu.Lock()
 		e.eventClosed = true
 		pumpOn := e.eventPumpOn
-		e.eventQueue = nil
+		done := e.eventDone
 		e.eventMu.Unlock()
 
+		// Wake an idle pump before waiting for it. The pump owns eventDone and closes it
+		// exactly once; eventStop also unblocks a pump waiting on a full events channel.
 		close(e.eventStop)
-		if pumpOn {
-			<-e.eventDone
+		e.eventMu.Lock()
+		e.eventWakeGen++
+		e.eventMu.Unlock()
+		select {
+		case e.eventWake <- struct{}{}:
+		default:
 		}
-		close(e.events)
+		if pumpOn {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				// The pump still owns events and closes it after observing eventStop.
+				// Do not close the channel underneath it or block past the caller's deadline.
+				errs = append(errs, ctx.Err())
+			}
+		} else {
+			close(e.events)
+		}
 	})
 
 	return errors.Join(errs...)
@@ -2143,16 +2162,22 @@ func (e *Engine) emit(ev Event) {
 	// chunks via strings.Builder so bursts at 200+ tok/s never drop tokens, reorder events,
 	// incur O(N²) string copying, or deadlock the LLM stream).
 	if n := len(e.eventQueue); n > 0 && e.eventQueue[n-1].tryAppend(ev) {
+		e.eventWakeGen++
 		e.eventMu.Unlock()
 		return
 	}
 	e.eventQueue = append(e.eventQueue, newQueuedEvent(ev))
 	if !e.eventPumpOn {
 		e.eventPumpOn = true
-		e.eventDone = make(chan struct{})
-		go e.pumpEvents(e.eventDone)
+		go e.pumpEvents()
 	}
+	e.eventWakeGen++
 	e.eventMu.Unlock()
+
+	select {
+	case e.eventWake <- struct{}{}:
+	default:
+	}
 }
 
 // queuedEvent holds either a single control Event or an O(1)-appendable coalesced delta buffer.
@@ -2224,30 +2249,46 @@ func (q *queuedEvent) materialize() Event {
 	}
 }
 
-// pumpEvents drains the lossless backlog without ever dropping or reordering events.
-// It exits as soon as the queue is empty; a later overflow starts a new pump. This avoids
-// leaving an idle goroutine behind after every slow-consumer burst.
-func (e *Engine) pumpEvents(done chan struct{}) {
+// pumpEvents is the single lifetime-owned backlog pump. It starts on the first overflow
+// and remains alive until Shutdown. Keeping one owner for eventDone avoids replacement-pump
+// races and makes shutdown deterministic even when the frontend stops reading Events().
+func (e *Engine) pumpEvents() {
+	// The pump is the sole closer whenever it exists, including when Shutdown's context
+	// expires before the join completes. This prevents send-on-closed-channel during teardown.
+	defer close(e.events)
+	defer close(e.eventDone)
 	defer func() {
 		e.eventMu.Lock()
 		e.eventPumpOn = false
 		e.eventPumpActive = false
-		// An emit may have appended while this pump was sending its final item. Start a
-		// replacement before releasing the lock so no queued event is left without a reader.
-		if !e.eventClosed && len(e.eventQueue) > 0 {
-			e.eventPumpOn = true
-			e.eventDone = make(chan struct{})
-			go e.pumpEvents(e.eventDone)
-		}
 		e.eventMu.Unlock()
-		close(done)
 	}()
 
 	for {
 		e.eventMu.Lock()
-		if e.eventClosed || len(e.eventQueue) == 0 {
+		if e.eventClosed {
 			e.eventMu.Unlock()
 			return
+		}
+		if len(e.eventQueue) == 0 {
+			e.eventPumpActive = false
+			wakeGen := e.eventWakeGen
+			e.eventMu.Unlock()
+
+			// Re-check under the lock before sleeping. A producer may append between the
+			// empty-queue check and this wait; its generation change must not be missed.
+			e.eventMu.Lock()
+			changed := wakeGen != e.eventWakeGen || len(e.eventQueue) > 0 || e.eventClosed
+			e.eventMu.Unlock()
+			if changed {
+				continue
+			}
+			select {
+			case <-e.eventWake:
+				continue
+			case <-e.eventStop:
+				return
+			}
 		}
 		item := e.eventQueue[0]
 		e.eventQueue[0] = nil // release reference for GC

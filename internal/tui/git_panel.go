@@ -76,7 +76,7 @@ func (a *App) openGitPanel(tab int) tea.Cmd {
 	a.gitDiffOpen = false
 	a.gitMsg = ""
 	a.gitLoading = true
-	a.layout()
+	a.relayout()
 	return a.reloadGitCmd()
 }
 
@@ -89,7 +89,7 @@ func (a *App) closeGitPanel() {
 	a.gitDiffOpen = false
 	a.gitInput.Blur()
 	a.composer.Focus()
-	a.layout()
+	a.relayout()
 }
 
 func (a *App) reloadGitCmd() tea.Cmd {

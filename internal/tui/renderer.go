@@ -31,6 +31,7 @@ const (
 // renderDoneMsg carries a completed off-thread render frame back to Bubble Tea Update().
 type renderDoneMsg struct {
 	version  uint64
+	resetGen uint64
 	themeGen int
 
 	hasChat bool
@@ -221,6 +222,7 @@ func (r *paneRenderer) render(snap renderSnapshot) renderDoneMsg {
 
 	msg := renderDoneMsg{
 		version:        snap.version,
+		resetGen:       snap.resetGen,
 		themeGen:       cfg.themeGen,
 		toolCount:      toolCount,
 		toolRunning:    toolRunning,
@@ -248,6 +250,34 @@ func (r *paneRenderer) render(snap renderSnapshot) renderDoneMsg {
 	return msg
 }
 
+// fitPaneLines enforces the viewport's one-screen-row-per-document-line contract.
+// Renderers pre-wrap their content; this final guard prevents labels or future entry types
+// from silently overflowing now that viewport.SoftWrap is disabled.
+func fitPaneLines(rendered string, width int) string {
+	if width <= 0 {
+		return rendered
+	}
+	lines := strings.Split(rendered, "\n")
+	var out strings.Builder
+	out.Grow(len(rendered))
+	for i, line := range lines {
+		if i > 0 {
+			out.WriteByte('\n')
+		}
+		if lipgloss.Width(line) <= width {
+			out.WriteString(line)
+			continue
+		}
+		for j, wrapped := range wrapStyledLine(line, width) {
+			if j > 0 {
+				out.WriteByte('\n')
+			}
+			out.WriteString(wrapped)
+		}
+	}
+	return out.String()
+}
+
 func (r *paneRenderer) renderChatPane(entries []entrySnap, cfg renderConfig) string {
 	w := max(20, cfg.chatW-1)
 	blocks := make([]string, 0, len(entries))
@@ -262,7 +292,7 @@ func (r *paneRenderer) renderChatPane(entries []entrySnap, cfg renderConfig) str
 		isStreaming := cfg.turnActive && i == len(entries)-1 && ent.kind == entryAssistant
 		blocks = append(blocks, r.renderChatEntryCached(ent, w, cfg, isStreaming))
 	}
-	return strings.Join(blocks, "\n\n")
+	return fitPaneLines(strings.Join(blocks, "\n\n"), cfg.chatW)
 }
 
 func (r *paneRenderer) renderChatEntryCached(ent *entrySnap, w int, cfg renderConfig, streaming bool) string {
@@ -398,9 +428,9 @@ func (r *paneRenderer) renderThinkingPane(entries []entrySnap, cfg renderConfig)
 		blocks = append(blocks, rendered)
 	}
 	if len(blocks) == 0 {
-		return cfg.theme.metaMuted.Width(innerW).Render("Live model reasoning streams here.\n\nUse /effort high (or /thinking high) to increase reasoning.")
+		return fitPaneLines(cfg.theme.metaMuted.Width(innerW).Render("Live model reasoning streams here.\n\nUse /effort high (or /thinking high) to increase reasoning."), cfg.thinkW)
 	}
-	return strings.Join(blocks, "\n")
+	return fitPaneLines(strings.Join(blocks, "\n"), cfg.thinkW)
 }
 
 func (r *paneRenderer) renderToolsPane(entries []entrySnap, cfg renderConfig) string {
@@ -447,13 +477,13 @@ func (r *paneRenderer) renderToolsPane(entries []entrySnap, cfg renderConfig) st
 		lastToolTurn = turnNum
 	}
 	if len(blocks) == 0 {
-		return cfg.theme.metaMuted.Width(innerW).Render("Live sandbox tool calls stream here.\n\nPress Ctrl+O to expand or collapse tool output.")
+		return fitPaneLines(cfg.theme.metaMuted.Width(innerW).Render("Live sandbox tool calls stream here.\n\nPress Ctrl+O to expand or collapse tool output."), cfg.toolsW)
 	}
 	sep := "\n"
 	if cfg.expandTools {
 		sep = "\n\n"
 	}
-	return strings.Join(blocks, sep)
+	return fitPaneLines(strings.Join(blocks, sep), cfg.toolsW)
 }
 
 func renderToolTileCardAtWidth(ent *entrySnap, innerW int, th theme, expandTools bool) string {
@@ -546,11 +576,17 @@ func (p *streamPipeline) setHeldMask(mask paneMask) {
 		return
 	}
 	p.heldMask = mask
+	released := prev &^ mask
+	if released != 0 {
+		// A frame may already have been in flight when the drag began and rejected by App.
+		// Mark released panes dirty so their newest lossless content is always repainted.
+		p.dirty |= released
+		p.version++
+	}
 	async := p.asyncRunning
 	p.mu.Unlock()
 
-	if released := prev &^ mask; released != 0 && async {
-		// A drag finished: paint the content deferred for the released pane(s) immediately.
+	if released != 0 && async {
 		p.poke()
 	}
 }
@@ -559,6 +595,12 @@ func (p *streamPipeline) isAsync() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.asyncRunning
+}
+
+func (p *streamPipeline) resetGeneration() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.resetGen
 }
 
 // updateConfig updates viewport dimensions/visibility/theme under lock and triggers a render
@@ -571,10 +613,6 @@ func (p *streamPipeline) updateConfig(cfg renderConfig, forceDirty paneMask) {
 	prev := p.cfg
 	if p.asyncRunning {
 		cfg.turnActive = prev.turnActive
-	}
-	// If cfg.thinkingLevel wasn't explicitly populated, keep the latest level seen by ingestion.
-	if p.asyncRunning && prev.thinkingLevel != "" && cfg.thinkingLevel == "" {
-		cfg.thinkingLevel = prev.thinkingLevel
 	}
 	p.cfg = cfg
 
@@ -662,6 +700,12 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 
 	case core.TurnStartedEvent:
 		p.cfg.turnActive = true
+		// The active tail switches into streaming mode, which changes Markdown/Mermaid
+		// rendering and prevents the finalized cache from being reused for that entry.
+		dirty = paneChat
+		if p.cfg.showThinkingTile {
+			dirty |= paneThinking
+		}
 		forwardToUI = true
 
 	case core.TurnFinishedEvent:
@@ -775,6 +819,7 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 	case core.SessionSwitchedEvent:
 		p.entries = nil
 		p.toolIdxByID = make(map[string]int)
+		p.cfg.turnActive = false
 		resetEntries = true
 		p.appendEntryLocked(viewEntry{
 			kind: entryInfo,
@@ -787,6 +832,7 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 	case core.WorkspaceSwitchedEvent:
 		p.entries = nil
 		p.toolIdxByID = make(map[string]int)
+		p.cfg.turnActive = false
 		resetEntries = true
 		label := e.Branch
 		if label == "" {
@@ -825,8 +871,9 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 	}
 
 	if resetEntries {
+		// Version remains monotonic across entry-list generations. App tracks the accepted
+		// (resetGen, version) pair so old sessions cannot overwrite new ones.
 		p.resetGen++
-		p.version++
 	}
 	if dirty != 0 {
 		p.dirty |= dirty
@@ -920,6 +967,7 @@ func (p *streamPipeline) clearEntries() {
 	p.mu.Lock()
 	p.entries = nil
 	p.toolIdxByID = make(map[string]int)
+	p.cfg.turnActive = false
 	p.resetGen++
 	p.dirty |= paneAll
 	p.version++
@@ -940,7 +988,7 @@ func (p *streamPipeline) snapshotViewEntries() []viewEntry {
 		out[i] = viewEntry{
 			id:        e.id,
 			kind:      e.kind,
-			text:      e.buf.String(),
+			text:      strings.Clone(e.buf.String()),
 			callID:    e.callID,
 			toolName:  e.toolName,
 			target:    e.target,
@@ -978,10 +1026,15 @@ func (p *streamPipeline) syncFromLegacyEntries(legacy []viewEntry) {
 		if i < len(p.entries) && p.entries[i].id == id {
 			rev = p.entries[i].rev
 			if p.entries[i].buf.String() != ent.text ||
+				p.entries[i].kind != ent.kind ||
+				p.entries[i].callID != ent.callID ||
+				p.entries[i].toolName != ent.toolName ||
+				p.entries[i].target != ent.target ||
 				p.entries[i].running != ent.running ||
 				p.entries[i].isError != ent.isError ||
 				p.entries[i].exitCode != ent.exitCode ||
 				p.entries[i].duration != ent.duration ||
+				p.entries[i].truncated != ent.truncated ||
 				p.entries[i].args != ent.args {
 				rev++
 			}
@@ -1062,7 +1115,7 @@ func (p *streamPipeline) takeSnapshot(forceDirty paneMask) (renderSnapshot, bool
 			id:        e.id,
 			rev:       e.rev,
 			kind:      e.kind,
-			text:      e.buf.String(),
+			text:      strings.Clone(e.buf.String()),
 			callID:    e.callID,
 			toolName:  e.toolName,
 			target:    e.target,
@@ -1122,34 +1175,22 @@ func (p *streamPipeline) start(ctx context.Context, events <-chan core.Event, se
 	p.asyncRunning = true
 	p.mu.Unlock()
 
-	// Bubble Tea's Send may block while its message queue is full or after Run returns.
-	// Dispatch each message independently and never include that send in the worker join.
-	var sendWG sync.WaitGroup
-	dispatch := func(msg tea.Msg) {
-		sendWG.Add(1)
-		go func() {
-			defer sendWG.Done()
-			select {
-			case <-runCtx.Done():
-				return
-			default:
-			}
-			send(msg)
-		}()
-	}
-
+	// Send directly from each worker to preserve message order. Bubble Tea v2.4.1 Send
+	// selects on its program context, so cancellation during Run teardown unblocks it.
+	// start is called from App.Init, after the program event loop has been initialized;
+	// starting it before Run would block on Bubble Tea's unbuffered message channel.
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		p.renderLoop(runCtx, dispatch)
+		p.renderLoop(runCtx, send)
 	}()
 
 	if events != nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			p.ingestLoop(runCtx, events, dispatch)
+			p.ingestLoop(runCtx, events, send)
 		}()
 	}
 

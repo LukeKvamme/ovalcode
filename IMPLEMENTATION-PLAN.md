@@ -298,19 +298,16 @@ When a fast local server (e.g. M5 Ultra serving Qwen at ~200 tok/s) streams thin
 
 ---
 
-## 5. Current Working-Tree Status (Remaining Items to Finish)
+## 5. Implementation Status
 
-Because partial implementation began on the earlier `"yes"`/`"resume"` turns, here is the exact state of the repo right now:
-- **Already drafted in working tree**:
-  - `internal/core/engine.go` (lossless coalescing `emit()` + `pumpEvents()` + `Shutdown()`)
-  - `internal/core/engine_test.go` (`TestEngineEmitLosslessCoalescingUnderHighThroughputBurst`)
-  - `internal/tui/renderer.go` (`paneRenderer`, `streamPipeline`, `ingestLoop`, `renderLoop`)
-  - `internal/tui/model.go`, `internal/tui/approval.go`, `internal/tui/clipboard.go` (wired to `streamPipeline`, `SoftWrap = false`, thin `Update()`)
-- **Remaining refinements & work before finishing**:
-  1. Add `resetGen` cache clearing to `streamPipeline` / `paneRenderer` in `internal/tui/renderer.go` (edge case #3).
-  2. Track per-pane accepted render versions in `applyRenderFrame` (edge case #4) and audit all `open*`/`close*` right-rail callers for `refreshViewport()` (edge case #10).
-  3. Verify `refreshHelpContent()` / `renderStatsTab()` strict width wrapping with `SoftWrap = false` (edge case #7).
-  4. Write `internal/tui/renderer_test.go` covering all 6 test scenarios in Step 5.
-  5. Update `docs/ARCHITECTURE.md` (Step 6).
-  6. Run `make vet && make test` on the host (since `go` is not installed in this sandbox container).
+The blueprint was implemented on `ui-tweaks` after checkpoint `952ea25` and the local-`main` merge `cb101c8`.
+
+- **Core delivery**: `internal/core/engine.go` has lossless coalescing, FIFO protection, one lifetime-owned pump, and shutdown handling for idle and blocked pumps. `internal/core/engine_test.go` and `internal/core/event_queue_test.go` cover bursts, control ordering, and shutdown.
+- **TUI pipeline**: `internal/tui/renderer.go` has lossless ingestion, single-flight paced rendering, revision-based caching, reset-generation invalidation, dirty-pane isolation, and per-line width guards. `internal/tui/model.go` starts workers from `Init`, applies only current frames, and centralizes layout invalidation through `relayout()`.
+- **Selection**: `internal/tui/selection.go` defers only the dragged pane's repaint and schedules a fresh frame on release. The inline thinking character counter remains live when no Thinking tile is visible.
+- **Tests**: `internal/tui/renderer_test.go` covers high-rate losslessness/coalescing, cache reuse/reset, stale frames, both thinking layouts, drag deferral, strict widths, relayout, async copy, idempotent stop, concurrent config/ingestion, and a real headless Bubble Tea startup/shutdown.
+- **Documentation**: `README.md`, `AGENTS.md`, and `docs/ARCHITECTURE.md` describe the implemented pipeline.
+- **Decisions**: per-frame text hashing and separate per-pane version counters were intentionally omitted. Cache validation trusts entry revisions; frame acceptance uses `(resetGen, version)`.
+
+Verification completed in the Go-equipped sandbox: `go vet ./...`, `go test -count=1 ./...`, and repeated core/TUI runs passed. `make test` still needs a host or image with a C compiler because `-race` requires CGO; the minimal sandbox has Go but no `gcc`. A live omlx 200+ tok/s run remains the final performance/UX validation.
 

@@ -159,12 +159,43 @@ func (a *App) refreshSelectionPane(pane string) {
 	vp.SetYOffset(yOff)
 }
 
+func (a *App) selectionHoldsPane(pane string) bool {
+	return a.sel.active && a.sel.dragged && a.sel.pane == pane
+}
+
+func selectionPaneMask(pane string) paneMask {
+	switch pane {
+	case "chat":
+		return paneChat
+	case "thinking":
+		return paneThinking
+	case "tools":
+		return paneTools
+	default:
+		return 0
+	}
+}
+
+// syncPipelineSelectionHold freezes rendered content only for the pane being dragged.
+// Help has no streaming renderer and needs no hold. Raw pipeline ingestion remains lossless.
+func (a *App) syncPipelineSelectionHold() {
+	if a.pipeline == nil {
+		return
+	}
+	var held paneMask
+	if a.sel.active && a.sel.dragged {
+		held = selectionPaneMask(a.sel.pane)
+	}
+	a.pipeline.setHeldMask(held)
+}
+
 func (a *App) clearSelection() {
 	if !a.sel.active {
 		return
 	}
 	pane := a.sel.pane
 	a.sel = textSelection{}
+	a.syncPipelineSelectionHold()
 	a.refreshSelectionPane(pane)
 }
 
@@ -209,6 +240,7 @@ func (a *App) handleSelectionClick(m tea.MouseClickMsg) {
 		focusLine:  line,
 		focusCol:   col,
 	}
+	a.syncPipelineSelectionHold()
 }
 
 func (a *App) handleSelectionMotion(m tea.MouseMotionMsg) {
@@ -244,6 +276,7 @@ func (a *App) handleSelectionMotion(m tea.MouseMotionMsg) {
 	if line != a.sel.anchorLine || col != a.sel.anchorCol {
 		a.sel.dragged = true
 	}
+	a.syncPipelineSelectionHold()
 	a.refreshSelectionPane(a.sel.pane)
 }
 
@@ -267,6 +300,7 @@ func (a *App) handleSelectionRelease(m tea.MouseReleaseMsg) tea.Cmd {
 
 	raw := a.paneRaw[sel.pane]
 	a.sel = textSelection{}
+	a.syncPipelineSelectionHold()
 	a.refreshSelectionPane(sel.pane)
 
 	if !sel.dragged {

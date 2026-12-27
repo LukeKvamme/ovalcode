@@ -185,18 +185,18 @@ type App struct {
 	spin       spinner.Model
 
 	// Live telemetry mirrored from core events.
-	workspace     string
-	mode          sandbox.Mode
-	branch        string
-	upstream      string
-	ahead         int
-	behind        int
-	isWorktree    bool
-	dirtyTree     bool
-	modelProfile  string
-	modelName     string
-	thinkingLevel string
-	agentName     string
+	workspace       string
+	mode            sandbox.Mode
+	branch          string
+	upstream        string
+	ahead           int
+	behind          int
+	isWorktree      bool
+	dirtyTree       bool
+	modelProfile    string
+	modelName       string
+	thinkingLevel   string
+	agentName       string
 	sandboxStatus   string
 	networkMode     string
 	contextUsed     int
@@ -278,15 +278,18 @@ type App struct {
 	lastPopupHeight  int
 
 	entries       []viewEntry
-	toolIdxByID   map[string]int
 	inputHistory  []string
 	historyCursor int
 
-	pipeline          *streamPipeline
-	lastRenderVersion uint64
-	renderedToolCount int
-	renderedToolRun   bool
-	renderedThinkLive bool
+	pipeline           *streamPipeline
+	pipelineEvents     <-chan core.Event
+	pipelineSend       func(tea.Msg)
+	stopPipeline       func()
+	lastRenderVersion  uint64
+	lastRenderResetGen uint64
+	renderedToolCount  int
+	renderedToolRun    bool
+	renderedThinkLive  bool
 
 	paneRaw     map[string]string
 	sel         textSelection
@@ -394,7 +397,6 @@ func NewApp(eng EngineClient) *App {
 		followBottom:     true,
 		followThinking:   true,
 		followTools:      true,
-		toolIdxByID:      make(map[string]int),
 		paneRaw:          make(map[string]string, 4),
 	}
 	app.pipeline = newStreamPipeline(app.currentRenderConfig())
@@ -406,22 +408,32 @@ func NewApp(eng EngineClient) *App {
 func Run(eng EngineClient) error {
 	app := NewApp(eng)
 	prog := tea.NewProgram(app)
-	stopPipeline := app.pipeline.start(context.Background(), eng.Events(), prog.Send)
-	defer stopPipeline()
+	// Init runs after Bubble Tea initializes its event loop. Starting the workers here
+	// avoids prog.Send blocking on the unbuffered message channel before Run begins.
+	app.pipelineEvents = eng.Events()
+	app.pipelineSend = prog.Send
+	defer app.stopRenderPipeline()
 	_, err := prog.Run()
 	return err
 }
 
 func (a *App) Init() tea.Cmd {
-	// In live Run(), streamPipeline.ingestLoop drains eng.Events() off the Bubble Tea thread.
-	// Only fall back to waitForCoreEvent if Init() is called without an active async pipeline.
-	if a.pipeline != nil && a.pipeline.isAsync() {
+	if a.pipeline != nil && a.pipelineEvents != nil && a.pipelineSend != nil {
+		a.stopPipeline = a.pipeline.start(context.Background(), a.pipelineEvents, a.pipelineSend)
 		return a.spin.Tick
 	}
+	// Unit tests construct App directly and drive coreEventMsg themselves.
 	return tea.Batch(
 		waitForCoreEvent(a.eng.Events()),
 		a.spin.Tick,
 	)
+}
+
+func (a *App) stopRenderPipeline() {
+	if a.stopPipeline != nil {
+		a.stopPipeline()
+		a.stopPipeline = nil
+	}
 }
 
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -432,7 +444,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.width = m.Width
 		a.height = m.Height
 		a.ready = true
-		a.layout()
+		a.relayout()
 		a.refreshViewport()
 		return a, nil
 
@@ -718,7 +730,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch key {
 			case "esc":
 				a.helpOpen = false
-				a.layout()
+				a.relayout()
 				a.refreshViewport()
 				return a, nil
 			case "tab", "right":
@@ -1007,13 +1019,23 @@ func (a *App) layout() {
 	a.lastPopupHeight = popupH
 }
 
+// relayout applies a UI layout change and immediately invalidates affected render panes.
+// Opening or closing a right-rail panel changes chatW; without this notification the
+// background renderer would continue producing frames at the old width.
+func (a *App) relayout() {
+	a.layout()
+	if a.pipeline != nil {
+		a.pipeline.updateConfig(a.currentRenderConfig(), 0)
+	}
+}
+
 func (a *App) syncSuggestions() {
 	a.suggestions = a.computeSuggestions()
 	if a.suggestIdx >= len(a.suggestions) {
 		a.suggestIdx = 0
 	}
 	if a.popupHeight() != a.lastPopupHeight {
-		a.layout()
+		a.relayout()
 		a.refreshViewport()
 	}
 }
@@ -1050,9 +1072,9 @@ func (a *App) computeSuggestions() []suggestion {
 
 	// /show-thinking and /show-tools -> show on / off toggles
 	for _, item := range []struct {
-		prefix string
-		active bool
-		onDesc string
+		prefix  string
+		active  bool
+		onDesc  string
 		offDesc string
 	}{
 		{"/show-thinking", a.showThinkingTile, "stream live reasoning in right-side tile", "hide right-side thinking tile"},
@@ -1430,7 +1452,7 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 		cp := e
 		a.pendingApproval = &cp
 		a.composer.Blur()
-		a.layout()
+		a.relayout()
 		if a.pipeline != nil {
 			a.pipeline.updateConfig(a.currentRenderConfig(), paneAll)
 		}
@@ -1486,7 +1508,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 			a.closeSessionPicker()
 			a.closeGitPanel()
 		}
-		a.layout()
+		a.relayout()
 		if a.helpOpen {
 			a.helpVP.GotoTop()
 			a.refreshHelpContent()
@@ -1545,7 +1567,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 			a.closeSessionPicker()
 			a.closeGitPanel()
 		}
-		a.layout()
+		a.relayout()
 		if a.helpOpen {
 			a.helpVP.GotoTop()
 			a.refreshHelpContent()
@@ -1566,7 +1588,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		} else if a.focusedTile == "thinking" {
 			a.setTileFocus("")
 		}
-		a.layout()
+		a.relayout()
 		return nil
 
 	case "/show-tools":
@@ -1583,7 +1605,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		} else if a.focusedTile == "tools" {
 			a.setTileFocus("")
 		}
-		a.layout()
+		a.relayout()
 		return nil
 
 	case "/thinking", "/effort":
@@ -1920,7 +1942,7 @@ func (a *App) refreshHelpContent() {
 	if !a.helpOpen {
 		return
 	}
-	innerW := max(18, a.helpVP.Width())
+	innerW := max(1, a.helpVP.Width())
 	row := func(k, desc string) string {
 		return a.theme.helpKey.Width(innerW).Render(k) + "\n" +
 			a.theme.helpDesc.PaddingLeft(2).Width(innerW).Render(desc)
@@ -2028,7 +2050,7 @@ func (a *App) refreshHelpContent() {
 		body = a.renderStatsTab(innerW)
 	}
 
-	a.setPaneContent("help", body)
+	a.setPaneContent("help", fitPaneLines(body, a.helpVP.Width()))
 }
 
 func (a *App) renderStatsTab(innerW int) string {
@@ -2200,21 +2222,22 @@ func (a *App) renderToolsTile(width, height int) string {
 
 func (a *App) currentRenderConfig() renderConfig {
 	railOpen := a.rightRailWidth() > 0
+	tilesVisible := railOpen && !a.helpOpen && !a.modelPickerOpen && !a.settingsOpen && !a.sessionPickerOpen && !a.gitOpen
 	return renderConfig{
 		ready:              a.ready,
 		chatW:              a.viewport.Width(),
 		thinkW:             a.thinkingVP.Width(),
 		toolsW:             a.toolsVP.Width(),
 		railOpen:           railOpen,
-		showThinkingTile:   a.showThinkingTile,
-		showToolsTile:      a.showToolsTile,
+		showThinkingTile:   a.showThinkingTile && tilesVisible,
+		showToolsTile:      a.showToolsTile && tilesVisible,
 		expandTools:        a.expandTools,
 		turnActive:         a.turnActive,
 		thinkingLevel:      a.thinkingLevel,
 		theme:              a.theme,
 		themeGen:           a.themeGen,
-		hideInlineThinking: a.showThinkingTile && railOpen,
-		hideInlineTools:    a.showToolsTile && railOpen,
+		hideInlineThinking: a.showThinkingTile && tilesVisible,
+		hideInlineTools:    a.showToolsTile && tilesVisible,
 	}
 }
 
@@ -2238,7 +2261,6 @@ func (a *App) clearLocalEntries() {
 		a.pipeline.clearEntries()
 	}
 	a.entries = nil
-	a.toolIdxByID = make(map[string]int)
 }
 
 func (a *App) currentEntriesSnapshot() []viewEntry {
@@ -2252,30 +2274,39 @@ func (a *App) applyRenderFrame(m renderDoneMsg) {
 	if !a.ready {
 		return
 	}
-	// Reject stale frames produced before a newer frame or theme swap.
-	if m.version < a.lastRenderVersion || m.themeGen != a.themeGen {
+	tilesVisible := a.rightRailWidth() > 0 && !a.helpOpen && !a.modelPickerOpen && !a.settingsOpen && !a.sessionPickerOpen && !a.gitOpen
+	if a.pipeline != nil && m.resetGen != a.pipeline.resetGeneration() {
 		return
 	}
+	// Versions are monotonic across the process, while resetGen identifies the entry list.
+	// Track the accepted pair so a frame from an older session can never overwrite a newer
+	// session, and a valid first frame after reset is not rejected by the previous version.
+	if m.resetGen < a.lastRenderResetGen ||
+		(m.resetGen == a.lastRenderResetGen && m.version < a.lastRenderVersion) ||
+		m.themeGen != a.themeGen {
+		return
+	}
+	a.lastRenderResetGen = m.resetGen
 	a.lastRenderVersion = m.version
 	a.renderedToolCount = m.toolCount
 	a.renderedToolRun = m.toolRunning
 	a.renderedThinkLive = m.streamingThink
 
-	if m.hasChat && m.chatW == a.viewport.Width() {
+	if m.hasChat && m.chatW == a.viewport.Width() && !a.selectionHoldsPane("chat") {
 		a.setPaneContent("chat", m.chatOut)
-		if a.followBottom && !(a.sel.active && a.sel.pane == "chat") {
+		if a.followBottom {
 			a.viewport.GotoBottom()
 		}
 	}
-	if m.hasThinking && a.showThinkingTile && m.thinkW == a.thinkingVP.Width() {
+	if m.hasThinking && a.showThinkingTile && tilesVisible && m.thinkW == a.thinkingVP.Width() && !a.selectionHoldsPane("thinking") {
 		a.setPaneContent("thinking", m.thinkOut)
-		if a.followThinking && !(a.sel.active && a.sel.pane == "thinking") {
+		if a.followThinking {
 			a.thinkingVP.GotoBottom()
 		}
 	}
-	if m.hasTools && a.showToolsTile && m.toolsW == a.toolsVP.Width() {
+	if m.hasTools && a.showToolsTile && tilesVisible && m.toolsW == a.toolsVP.Width() && !a.selectionHoldsPane("tools") {
 		a.setPaneContent("tools", m.toolsOut)
-		if a.followTools && !(a.sel.active && a.sel.pane == "tools") {
+		if a.followTools {
 			a.toolsVP.GotoBottom()
 		}
 	}
@@ -2374,25 +2405,6 @@ func (a *App) mirrorSyncCacheMetadata() {
 	}
 }
 
-func (a *App) renderEntry(ent viewEntry) string {
-	w := max(20, a.viewport.Width()-1)
-	snap := entrySnap{
-		id:        ent.id,
-		kind:      ent.kind,
-		text:      ent.text,
-		callID:    ent.callID,
-		toolName:  ent.toolName,
-		target:    ent.target,
-		args:      ent.args,
-		running:   ent.running,
-		isError:   ent.isError,
-		exitCode:  ent.exitCode,
-		duration:  ent.duration,
-		truncated: ent.truncated,
-	}
-	return renderChatEntry(&snap, w, a.theme, a.expandTools, false)
-}
-
 func waitForCoreEvent(ch <-chan core.Event) tea.Cmd {
 	return func() tea.Msg {
 		ev, ok := <-ch
@@ -2465,7 +2477,7 @@ func (a *App) openModelPicker() tea.Cmd {
 		a.modelCatalog = cat
 	}
 
-	a.layout()
+	a.relayout()
 	return a.discoverModelsCmd()
 }
 
@@ -2477,7 +2489,7 @@ func (a *App) closeModelPicker() {
 	a.modelLoading = false
 	a.modelFilter.Blur()
 	a.composer.Focus()
-	a.layout()
+	a.relayout()
 }
 
 func (a *App) discoverModelsCmd() tea.Cmd {
@@ -2961,7 +2973,7 @@ func (a *App) openSettings() {
 	a.composer.Blur()
 	a.settingsOpen = true
 	a.settingsMsg = ""
-	a.layout()
+	a.relayout()
 }
 
 func (a *App) closeSettings() {
@@ -2971,7 +2983,7 @@ func (a *App) closeSettings() {
 	a.settingsOpen = false
 	a.settingsMsg = ""
 	a.composer.Focus()
-	a.layout()
+	a.relayout()
 }
 
 func (a *App) updateSettingsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -3519,7 +3531,7 @@ func (a *App) openSessionPicker(initialQuery string) {
 	a.sessionFilter.CursorEnd()
 	a.sessionFilter.Focus()
 	a.reloadSessions()
-	a.layout()
+	a.relayout()
 }
 
 func (a *App) closeSessionPicker() {
@@ -3529,7 +3541,7 @@ func (a *App) closeSessionPicker() {
 	a.sessionPickerOpen = false
 	a.sessionFilter.Blur()
 	a.composer.Focus()
-	a.layout()
+	a.relayout()
 }
 
 func (a *App) reloadSessions() {

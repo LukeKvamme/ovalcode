@@ -35,7 +35,7 @@ func (a *App) updateApprovalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.eng.RespondApproval(req.ID, core.ApprovalApprove)
 		a.pendingApproval = nil
 		a.restoreFocusAfterApproval()
-		a.layout()
+		a.relayout()
 		a.refreshViewport()
 		return a, nil
 
@@ -50,7 +50,7 @@ func (a *App) updateApprovalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		})
 		a.pendingApproval = nil
 		a.restoreFocusAfterApproval()
-		a.layout()
+		a.relayout()
 		a.refreshViewport()
 		return a, nil
 
@@ -58,7 +58,7 @@ func (a *App) updateApprovalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.eng.RespondApproval(req.ID, core.ApprovalReject)
 		a.pendingApproval = nil
 		a.restoreFocusAfterApproval()
-		a.layout()
+		a.relayout()
 		a.refreshViewport()
 		return a, nil
 	}

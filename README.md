@@ -22,6 +22,7 @@ A personal, single-binary Go AI coding agent harness with a tiled Bubble Tea ter
 - **Sandbox-by-default tooling**: Every tool runs inside the microVM unless explicitly placed on a global host-tool allowlist (empty by default).
 - **First-class local & cloud LLMs**: Built-in streaming support for **OpenAI-compatible** servers (`llama-server`, `vLLM`, `oMLX`, LM Studio, Docker Model Runner, OpenRouter, OpenAI), **Anthropic Messages**, and **Ollama Native** (`num_ctx`, `keep_alive`, model discovery), with local-inference-friendly timeouts and malformed tool-call self-correction.
 - **Frontend-agnostic core**: `internal/core` communicates strictly through typed commands and events with zero Bubble Tea dependencies, making it straightforward to add headless CLI, web, or RPC frontends later.
+- **Lossless high-rate streaming**: a coalescing core event queue and decoupled TUI render pipeline batch token bursts into background frames without dropping or reordering output. Finalized Markdown entries are cached by revision, and mouse-drag selection temporarily freezes only the selected pane while raw text continues arriving losslessly.
 - **Human-readable JSONL history & cost tracking**: Every session is stored as crash-safe append-only `.jsonl` under `~/.oval/sessions/`, powering full-text session search, live hot-switching, auto-resume, and cumulative token/cache/cost/TTFT/TPS telemetry.
 
 ---
@@ -186,7 +187,7 @@ ovalcode/
 │   ├── git/            # Host Git repo inspection (Phase 2: clone fetch/diff/merge)
 │   ├── core/           # Frontend-agnostic Engine, agent loop, event bus & compaction
 │   ├── setup/          # Interactive `oval setup` Bubble Tea wizard & SBX/KVM provisioning
-│   └── tui/            # Bubble Tea v2 tiled terminal UI
+│   └── tui/            # Bubble Tea v2 tiled UI + decoupled streaming renderer
 ├── Makefile
 └── architecture-overview.md
 ```
