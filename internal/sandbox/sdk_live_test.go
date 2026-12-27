@@ -302,3 +302,80 @@ int main(void) { puts("c-offline-ok"); return 0; }
 	}
 	t.Logf("PASS: javac/java -> %s", strings.TrimSpace(jRes.Stdout))
 }
+
+// TestLiveHybridExpandedToolchainsSandbox verifies node, rust (+ c-toolchain),
+// python-uv, godot, and agent-tools composed together in one offline deny-all microVM.
+func TestLiveHybridExpandedToolchainsSandbox(t *testing.T) {
+	if os.Getenv("OVAL_LIVE_SBX") != "1" {
+		t.Skip("set OVAL_LIVE_SBX=1 to run live expanded toolchains kit integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
+	defer cancel()
+
+	hostBase := t.TempDir()
+	ws := filepath.Join(hostBase, "ws")
+	kitsRoot := filepath.Join(hostBase, "kits")
+	stateDir := filepath.Join(hostBase, "sandboxes")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "hello.rs"), []byte("fn main() { println!(\"rust-offline-ok\"); }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	features, err := MaterializeFeatures(kitsRoot, []string{"c-toolchain", "node", "rust", "python-uv", "godot", "agent-tools"})
+	if err != nil {
+		t.Fatalf("MaterializeFeatures: %v", err)
+	}
+
+	prov, err := NewSDKProvider("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov.SetStateDir(stateDir)
+	prov.SetApprovedKitRoot(kitsRoot)
+
+	inst, err := prov.Ensure(ctx, Spec{
+		WorkspaceDir:      ws,
+		Mode:              ModeDirect,
+		Kit:               "sbx/shell",
+		Features:          features,
+		StateDir:          stateDir,
+		AllowHybridCreate: true,
+		Network:           NetworkSpec{DefaultPolicy: "deny_all"},
+	})
+	if err != nil {
+		t.Fatalf("hybrid Ensure(expanded toolchains) failed: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cleanCancel()
+		if err := inst.Delete(cleanCtx); err != nil {
+			t.Errorf("cleanup Delete(%s): %v", inst.DisplayName(), err)
+		}
+	})
+
+	checks := []struct {
+		name string
+		cmd  string
+		want string
+	}{
+		{"node", `node -e 'console.log("node-offline-ok")'`, "node-offline-ok"},
+		{"rust", `rustc hello.rs -o /tmp/hello_rs && /tmp/hello_rs`, "rust-offline-ok"},
+		{"python-uv", `uv --version`, pythonUVVersion},
+		{"godot", `godot --headless --version`, "4.8.stable"},
+		{"agent-tools", `printf '{"ok":true}\n' | jq -r .ok && yq --version >/dev/null && fd --version >/dev/null && ast-grep --version >/dev/null && shellcheck --version >/dev/null`, "true"},
+	}
+	for _, c := range checks {
+		res, err := inst.Exec(ctx, ExecRequest{
+			Command: "sh",
+			Args:    []string{"-c", c.cmd},
+			Timeout: 60 * time.Second,
+		})
+		if err != nil || res.ExitCode != 0 || !strings.Contains(res.Stdout, c.want) {
+			t.Fatalf("%s check failed: err=%v exit=%d stdout=%q stderr=%q (want %q)", c.name, err, res.ExitCode, res.Stdout, res.Stderr, c.want)
+		}
+		t.Logf("PASS: %s -> %s", c.name, strings.TrimSpace(res.Stdout))
+	}
+}

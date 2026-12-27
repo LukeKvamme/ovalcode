@@ -75,8 +75,8 @@ func TestMaterializeAllBuiltinFeatures(t *testing.T) {
 	ws := t.TempDir()
 
 	builtins := BuiltinFeatures()
-	if len(builtins) < 3 {
-		t.Fatalf("expected at least 3 built-in features (go, c-toolchain, java), got %d", len(builtins))
+	if len(builtins) != 8 {
+		t.Fatalf("expected 8 built-in features (go, c-toolchain, java, node, rust, python-uv, godot, agent-tools), got %d", len(builtins))
 	}
 	names := make([]string, 0, len(builtins))
 	for _, f := range builtins {
