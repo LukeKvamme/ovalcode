@@ -30,8 +30,8 @@ var (
 type ExecEnv struct {
 	Sandbox        sandbox.Instance
 	SandboxMode    sandbox.Mode // Direct vs future Clone mode (guards host-side branch mutations)
-	WorkspaceDir   string                // Host workspace directory (used only by audited host-mediated tools such as git_*)
-	GlobalDir      string                // Host ~/.oval directory (used only by audited read-only tools such as oval_docs)
+	WorkspaceDir   string       // Host workspace directory (used only by audited host-mediated tools such as git_*)
+	GlobalDir      string       // Host ~/.oval directory (used only by audited read-only tools such as oval_docs)
 	MaxOutputBytes int
 	DefaultTimeout time.Duration
 	OnOutput       func(stream string, chunk []byte)
@@ -145,8 +145,15 @@ func (r *Registry) Get(name string) (Tool, bool) {
 	return t, ok
 }
 
-// Definitions returns deterministic, name-sorted LLM tool schemas.
+// Definitions returns deterministic, name-sorted LLM tool schemas for all registered tools.
 func (r *Registry) Definitions() []llm.ToolDefinition {
+	return r.DefinitionsFor(true)
+}
+
+// DefinitionsFor returns deterministic, name-sorted LLM tool schemas.
+// When sandboxReady is false, TargetSandbox tools are omitted so the model is not
+// advertised file/shell tools while running in degraded chat-only mode.
+func (r *Registry) DefinitionsFor(sandboxReady bool) []llm.ToolDefinition {
 	names := make([]string, 0, len(r.tools))
 	for name := range r.tools {
 		names = append(names, name)
@@ -156,6 +163,9 @@ func (r *Registry) Definitions() []llm.ToolDefinition {
 	defs := make([]llm.ToolDefinition, 0, len(names))
 	for _, name := range names {
 		t := r.tools[name]
+		if !sandboxReady && normalizedTarget(t.Target()) == TargetSandbox {
+			continue
+		}
 		defs = append(defs, llm.ToolDefinition{
 			Name:        t.Name(),
 			Description: t.Description(),
@@ -178,7 +188,7 @@ func (r *Registry) Execute(ctx context.Context, env ExecEnv, name string, rawArg
 	target := normalizedTarget(t.Target())
 	if target == TargetSandbox && env.Sandbox == nil {
 		return Result{
-			Content: "error: sandbox is not initialized",
+			Content: "error: sandbox is unavailable (running in chat-only mode; run /sandbox reset or `oval doctor` to restore workspace file and shell tools)",
 			IsError: true,
 		}, target
 	}

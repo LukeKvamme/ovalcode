@@ -111,6 +111,32 @@ type Provider interface {
 	Reset(ctx context.Context, spec Spec) (Instance, error)
 }
 
+// UnavailableProvider is a Provider that always reports an initialization error so
+// the host Engine can still launch in degraded chat-only mode when sbx is unavailable.
+type UnavailableProvider struct {
+	Err error
+}
+
+// NewUnavailableProvider returns a Provider that reports err on all sandbox operations.
+func NewUnavailableProvider(err error) *UnavailableProvider {
+	if err == nil {
+		err = errors.New("sandbox provider is unavailable")
+	}
+	return &UnavailableProvider{Err: err}
+}
+
+func (u *UnavailableProvider) Preflight(context.Context) (*PreflightReport, error) {
+	return &PreflightReport{Ready: false, Err: u.Err}, u.Err
+}
+
+func (u *UnavailableProvider) Ensure(context.Context, Spec) (Instance, error) {
+	return nil, u.Err
+}
+
+func (u *UnavailableProvider) Reset(context.Context, Spec) (Instance, error) {
+	return nil, u.Err
+}
+
 // Instance represents a running workspace sandbox microVM.
 type Instance interface {
 	ID() string

@@ -1718,3 +1718,148 @@ func TestEngineSetSandboxFeaturesPersistsGlobalAndRequiresExplicitReset(t *testi
 		t.Fatalf("WorkspaceDir = %q, want %q", eng.Config().WorkspaceDir, wt2)
 	}
 }
+
+func TestEngineDegradedChatOnlyModeWhenSandboxUnavailable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {
+			Dialect:       config.DialectOpenAICompat,
+			BaseURL:       "http://localhost:9999/v1",
+			Model:         "test-llm",
+			ContextWindow: 32000,
+		},
+	}
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prov := sandbox.NewMockProvider()
+	prov.PreflightErr = fmt.Errorf("sandboxd is not running (connection refused)")
+
+	scripted := &scriptedProvider{
+		profile: cfg.Settings.Models["test-model"],
+		turns: [][]llm.StreamEvent{
+			{
+				// Even if a model hallucinates a sandbox tool call in chat-only mode,
+				// Registry.Execute must block it safely and return an error result.
+				{Type: llm.EventToolCall, ToolCall: &llm.ToolCall{ID: "tc1", Name: "bash", Arguments: json.RawMessage(`{"command":"echo pwned"}`)}},
+				{Type: llm.EventDone, StopReason: "tool_calls"},
+			},
+			{
+				{Type: llm.EventTextDelta, Text: "Sandbox is offline, so we can just chat."},
+				{Type: llm.EventDone, StopReason: "stop"},
+			},
+			{
+				{Type: llm.EventTextDelta, Text: "Sandbox is back online!"},
+				{Type: llm.EventDone, StopReason: "stop"},
+			},
+		},
+	}
+
+	eng, err := NewEngine(Options{
+		Config:          cfg,
+		SandboxProvider: prov,
+		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
+			return scripted, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start must succeed in degraded chat-only mode instead of aborting.
+	if err := eng.Start(ctx); err != nil {
+		t.Fatalf("Start() failed in degraded mode: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(ctx) }()
+
+	ev1 := <-eng.Events()
+	ready, ok := ev1.(SessionReadyEvent)
+	if !ok {
+		t.Fatalf("first event = %T, want SessionReadyEvent", ev1)
+	}
+	if ready.SandboxStatus != "unavailable" || ready.NetworkMode != "unavailable" {
+		t.Fatalf("SessionReadyEvent sandbox status=%q net=%q, want unavailable", ready.SandboxStatus, ready.NetworkMode)
+	}
+
+	ev2 := <-eng.Events()
+	warn, ok := ev2.(WarningEvent)
+	if !ok || warn.Code != "sandbox_unavailable" {
+		t.Fatalf("second event = %#v, want WarningEvent{Code: sandbox_unavailable}", ev2)
+	}
+
+	// SandboxStatus and ClearHistory work cleanly while sandbox is nil.
+	st, err := eng.SandboxStatus(ctx)
+	if err != nil || st.State != "unavailable" {
+		t.Fatalf("SandboxStatus = (%+v, %v), want State=unavailable", st, err)
+	}
+	if err := eng.ClearHistory(); err != nil {
+		t.Fatalf("ClearHistory in chat-only mode: %v", err)
+	}
+
+	// Chat turn works; sandbox tools are omitted from advertised tools and blocked if hallucinated.
+	if err := eng.SendMessage("hello without sandbox"); err != nil {
+		t.Fatalf("SendMessage in chat-only mode: %v", err)
+	}
+	var toolBlocked bool
+	for ev := range eng.Events() {
+		switch e := ev.(type) {
+		case ToolCallFinishedEvent:
+			if e.Name == "bash" && e.IsError && strings.Contains(e.Summary, "sandbox is unavailable") {
+				toolBlocked = true
+			}
+		case TurnFinishedEvent:
+			goto turn1Done
+		}
+	}
+turn1Done:
+	if !toolBlocked {
+		t.Fatalf("expected hallucinated bash tool call to be blocked with sandbox unavailable error")
+	}
+	if len(scripted.seen) < 1 {
+		t.Fatalf("expected at least 1 LLM request")
+	}
+	for _, td := range scripted.seen[0].Tools {
+		if td.Name == "bash" || td.Name == "read_file" || td.Name == "write_file" {
+			t.Fatalf("sandbox tool %q should not be advertised in chat-only mode", td.Name)
+		}
+	}
+	if !strings.Contains(scripted.seen[0].SystemPrompt, "Sandbox status: UNAVAILABLE") {
+		t.Fatalf("system prompt missing UNAVAILABLE notice")
+	}
+
+	// Live recovery via ResetSandbox restores sandbox and re-enables sandbox tools on next turn.
+	prov.PreflightErr = nil
+	if err := eng.ResetSandbox(ctx); err != nil {
+		t.Fatalf("ResetSandbox live recovery failed: %v", err)
+	}
+	if err := eng.SendMessage("now with sandbox"); err != nil {
+		t.Fatalf("SendMessage after recovery: %v", err)
+	}
+	for ev := range eng.Events() {
+		if _, ok := ev.(TurnFinishedEvent); ok {
+			break
+		}
+	}
+	lastReq := scripted.seen[len(scripted.seen)-1]
+	hasBash := false
+	for _, td := range lastReq.Tools {
+		if td.Name == "bash" {
+			hasBash = true
+			break
+		}
+	}
+	if !hasBash {
+		t.Fatalf("expected bash tool to be re-advertised after ResetSandbox recovery")
+	}
+}

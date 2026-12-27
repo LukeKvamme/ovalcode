@@ -62,6 +62,7 @@ type Engine struct {
 	started         bool
 	shuttingDown    bool
 	sbx             sandbox.Instance
+	sbxErr          error
 	sbxMode         sandbox.Mode
 	ephemeral       bool
 	store           *session.Store
@@ -204,32 +205,48 @@ func (e *Engine) Start(ctx context.Context) error {
 		gitInfo = &git.RepoInfo{}
 	}
 
+	var (
+		inst      sandbox.Instance
+		sbxErr    error
+		sbxID     string
+		sbxName   string
+		sbxStatus = "unavailable"
+		netMode   = "unavailable"
+	)
+
 	if _, err := e.sbxProv.Preflight(ctx); err != nil {
-		return fmt.Errorf("sandbox preflight failed: %w", err)
-	}
-
-	spec, err := e.sandboxSpec(e.opts.ResetSandbox)
-	if err != nil {
-		return fmt.Errorf("prepare sandbox spec: %w", err)
-	}
-	var inst sandbox.Instance
-	if e.opts.ResetSandbox {
-		inst, err = e.sbxProv.Reset(ctx, spec)
+		sbxErr = fmt.Errorf("sandbox preflight failed: %w", err)
 	} else {
-		inst, err = e.sbxProv.Ensure(ctx, spec)
-	}
-	if err != nil {
-		return fmt.Errorf("start workspace sandbox: %w", err)
+		spec, specErr := e.sandboxSpec(e.opts.ResetSandbox)
+		if specErr != nil {
+			sbxErr = fmt.Errorf("prepare sandbox spec: %w", specErr)
+		} else {
+			var startErr error
+			if e.opts.ResetSandbox {
+				inst, startErr = e.sbxProv.Reset(ctx, spec)
+			} else {
+				inst, startErr = e.sbxProv.Ensure(ctx, spec)
+			}
+			if startErr != nil {
+				sbxErr = fmt.Errorf("start workspace sandbox: %w", startErr)
+			}
+		}
 	}
 
-	netSum, netErr := inst.NetworkPolicy(ctx)
-	netMode := sandbox.ResolveNetworkMode(netSum, netErr, e.cfg.Settings.Sandbox.Network.DefaultPolicy)
+	if inst != nil {
+		sbxID = inst.ID()
+		sbxName = inst.DisplayName()
+		sbxStatus = inst.Status()
+		netSum, netErr := inst.NetworkPolicy(ctx)
+		netMode = sandbox.ResolveNetworkMode(netSum, netErr, e.cfg.Settings.Sandbox.Network.DefaultPolicy)
+	}
 
 	var (
 		store         *session.Store
 		resumedItems  []HistoryItem
 		replayedMsgs  []llm.Message
 		resumedTotals session.Totals
+		err           error
 	)
 	if e.opts.ResumeSessionPath != "" {
 		var records []session.Record
@@ -246,7 +263,7 @@ func (e *Engine) Start(ctx context.Context) error {
 			Mode:        string(e.sbxMode),
 			Model:       e.activeModel,
 			Agent:       e.activeAgent,
-			SandboxName: inst.DisplayName(),
+			SandboxName: sbxName,
 		})
 		if err != nil {
 			_ = e.cleanupSandboxOnError(ctx, inst)
@@ -256,13 +273,14 @@ func (e *Engine) Start(ctx context.Context) error {
 
 	_ = store.Append(session.Record{
 		Type:        session.TypeSandboxEvent,
-		SandboxName: inst.DisplayName(),
-		State:       inst.Status(),
+		SandboxName: sbxName,
+		State:       sbxStatus,
 		Detail:      fmt.Sprintf("mode=%s network=%s", e.sbxMode, netMode),
 	})
 
 	e.mu.Lock()
 	e.sbx = inst
+	e.sbxErr = sbxErr
 	e.store = store
 	e.gitInfo = gitInfo
 	e.messages = replayedMsgs
@@ -297,13 +315,23 @@ func (e *Engine) Start(ctx context.Context) error {
 		Dialect:         prof.Dialect,
 		Thinking:        activeThinking,
 		AgentName:       activeAgent,
-		SandboxID:       inst.ID(),
-		SandboxName:     inst.DisplayName(),
-		SandboxStatus:   inst.Status(),
+		SandboxID:       sbxID,
+		SandboxName:     sbxName,
+		SandboxStatus:   sbxStatus,
 		NetworkMode:     netMode,
 		ContextLimit:    ctxLimit,
 		ResumedMessages: resumedItems,
 	})
+
+	if sbxErr != nil {
+		e.emit(WarningEvent{
+			Code: "sandbox_unavailable",
+			Message: fmt.Sprintf(
+				"Sandbox unavailable — opened in chat-only mode (file & shell tools disabled):\n  %v\nRun `/sandbox reset` to recreate the VM, or `oval doctor` / `oval setup --sandbox` to fix SBX.",
+				sbxErr,
+			),
+		})
+	}
 
 	if resumedTotals.InputTokens > 0 || resumedTotals.OutputTokens > 0 || resumedTotals.CostUSD > 0 {
 		e.emit(UsageUpdatedEvent{
@@ -1261,6 +1289,7 @@ func (e *Engine) ResetSandbox(ctx context.Context) error {
 
 	e.mu.Lock()
 	e.sbx = inst
+	e.sbxErr = nil
 	store := e.store
 	e.mu.Unlock()
 
@@ -1290,10 +1319,14 @@ func (e *Engine) StopSandbox(ctx context.Context) error {
 		e.mu.Unlock()
 		return ErrTurnInProgress
 	}
+	started := e.started
 	inst := e.sbx
 	e.mu.Unlock()
-	if inst == nil {
+	if !started {
 		return ErrNotStarted
+	}
+	if inst == nil {
+		return errors.New("sandbox is not running (unavailable)")
 	}
 	if err := inst.Stop(ctx); err != nil {
 		return err
@@ -1310,11 +1343,24 @@ func (e *Engine) StopSandbox(ctx context.Context) error {
 // SandboxStatus returns live status details for the workspace sandbox.
 func (e *Engine) SandboxStatus(ctx context.Context) (SandboxStatusEvent, error) {
 	e.mu.Lock()
+	started := e.started
 	inst := e.sbx
+	sbxErr := e.sbxErr
 	configuredNet := e.cfg.Settings.Sandbox.Network.DefaultPolicy
 	e.mu.Unlock()
-	if inst == nil {
+	if !started {
 		return SandboxStatusEvent{}, ErrNotStarted
+	}
+	if inst == nil {
+		msg := "sandbox is unavailable (chat-only mode)"
+		if sbxErr != nil {
+			msg = sbxErr.Error()
+		}
+		return SandboxStatusEvent{
+			State:       "unavailable",
+			NetworkMode: "unavailable",
+			Message:     msg,
+		}, nil
 	}
 	netSum, netErr := inst.NetworkPolicy(ctx)
 	return SandboxStatusEvent{
@@ -1342,12 +1388,16 @@ func (e *Engine) ClearHistory() error {
 	agent := e.activeAgent
 	e.mu.Unlock()
 
+	sbxName := ""
+	if inst != nil {
+		sbxName = inst.DisplayName()
+	}
 	newStore, err := session.New(e.cfg.GlobalDir, e.cfg.WorkspaceDir, session.Meta{
 		Workspace:   e.cfg.WorkspaceDir,
 		Mode:        string(e.sbxMode),
 		Model:       model,
 		Agent:       agent,
-		SandboxName: inst.DisplayName(),
+		SandboxName: sbxName,
 	})
 	if err != nil {
 		return err
@@ -1532,8 +1582,6 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 		})
 	}
 
-	toolDefs := e.registry.Definitions()
-
 	for step := 0; e.opts.MaxStepsPerTurn == 0 || step < e.opts.MaxStepsPerTurn; step++ {
 		if ctx.Err() != nil {
 			e.emit(TurnFinishedEvent{TurnID: turnID, StopReason: "cancelled"})
@@ -1548,6 +1596,8 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 		sysPrompt := e.buildSystemPromptLocked()
 		inst := e.sbx
 		e.mu.Unlock()
+
+		toolDefs := e.registry.DefinitionsFor(inst != nil)
 
 		evCh, err := prov.Stream(ctx, llm.ChatRequest{
 			Model:        prov.Profile().Model,
@@ -2191,9 +2241,17 @@ func (e *Engine) buildSystemPromptLocked() string {
 		"## Runtime Environment",
 		fmt.Sprintf("- Workspace root inside sandbox: %s", workDir),
 		fmt.Sprintf("- Workspace mode: %s", e.sbxMode),
-		"- All file/shell tools execute inside the isolated microVM.",
-		"- ovalcode self-documentation: Use the read-only `oval_docs` tool (`list` / `read` / `search`) to look up ovalcode's own architecture, settings, Git/worktrees, kits, slash commands, or APIs when asked.",
 	}
+	if e.sbx != nil {
+		envLines = append(envLines, "- All file/shell tools execute inside the isolated microVM.")
+	} else {
+		reason := "not initialized"
+		if e.sbxErr != nil {
+			reason = e.sbxErr.Error()
+		}
+		envLines = append(envLines, fmt.Sprintf("- Sandbox status: UNAVAILABLE (%s). Workspace file and shell tools (bash, read_file, write_file, edit_file, list_files, grep) are disabled in chat-only mode. You can still answer questions and discuss code; the user can run `/sandbox reset` or `oval doctor` to restore sandbox tools.", reason))
+	}
+	envLines = append(envLines, "- ovalcode self-documentation: Use the read-only `oval_docs` tool (`list` / `read` / `search`) to look up ovalcode's own architecture, settings, Git/worktrees, kits, slash commands, or APIs when asked.")
 	if e.gitInfo != nil && e.gitInfo.IsGitRepo {
 		envLines = append(envLines, "- Host Git tools: Always prefer the constrained host git_* tools (`git_status`, `git_diff`, `git_stage`, `git_commit`, `git_fetch`, `git_pull`, `git_push`, `git_branches`, `git_branch_create`, `git_branch_switch`, `git_branch_delete`, `git_branch_merge`) instead of running raw `git` commands inside bash. Use `git_branch_switch` for in-place branch switches (preserving this workspace/session), avoid switching branches while uncommitted edits exist unless requested, and use `/git` Worktrees when work needs an isolated directory/session.")
 		if e.gitInfo.IsWorktree {
@@ -2246,6 +2304,9 @@ func (e *Engine) sandboxSpec(allowHybridCreate bool) (sandbox.Spec, error) {
 }
 
 func (e *Engine) cleanupSandboxOnError(ctx context.Context, inst sandbox.Instance) error {
+	if inst == nil {
+		return nil
+	}
 	if e.ephemeral {
 		return inst.Delete(ctx)
 	}

@@ -123,12 +123,14 @@ func run(args []string) error {
 		return err
 	}
 
-	sbxProvider, err := sandbox.NewSDKProvider(cfg.Settings.Sandbox.SocketPath)
-	if err != nil {
-		return err
+	var sbxProvider sandbox.Provider
+	if sdkProv, err := sandbox.NewSDKProvider(cfg.Settings.Sandbox.SocketPath); err != nil {
+		sbxProvider = sandbox.NewUnavailableProvider(err)
+	} else {
+		sdkProv.SetStateDir(filepath.Join(cfg.GlobalDir, "sandboxes"))
+		sdkProv.SetApprovedKitRoot(filepath.Join(cfg.GlobalDir, "kits"))
+		sbxProvider = sdkProv
 	}
-	sbxProvider.SetStateDir(filepath.Join(cfg.GlobalDir, "sandboxes"))
-	sbxProvider.SetApprovedKitRoot(filepath.Join(cfg.GlobalDir, "kits"))
 
 	var resumePath string
 	if resumeID != "" {
