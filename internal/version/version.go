@@ -31,14 +31,12 @@ var (
 // Tested minimum host runtime dependency versions checked by `oval doctor`.
 // Mismatches surface as warnings rather than hard errors so newer/patched builds stay usable.
 const (
-	TestedMinSBX = "0.57.0"
 	TestedMinGit = "2.38.0" // required for `git merge-tree --write-tree`
 )
 
 // DirectDepPaths lists ovalcode's direct Go module dependencies in display order.
 // Versions are read at runtime from debug.ReadBuildInfo() so they never drift from go.mod.
 var DirectDepPaths = []string{
-	"github.com/docker/sandbox-sdk/go",
 	"charm.land/bubbletea/v2",
 	"charm.land/bubbles/v2",
 	"charm.land/lipgloss/v2",
@@ -204,24 +202,15 @@ func UserAgent() string {
 	return "ovalcode/" + Short()
 }
 
-// SandboxSDKVersion returns the compiled-in version of github.com/docker/sandbox-sdk/go.
-func SandboxSDKVersion() string {
-	info := Current()
-	for _, d := range info.DirectDeps {
-		if d.Path == "github.com/docker/sandbox-sdk/go" {
-			return d.Version
-		}
-	}
-	return ""
-}
-
-// DetectHostTools probes the host's live `git` and `sbx` binaries and checks them
-// against TestedMinGit and TestedMinSBX.
+// DetectHostTools probes the host's live `git` and native sandbox CLI (`bwrap` on Linux).
 func DetectHostTools(ctx context.Context) []ToolInfo {
-	return []ToolInfo{
+	tools := []ToolInfo{
 		DetectTool(ctx, "git", []string{"--version"}, TestedMinGit),
-		DetectTool(ctx, "sbx", []string{"--version"}, TestedMinSBX),
 	}
+	if runtime.GOOS == "linux" {
+		tools = append(tools, DetectTool(ctx, "bwrap", []string{"--version"}, ""))
+	}
+	return tools
 }
 
 // DetectTool resolves a CLI binary on PATH, executes its version flag with a short timeout,

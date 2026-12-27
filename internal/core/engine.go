@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -40,10 +39,8 @@ type Options struct {
 	ResumeSessionPath string
 	ModelOverride     string
 	AgentOverride     string
-	ModeOverride      sandbox.Mode
-	EphemeralSandbox  bool
-	ResetSandbox      bool
-	MaxStepsPerTurn   int // optional override; 0 uses tools.max_steps_per_turn (0 = unlimited)
+	NetworkOverride   string // optional override: "deny_all" or "allow_all"
+	MaxStepsPerTurn   int    // optional override; 0 uses tools.max_steps_per_turn (0 = unlimited)
 }
 
 // Engine owns agent orchestration, sandbox lifecycle, session persistence, and tool dispatch.
@@ -73,7 +70,7 @@ type Engine struct {
 	sbx             sandbox.Instance
 	sbxErr          error
 	sbxMode         sandbox.Mode
-	ephemeral       bool
+	networkOverride string
 	store           *session.Store
 	provider        llm.Provider
 	activeModel     string
@@ -95,8 +92,6 @@ type Engine struct {
 	turnDone        chan struct{}
 	approvals       map[string]chan ApprovalDecision
 	sessionApproved map[string]bool
-	approvedExit    *ExitPlan
-	processCheck    func(context.Context, repoScope) (bool, error)
 }
 
 // NewEngine constructs an Engine from Options. Call Start(ctx) before sending messages.
@@ -128,19 +123,16 @@ func NewEngine(opts Options) (*Engine, error) {
 	if err := tools.RegisterBuiltinDocsTool(reg); err != nil {
 		return nil, fmt.Errorf("register built-in self-documentation tool: %w", err)
 	}
-	if err := tools.RegisterBuiltinWarmTool(reg); err != nil {
-		return nil, fmt.Errorf("register built-in sandbox_warm tool: %w", err)
-	}
 
 	mode := sandbox.Mode(opts.Config.Settings.Sandbox.Mode)
-	if opts.ModeOverride != "" {
-		mode = opts.ModeOverride
-	}
 	if mode == "" {
 		mode = sandbox.ModeDirect
 	}
 
-	ephemeral := opts.EphemeralSandbox || opts.Config.Settings.Sandbox.Lifecycle == config.LifecycleEphemeral
+	netOverride := strings.ToLower(strings.TrimSpace(opts.NetworkOverride))
+	if netOverride != "" && netOverride != config.NetworkPolicyDenyAll && netOverride != config.NetworkPolicyAllowAll {
+		return nil, fmt.Errorf("invalid network override %q (expected deny_all or allow_all)", opts.NetworkOverride)
+	}
 
 	modelProfileName := opts.Config.Settings.DefaultModel
 	if opts.ModelOverride != "" {
@@ -185,7 +177,7 @@ func NewEngine(opts Options) (*Engine, error) {
 		eventStop:       make(chan struct{}),
 		eventDone:       make(chan struct{}),
 		sbxMode:         mode,
-		ephemeral:       ephemeral,
+		networkOverride: netOverride,
 		provider:        provider,
 		activeModel:     modelProfileName,
 		activeThinking:  thinkingLevel,
@@ -223,39 +215,33 @@ func (e *Engine) Start(ctx context.Context) error {
 	}
 
 	var (
-		inst      sandbox.Instance
-		sbxErr    error
-		sbxID     string
-		sbxName   string
-		sbxStatus = "unavailable"
-		netMode   = "unavailable"
+		inst       sandbox.Instance
+		sbxErr     error
+		sbxID      string
+		sbxName    string
+		sbxBackend = e.sbxProv.Backend()
+		sbxStatus  = "unavailable"
+		netMode    = "unavailable"
 	)
 
 	if _, err := e.sbxProv.Preflight(ctx); err != nil {
 		sbxErr = fmt.Errorf("sandbox preflight failed: %w", err)
 	} else {
-		spec, specErr := e.sandboxSpec(e.opts.ResetSandbox)
-		if specErr != nil {
-			sbxErr = fmt.Errorf("prepare sandbox spec: %w", specErr)
-		} else {
-			var startErr error
-			if e.opts.ResetSandbox {
-				inst, startErr = e.sbxProv.Reset(ctx, spec)
-			} else {
-				inst, startErr = e.sbxProv.Ensure(ctx, spec)
-			}
-			if startErr != nil {
-				sbxErr = fmt.Errorf("start workspace sandbox: %w", startErr)
-			}
+		spec := e.sandboxSpec()
+		var startErr error
+		inst, startErr = e.sbxProv.Ensure(ctx, spec)
+		if startErr != nil {
+			sbxErr = fmt.Errorf("start workspace sandbox: %w", startErr)
 		}
 	}
 
 	if inst != nil {
 		sbxID = inst.ID()
 		sbxName = inst.DisplayName()
+		sbxBackend = inst.Backend()
 		sbxStatus = inst.Status()
 		netSum, netErr := inst.NetworkPolicy(ctx)
-		netMode = sandbox.ResolveNetworkMode(netSum, netErr, e.cfg.Settings.Sandbox.Network.DefaultPolicy)
+		netMode = sandbox.ResolveNetworkMode(netSum, netErr, e.effectiveNetworkPolicy())
 	}
 
 	var (
@@ -334,6 +320,7 @@ func (e *Engine) Start(ctx context.Context) error {
 		AgentName:       activeAgent,
 		SandboxID:       sbxID,
 		SandboxName:     sbxName,
+		SandboxBackend:  sbxBackend,
 		SandboxStatus:   sbxStatus,
 		NetworkMode:     netMode,
 		ContextLimit:    ctxLimit,
@@ -344,12 +331,15 @@ func (e *Engine) Start(ctx context.Context) error {
 		e.emit(WarningEvent{
 			Code: "sandbox_unavailable",
 			Message: fmt.Sprintf(
-				"Sandbox unavailable — opened in chat-only mode (file & shell tools disabled):\n  %v\nRun `/sandbox reset` to recreate the VM, or `oval doctor` / `oval setup --sandbox` to fix SBX.",
+				"Sandbox unavailable — opened in chat-only mode (file & shell tools disabled):\n  %v\nRun `oval doctor` / `oval setup --sandbox` to fix, or launch with `oval --no-sandbox`.",
 				sbxErr,
 			),
 		})
-	} else if e.opts.ResetSandbox {
-		e.emitWarmHint(e.cfg.WorkspaceDir)
+	} else if inst != nil && inst.Backend() == sandbox.BackendNone {
+		e.emit(WarningEvent{
+			Code:    "sandbox_unsandboxed",
+			Message: "Running UNSANDBOXED (--no-sandbox / backend=none): file & shell commands execute directly on your host without filesystem or network isolation.",
+		})
 	}
 
 	if resumedTotals.InputTokens > 0 || resumedTotals.OutputTokens > 0 || resumedTotals.CostUSD > 0 {
@@ -368,13 +358,6 @@ func (e *Engine) Start(ctx context.Context) error {
 	// so % / Context renders accurately without requiring context_window in settings.json.
 	if ctxLimit == 0 && shouldProbeProfile(prof) {
 		go e.resolveActiveContextWindow(activeModel, prof)
-	}
-
-	if e.sbxMode == sandbox.ModeDirect && gitInfo.IsGitRepo && gitInfo.Dirty {
-		e.emit(WarningEvent{
-			Code:    "dirty_direct_workspace",
-			Message: fmt.Sprintf("Direct Mode (RW): host repo has %d uncommitted change(s) on branch %q. Agent edits modify host files immediately.", gitInfo.ChangedCount, gitInfo.Branch),
-		})
 	}
 
 	return nil
@@ -644,40 +627,6 @@ func (e *Engine) SetUIPrefs(showThinking, showTools bool) error {
 	return nil
 }
 
-// SetSandboxFeatures validates and persists the trusted global opt-in kit feature list
-// in ~/.oval/settings.json. It never automatically deletes or recreates the running sandbox;
-// users explicitly recreate via `/sandbox reset` or `oval --reset-sandbox`.
-func (e *Engine) SetSandboxFeatures(features []string) error {
-	seen := make(map[string]struct{}, len(features))
-	normalized := make([]string, 0, len(features))
-	for _, raw := range features {
-		name := strings.ToLower(strings.TrimSpace(raw))
-		if name == "" {
-			continue
-		}
-		if _, dup := seen[name]; dup {
-			continue
-		}
-		if _, ok := sandbox.LookupFeature(name); !ok {
-			return fmt.Errorf("unknown sandbox feature %q", name)
-		}
-		seen[name] = struct{}{}
-		normalized = append(normalized, name)
-	}
-	settings, err := config.LoadGlobalSettings(e.cfg.GlobalDir)
-	if err != nil {
-		return err
-	}
-	settings.Sandbox.Features = normalized
-	if _, err := config.SaveGlobalSettings(e.cfg.GlobalDir, settings); err != nil {
-		return err
-	}
-	e.mu.Lock()
-	e.cfg.Settings.Sandbox.Features = normalized
-	e.mu.Unlock()
-	return nil
-}
-
 // SetUITheme persists the user's preferred TUI theme name in global ~/.oval/settings.json.
 func (e *Engine) SetUITheme(themeName string) error {
 	name := strings.TrimSpace(themeName)
@@ -698,26 +647,83 @@ func (e *Engine) SetUITheme(themeName string) error {
 	return nil
 }
 
-// SetSandboxLifecycle persists sandbox.lifecycle ("persist" or "ephemeral") and applies it
-// immediately to the current session's shutdown behavior.
-func (e *Engine) SetSandboxLifecycle(lifecycle string) error {
-	switch lifecycle {
-	case config.LifecyclePersist, config.LifecycleEphemeral:
+// SetSandboxNetwork persists global sandbox.network.default_policy ("deny_all" or "allow_all")
+// in ~/.oval/settings.json and immediately refreshes the lightweight OS-native sandbox instance.
+func (e *Engine) SetSandboxNetwork(policy string) error {
+	norm := strings.ToLower(strings.TrimSpace(policy))
+	switch norm {
+	case config.NetworkPolicyDenyAll, config.NetworkPolicyAllowAll:
 	default:
-		return fmt.Errorf("invalid sandbox lifecycle %q (expected persist or ephemeral)", lifecycle)
+		return fmt.Errorf("invalid sandbox network policy %q (expected deny_all or allow_all)", policy)
 	}
-	settings, err := config.LoadGlobalSettings(e.cfg.GlobalDir)
+
+	e.mu.Lock()
+	if e.turnActive {
+		e.mu.Unlock()
+		return ErrTurnInProgress
+	}
+	globalDir := e.cfg.GlobalDir
+	oldInst := e.sbx
+	started := e.started
+	e.mu.Unlock()
+
+	settings, err := config.LoadGlobalSettings(globalDir)
 	if err != nil {
 		return err
 	}
-	settings.Sandbox.Lifecycle = lifecycle
-	if _, err := config.SaveGlobalSettings(e.cfg.GlobalDir, settings); err != nil {
+	settings.Sandbox.Network.DefaultPolicy = norm
+	if _, err := config.SaveGlobalSettings(globalDir, settings); err != nil {
 		return err
 	}
+
 	e.mu.Lock()
-	e.cfg.Settings.Sandbox.Lifecycle = lifecycle
-	e.ephemeral = lifecycle == config.LifecycleEphemeral
+	e.cfg.Settings.Sandbox.Network.DefaultPolicy = norm
+	e.networkOverride = ""
+	spec := e.sandboxSpecLocked()
 	e.mu.Unlock()
+
+	if !started {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := e.sbxProv.Preflight(ctx); err != nil {
+		return nil
+	}
+	newInst, err := e.sbxProv.Ensure(ctx, spec)
+	if err != nil {
+		return fmt.Errorf("refresh sandbox with network=%s: %w", norm, err)
+	}
+	netSum, netErr := newInst.NetworkPolicy(ctx)
+	netMode := sandbox.ResolveNetworkMode(netSum, netErr, norm)
+
+	if oldInst != nil {
+		_ = oldInst.Stop(ctx)
+	}
+
+	e.mu.Lock()
+	e.sbx = newInst
+	e.sbxErr = nil
+	store := e.store
+	e.mu.Unlock()
+
+	if store != nil {
+		_ = store.Append(session.Record{
+			Type:        session.TypeSandboxEvent,
+			SandboxName: newInst.DisplayName(),
+			State:       newInst.Status(),
+			Detail:      fmt.Sprintf("network=%s", netMode),
+		})
+	}
+	e.emit(SandboxStatusEvent{
+		State:       newInst.Status(),
+		Backend:     newInst.Backend(),
+		SandboxID:   newInst.ID(),
+		DisplayName: newInst.DisplayName(),
+		NetworkMode: netMode,
+		Message:     fmt.Sprintf("Sandbox network policy set to %s.", netMode),
+	})
 	return nil
 }
 
@@ -1285,245 +1291,14 @@ func (e *Engine) maybeAutoCompact(ctx context.Context, used, limit int) bool {
 	return true
 }
 
-// ResetSandbox deletes and recreates the workspace microVM.
-func (e *Engine) ResetSandbox(ctx context.Context) error {
-	e.mu.Lock()
-	if e.turnActive {
-		e.mu.Unlock()
-		return ErrTurnInProgress
-	}
-	previous := e.sbx
-	e.mu.Unlock()
-
-	e.emit(SandboxStatusEvent{State: "resetting", Message: "Recreating workspace sandbox..."})
-	spec, err := e.sandboxSpec(true)
-	if err != nil {
-		return fmt.Errorf("prepare sandbox spec for reset: %w", err)
-	}
-	inst, err := e.sbxProv.Reset(ctx, spec)
-	if err != nil {
-		resetErr := fmt.Errorf("reset sandbox: %w", err)
-		e.markResetFailed(ctx, previous, resetErr)
-		return resetErr
-	}
-	netSum, netErr := inst.NetworkPolicy(ctx)
-	netMode := sandbox.ResolveNetworkMode(netSum, netErr, e.cfg.Settings.Sandbox.Network.DefaultPolicy)
-
-	e.mu.Lock()
-	e.sbx = inst
-	e.sbxErr = nil
-	store := e.store
-	e.mu.Unlock()
-
-	if store != nil {
-		_ = store.Append(session.Record{
-			Type:        session.TypeSandboxEvent,
-			SandboxName: inst.DisplayName(),
-			State:       inst.Status(),
-			Detail:      "reset",
-		})
-	}
-
-	e.emit(SandboxStatusEvent{
-		State:       inst.Status(),
-		SandboxID:   inst.ID(),
-		DisplayName: inst.DisplayName(),
-		NetworkMode: netMode,
-		Message:     "Sandbox recreated cleanly.",
-	})
-	e.emitWarmHint(e.cfg.WorkspaceDir)
-	return nil
-}
-
-// markResetFailed prevents a deleted VM's cached SDK handle from remaining
-// active after a failed reset. If inventory cannot be read, fail closed by
-// marking the handle unavailable rather than risking operations on a stale ID.
-func (e *Engine) markResetFailed(ctx context.Context, previous sandbox.Instance, resetErr error) {
-	present := false
-	if previous != nil {
-		listCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		descriptors, err := e.sbxProv.List(listCtx)
-		cancel()
-		if err == nil {
-			previousID := previous.ID()
-			previousName := previous.DisplayName()
-			for _, descriptor := range descriptors {
-				if previousID != "" && descriptor.ID != "" {
-					if descriptor.ID == previousID {
-						present = true
-						break
-					}
-					continue
-				}
-				if descriptor.DisplayName == previousName {
-					present = true
-					break
-				}
-			}
-		}
-	}
-
-	e.mu.Lock()
-	if !present {
-		e.sbx = nil
-		e.sbxErr = resetErr
-	}
-	e.mu.Unlock()
-	if !present {
-		e.emit(SandboxStatusEvent{State: "unavailable", Message: resetErr.Error()})
-	}
-}
-
-// emitWarmHint emits a passive 1-line hint after fresh sandbox recreation when
-// supported dependency manifests exist in workspaceDir (never opens network access).
-func (e *Engine) emitWarmHint(workspaceDir string) {
-	plans, err := sandbox.DetectWarmPlans(workspaceDir, "auto")
-	if err != nil || len(plans) == 0 {
-		return
-	}
-	manifests := make([]string, 0, len(plans))
-	for _, p := range plans {
-		manifests = append(manifests, p.Manifest)
-	}
-	e.emit(InfoEvent{
-		Message: fmt.Sprintf("Detected %s — run `/sandbox warm` to cache dependencies for offline builds.", strings.Join(manifests, ", ")),
-	})
-}
-
-// WarmSandbox temporarily allows curated official package registries for the
-// detected workspace manifests, downloads dependencies into the persistent VM,
-// and unconditionally revokes the temporary rules back to deny-all.
-func (e *Engine) WarmSandbox(ctx context.Context, ecosystem string) (*sandbox.WarmResult, error) {
-	e.mu.Lock()
-	if !e.started {
-		e.mu.Unlock()
-		return nil, ErrNotStarted
-	}
-	if e.turnActive {
-		e.mu.Unlock()
-		return nil, ErrTurnInProgress
-	}
-	inst := e.sbx
-	wsDir := e.cfg.WorkspaceDir
-	store := e.store
-	e.mu.Unlock()
-
-	if inst == nil {
-		return nil, errors.New("sandbox is unavailable; run `/sandbox reset` first")
-	}
-	res, err := sandbox.WarmDependencies(ctx, inst, wsDir, ecosystem)
-	if err != nil {
-		return nil, err
-	}
-	if store != nil {
-		_ = store.Append(session.Record{
-			Type:        session.TypeSandboxEvent,
-			SandboxName: inst.DisplayName(),
-			State:       inst.Status(),
-			Detail:      fmt.Sprintf("warm hosts=[%s] revoked=%v", strings.Join(res.TemporaryHosts, ","), res.Revoked),
-		})
-	}
-	return res, nil
-}
-
-// RestartSandboxDaemon restarts the host's local sbx daemon and re-ensures the
-// active workspace sandbox. It is intentionally a human-only Engine method,
-// never an agent-callable tool. Daemon restart stops all local sandboxes.
-func (e *Engine) RestartSandboxDaemon(ctx context.Context) error {
-	e.mu.Lock()
-	if !e.started {
-		e.mu.Unlock()
-		return ErrNotStarted
-	}
-	if e.turnActive {
-		e.mu.Unlock()
-		return ErrTurnInProgress
-	}
-	e.mu.Unlock()
-
-	spec, err := e.sandboxSpec(false)
-	if err != nil {
-		return fmt.Errorf("prepare sandbox spec for daemon recovery: %w", err)
-	}
-	e.emit(SandboxStatusEvent{State: "restarting", Message: "Restarting sbx daemon (all local sandboxes will stop)..."})
-	if err := e.sbxProv.RestartDaemon(ctx); err != nil {
-		return fmt.Errorf("restart sbx daemon: %w", err)
-	}
-	if _, err := e.reensureActiveSandbox(ctx, spec); err != nil {
-		return fmt.Errorf("sbx daemon restarted, but the active workspace sandbox could not be restored: %w", err)
-	}
-	return nil
-}
-
-// reensureActiveSandbox replaces the active instance after a host daemon
-// restart and records the new identity in the existing JSONL session.
-func (e *Engine) reensureActiveSandbox(ctx context.Context, spec sandbox.Spec) (sandbox.Instance, error) {
-	inst, err := e.sbxProv.EnsureWithRetry(ctx, spec)
-	if err != nil {
-		return nil, err
-	}
-	netSum, netErr := inst.NetworkPolicy(ctx)
-
-	e.mu.Lock()
-	e.sbx = inst
-	e.sbxErr = nil
-	store := e.store
-	configuredNet := e.cfg.Settings.Sandbox.Network.DefaultPolicy
-	e.mu.Unlock()
-	netMode := sandbox.ResolveNetworkMode(netSum, netErr, configuredNet)
-	if store != nil {
-		_ = store.Append(session.Record{
-			Type:        session.TypeSandboxEvent,
-			SandboxName: inst.DisplayName(),
-			State:       inst.Status(),
-			Detail:      "sbx daemon restart recovery",
-		})
-	}
-	e.emit(SandboxStatusEvent{
-		State:       inst.Status(),
-		SandboxID:   inst.ID(),
-		DisplayName: inst.DisplayName(),
-		NetworkMode: netMode,
-		Message:     "Workspace sandbox restored after sbx daemon restart.",
-	})
-	return inst, nil
-}
-
-// StopSandbox stops the running sandbox microVM without deleting it.
-func (e *Engine) StopSandbox(ctx context.Context) error {
-	e.mu.Lock()
-	if e.turnActive {
-		e.mu.Unlock()
-		return ErrTurnInProgress
-	}
-	started := e.started
-	inst := e.sbx
-	e.mu.Unlock()
-	if !started {
-		return ErrNotStarted
-	}
-	if inst == nil {
-		return errors.New("sandbox is not running (unavailable)")
-	}
-	if err := inst.Stop(ctx); err != nil {
-		return err
-	}
-	e.emit(SandboxStatusEvent{
-		State:       "stopped",
-		SandboxID:   inst.ID(),
-		DisplayName: inst.DisplayName(),
-		Message:     "Sandbox stopped (files and tool caches preserved).",
-	})
-	return nil
-}
-
-// SandboxStatus returns live status details for the workspace sandbox.
+// SandboxStatus returns live status details for the active workspace sandbox.
 func (e *Engine) SandboxStatus(ctx context.Context) (SandboxStatusEvent, error) {
 	e.mu.Lock()
 	started := e.started
 	inst := e.sbx
 	sbxErr := e.sbxErr
-	configuredNet := e.cfg.Settings.Sandbox.Network.DefaultPolicy
+	configuredNet := e.effectiveNetworkPolicyLocked()
+	backend := e.sbxProv.Backend()
 	e.mu.Unlock()
 	if !started {
 		return SandboxStatusEvent{}, ErrNotStarted
@@ -1535,6 +1310,7 @@ func (e *Engine) SandboxStatus(ctx context.Context) (SandboxStatusEvent, error) 
 		}
 		return SandboxStatusEvent{
 			State:       "unavailable",
+			Backend:     backend,
 			NetworkMode: "unavailable",
 			Message:     msg,
 		}, nil
@@ -1542,6 +1318,7 @@ func (e *Engine) SandboxStatus(ctx context.Context) (SandboxStatusEvent, error) 
 	netSum, netErr := inst.NetworkPolicy(ctx)
 	return SandboxStatusEvent{
 		State:       inst.Status(),
+		Backend:     inst.Backend(),
 		SandboxID:   inst.ID(),
 		DisplayName: inst.DisplayName(),
 		NetworkMode: sandbox.ResolveNetworkMode(netSum, netErr, configuredNet),
@@ -1682,21 +1459,48 @@ func (e *Engine) GlobalStats() (*session.StatsReport, error) {
 	return session.ComputeGlobalStats(e.cfg.GlobalDir)
 }
 
-// Shutdown cancels active work, cleans up approved repo sandboxes, closes the
+// Shutdown cancels active work, cleans up the ephemeral sandbox temp dir, closes the
 // session store, and closes the event stream.
 func (e *Engine) Shutdown(ctx context.Context) error {
-	// Repo cleanup lives in exit.go; event ownership remains here so the
-	// asynchronous UI pump is never closed underneath an active sender.
-	err := e.shutdown(ctx)
-	var errs []error
-	if err != nil {
-		errs = append(errs, err)
+	e.mu.Lock()
+	if e.shuttingDown {
+		e.mu.Unlock()
+		return nil
 	}
+	e.shuttingDown = true
+	cancel := e.cancelTurn
+	done := e.turnDone
+	inst := e.sbx
+	store := e.store
+	e.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+
+	var errs []error
+	if inst != nil {
+		if err := inst.Stop(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if store != nil {
+		if err := store.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
 	e.closeEvt.Do(func() {
 		e.eventMu.Lock()
 		e.eventClosed = true
 		pumpOn := e.eventPumpOn
-		done := e.eventDone
+		evtDone := e.eventDone
 		e.eventMu.Unlock()
 
 		// Wake an idle pump before waiting for it. The pump owns eventDone and closes it
@@ -1711,7 +1515,7 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 		}
 		if pumpOn {
 			select {
-			case <-done:
+			case <-evtDone:
 			case <-ctx.Done():
 				// The pump still owns events and closes it after observing eventStop.
 				// Do not close the channel underneath it or block past the caller's deadline.
@@ -2202,17 +2006,6 @@ func (e *Engine) buildApprovalEvent(ctx context.Context, tc llm.ToolCall, target
 		Summary:  fmt.Sprintf("Run %s (%s): %s", tc.Name, target, formatArgsPreview(tc.Arguments)),
 	}
 	switch tc.Name {
-	case "sandbox_warm":
-		var args struct {
-			Ecosystem string `json:"ecosystem"`
-		}
-		_ = json.Unmarshal(tc.Arguments, &args)
-		if plans, err := sandbox.DetectWarmPlans(e.cfg.WorkspaceDir, args.Ecosystem); err == nil {
-			summary, details := sandbox.FormatWarmApprovalPreview(plans)
-			ev.Summary = summary
-			ev.Warning = "Temporarily opens outbound registry access (revoked immediately after download). Inspect packages below before approving."
-			ev.Diff = details
-		}
 	case "git_push":
 		var args struct {
 			Remote string `json:"remote"`
@@ -2418,86 +2211,72 @@ func (e *Engine) buildSystemPromptLocked() string {
 	}
 	envLines := []string{
 		"## Runtime Environment",
-		fmt.Sprintf("- Workspace root inside sandbox: %s", workDir),
-		fmt.Sprintf("- Workspace mode: %s", e.sbxMode),
+		fmt.Sprintf("- Workspace root: %s", workDir),
 	}
 	if e.sbx != nil {
-		envLines = append(envLines,
-			"- All file/shell tools execute inside the isolated microVM (deny-all network by default).",
-			"- Offline dependency cache: If a build/test fails with 403/network blocked while downloading packages (e.g. go.mod, package.json, Cargo.toml, pyproject.toml), call `sandbox_warm` to ask the user for one-shot approval to temporarily warm the sandbox cache and restore deny-all.",
-		)
+		if e.sbx.Backend() == sandbox.BackendNone {
+			envLines = append(envLines, "- Sandbox status: UNSANDBOXED (host execution via --no-sandbox / backend=none). Commands run directly on the host.")
+		} else {
+			envLines = append(envLines,
+				fmt.Sprintf("- Sandbox backend: %s (OS-native isolation: workspace RW, system/toolchains RO, network=%s).", e.sbx.Backend(), e.effectiveNetworkPolicyLocked()),
+			)
+		}
 	} else {
 		reason := "not initialized"
 		if e.sbxErr != nil {
 			reason = e.sbxErr.Error()
 		}
-		envLines = append(envLines, fmt.Sprintf("- Sandbox status: UNAVAILABLE (%s). Workspace file and shell tools (bash, read_file, write_file, edit_file, list_files, grep) are disabled in chat-only mode. You can still answer questions and discuss code; the user can run `/sandbox reset` or `oval doctor` to restore sandbox tools.", reason))
+		envLines = append(envLines, fmt.Sprintf("- Sandbox status: UNAVAILABLE (%s). Workspace file and shell tools (bash, read_file, write_file, edit_file, list_files, grep) are disabled in chat-only mode. You can still answer questions and discuss code; the user can run `oval doctor` or launch with `oval --no-sandbox`.", reason))
 	}
-	envLines = append(envLines, "- ovalcode self-documentation: Use the read-only `oval_docs` tool (`list` / `read` / `search`) to look up ovalcode's own architecture, settings, Git/worktrees, kits, slash commands, or APIs when asked.")
+	envLines = append(envLines, "- ovalcode self-documentation: Use the read-only `oval_docs` tool (`list` / `read` / `search`) to look up ovalcode's own architecture, settings, Git/worktrees, sandbox isolation, slash commands, or APIs when asked.")
 	if e.gitInfo != nil && e.gitInfo.IsGitRepo {
 		envLines = append(envLines, "- Host Git tools: Always prefer the constrained host git_* tools (`git_status`, `git_diff`, `git_stage`, `git_commit`, `git_fetch`, `git_pull`, `git_push`, `git_branches`, `git_branch_create`, `git_branch_switch`, `git_branch_delete`, `git_branch_merge`) instead of running raw `git` commands inside bash. Use `git_branch_switch` for in-place branch switches (preserving this workspace/session), avoid switching branches while uncommitted edits exist unless requested, and use `/git` Worktrees when work needs an isolated directory/session.")
 		if e.gitInfo.IsWorktree {
-			envLines = append(envLines, "- Linked Git worktree note: This workspace is a linked Git worktree whose parent `.git/` directory is outside the microVM, so raw `git` inside bash will not work; use the host git_* tools exclusively.")
+			envLines = append(envLines, "- Linked Git worktree note: This workspace is a linked Git worktree whose parent `.git/` directory is outside the sandbox mount, so raw `git` inside bash will not work; use the host git_* tools exclusively.")
 		}
 	}
 	parts = append(parts, strings.Join(envLines, "\n"))
 	return strings.Join(parts, "\n\n")
 }
 
-func (e *Engine) sandboxSpec(allowHybridCreate bool) (sandbox.Spec, error) {
+func (e *Engine) effectiveNetworkPolicy() string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.sandboxSpecLocked(allowHybridCreate)
+	return e.effectiveNetworkPolicyLocked()
 }
 
-// sandboxSpecLocked builds the complete kit-aware spec while e.mu is held.
-// Recovery callers use the same path so feature identity and host-owned state
-// directories cannot be lost during workspace restoration.
-func (e *Engine) sandboxSpecLocked(allowHybridCreate bool) (sandbox.Spec, error) {
-	globalDir := strings.TrimSpace(e.cfg.GlobalDir)
-	workspaceDir := e.cfg.WorkspaceDir
-	mode := e.sbxMode
-	sbxCfg := e.cfg.Settings.Sandbox
+func (e *Engine) effectiveNetworkPolicyLocked() string {
+	if e.networkOverride != "" {
+		return e.networkOverride
+	}
+	if p := strings.TrimSpace(e.cfg.Settings.Sandbox.Network.DefaultPolicy); p != "" {
+		return p
+	}
+	return config.NetworkPolicyDenyAll
+}
 
-	var (
-		stateDir string
-		features []sandbox.FeatureSource
-	)
-	if globalDir != "" {
-		stateDir = filepath.Join(globalDir, "sandboxes")
-	}
-	if len(sbxCfg.Features) > 0 {
-		if globalDir == "" {
-			return sandbox.Spec{}, errors.New("sandbox features require a host-owned global config directory")
-		}
-		var err error
-		features, err = sandbox.MaterializeFeatures(filepath.Join(globalDir, "kits"), sbxCfg.Features)
-		if err != nil {
-			return sandbox.Spec{}, err
-		}
-	}
+func (e *Engine) sandboxSpec() sandbox.Spec {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.sandboxSpecLocked()
+}
+
+func (e *Engine) sandboxSpecLocked() sandbox.Spec {
+	sbxCfg := e.cfg.Settings.Sandbox
 	return sandbox.Spec{
-		WorkspaceDir: workspaceDir,
-		Mode:         mode,
-		Kit:          sbxCfg.Kit,
-		Features:     features,
-		CPUs:         sbxCfg.CPUs,
-		MemoryMiB:    sbxCfg.MemoryMiB,
+		WorkspaceDir: e.cfg.WorkspaceDir,
+		Backend:      e.sbxProv.Backend(),
+		Mode:         e.sbxMode,
+		ROPaths:      slices.Clone(sbxCfg.ROPaths),
 		Network: sandbox.NetworkSpec{
-			DefaultPolicy: sbxCfg.Network.DefaultPolicy,
-			AllowHosts:    sbxCfg.Network.AllowHosts,
+			DefaultPolicy: e.effectiveNetworkPolicyLocked(),
 		},
-		StateDir:          stateDir,
-		AllowHybridCreate: allowHybridCreate,
-	}, nil
+	}
 }
 
 func (e *Engine) cleanupSandboxOnError(ctx context.Context, inst sandbox.Instance) error {
 	if inst == nil {
 		return nil
-	}
-	if e.ephemeral {
-		return inst.Delete(ctx)
 	}
 	return inst.Stop(ctx)
 }

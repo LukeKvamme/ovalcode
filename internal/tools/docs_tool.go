@@ -19,7 +19,7 @@ type ovalDocsTool struct{}
 
 func (ovalDocsTool) Name() string { return "oval_docs" }
 func (ovalDocsTool) Description() string {
-	return "Read or search ovalcode's own documentation in ~/.oval/documentation/ (architecture, API reference, Git/worktree workflows, sandbox kits, settings, slash commands, roadmap). Strictly read-only."
+	return "Read or search ovalcode's own documentation in ~/.oval/documentation/ (architecture, API reference, Git/worktree workflows, OS-native sandbox isolation, settings, slash commands, roadmap). Strictly read-only."
 }
 func (ovalDocsTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
@@ -32,7 +32,7 @@ func (ovalDocsTool) Parameters() json.RawMessage {
 			},
 			"doc": {
 				"type": "string",
-				"description": "For action=read: filename or alias (e.g. README.md, architecture, api, git, kits, web, roadmap, agents)"
+				"description": "For action=read: filename or alias (e.g. README.md, architecture, api, git, sandbox, web, roadmap, agents)"
 			},
 			"query": {
 				"type": "string",

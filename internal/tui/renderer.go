@@ -761,7 +761,7 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 		} else {
 			p.appendEntryLocked(viewEntry{
 				kind: entryInfo,
-				text: fmt.Sprintf("Session %s ready in %s (%s). Type /help for the side guide.", e.SessionID, filepath.Base(e.Workspace), e.Mode),
+				text: fmt.Sprintf("Session %s ready in %s. Type /help for the side guide.", e.SessionID, filepath.Base(e.Workspace)),
 			})
 		}
 		dirty = paneAll

@@ -491,7 +491,7 @@ func TestEngineMultiProviderDiscoveryAndDefaults(t *testing.T) {
 		t.Fatalf("unexpected persisted defaults on local-omlx: %+v", p)
 	}
 
-	// Test SetAutoResume, SetAutoCompactPercent, SetUIPrefs, and SetSandboxLifecycle persistence.
+	// Test SetAutoResume, SetAutoCompactPercent, SetUIPrefs, and SetSandboxNetwork persistence.
 	if err := eng.SetAutoResume(true); err != nil {
 		t.Fatal(err)
 	}
@@ -504,7 +504,7 @@ func TestEngineMultiProviderDiscoveryAndDefaults(t *testing.T) {
 	if err := eng.SetUIPrefs(true, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := eng.SetSandboxLifecycle(config.LifecycleEphemeral); err != nil {
+	if err := eng.SetSandboxNetwork(config.NetworkPolicyAllowAll); err != nil {
 		t.Fatal(err)
 	}
 
@@ -521,8 +521,8 @@ func TestEngineMultiProviderDiscoveryAndDefaults(t *testing.T) {
 	if !reloaded3.Settings.UI.ShowThinking || reloaded3.Settings.UI.ShowTools {
 		t.Errorf("unexpected persisted UI prefs: %+v", reloaded3.Settings.UI)
 	}
-	if reloaded3.Settings.Sandbox.Lifecycle != config.LifecycleEphemeral {
-		t.Errorf("expected sandbox.lifecycle=ephemeral, got %q", reloaded3.Settings.Sandbox.Lifecycle)
+	if reloaded3.Settings.Sandbox.Network.DefaultPolicy != config.NetworkPolicyAllowAll {
+		t.Errorf("expected sandbox.network.default_policy=allow_all, got %q", reloaded3.Settings.Sandbox.Network.DefaultPolicy)
 	}
 }
 
@@ -1656,7 +1656,7 @@ func TestEngineEmitLosslessCoalescingUnderHighThroughputBurst(t *testing.T) {
 	}
 }
 
-func TestEngineNetworkTelemetryDistinguishesUnverifiedConfiguredPolicy(t *testing.T) {
+func TestEngineSetSandboxNetworkAndWorkspaceSwitch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -1681,8 +1681,6 @@ func TestEngineNetworkTelemetryDistinguishesUnverifiedConfiguredPolicy(t *testin
 	}
 
 	prov := sandbox.NewMockProvider()
-	prov.NetworkPolicyErr = fmt.Errorf("sandbox: not supported by this deployment: networkpolicy.get")
-
 	eng, err := NewEngine(Options{
 		Config:          cfg,
 		SandboxProvider: prov,
@@ -1703,41 +1701,42 @@ func TestEngineNetworkTelemetryDistinguishesUnverifiedConfiguredPolicy(t *testin
 	if !ok {
 		t.Fatalf("first event = %T, want SessionReadyEvent", ev)
 	}
-	const wantMode = "deny_all (configured; unverified)"
-	if ready.NetworkMode != wantMode {
-		t.Fatalf("SessionReadyEvent.NetworkMode = %q, want %q", ready.NetworkMode, wantMode)
+	if ready.NetworkMode != config.NetworkPolicyDenyAll || ready.SandboxBackend != sandbox.BackendBwrap {
+		t.Fatalf("SessionReadyEvent net=%q backend=%q, want deny_all / bwrap", ready.NetworkMode, ready.SandboxBackend)
 	}
 
+	// Invalid policy is rejected.
+	if err := eng.SetSandboxNetwork("bogus"); err == nil {
+		t.Fatal("expected error for invalid network policy")
+	}
+
+	// Switching to allow_all persists globally and immediately refreshes the sandbox.
+	if err := eng.SetSandboxNetwork(config.NetworkPolicyAllowAll); err != nil {
+		t.Fatalf("SetSandboxNetwork(allow_all): %v", err)
+	}
 	st, err := eng.SandboxStatus(ctx)
+	if err != nil || st.NetworkMode != config.NetworkPolicyAllowAll {
+		t.Fatalf("SandboxStatus = (%+v, %v), want NetworkMode=allow_all", st, err)
+	}
+	reloaded, err := config.LoadGlobalSettings(globalDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.NetworkMode != wantMode {
-		t.Fatalf("SandboxStatus.NetworkMode = %q, want %q", st.NetworkMode, wantMode)
+	if reloaded.Sandbox.Network.DefaultPolicy != config.NetworkPolicyAllowAll {
+		t.Fatalf("saved global network policy = %q, want allow_all", reloaded.Sandbox.Network.DefaultPolicy)
 	}
 
-	if err := eng.ResetSandbox(ctx); err != nil {
-		t.Fatal(err)
+	// Switching workspace refreshes the sandbox seamlessly.
+	wt2 := t.TempDir()
+	if err := eng.SwitchWorkspace(ctx, wt2); err != nil {
+		t.Fatalf("SwitchWorkspace failed: %v", err)
 	}
-	var resetStatus *SandboxStatusEvent
-	for {
-		select {
-		case e := <-eng.Events():
-			if se, ok := e.(SandboxStatusEvent); ok && se.State == "running" {
-				cp := se
-				resetStatus = &cp
-			}
-		default:
-			goto checked
-		}
-	}
-checked:
-	if resetStatus == nil || resetStatus.NetworkMode != wantMode {
-		t.Fatalf("ResetSandbox SandboxStatusEvent = %+v, want NetworkMode %q", resetStatus, wantMode)
+	if eng.Config().WorkspaceDir != wt2 {
+		t.Fatalf("WorkspaceDir = %q, want %q", eng.Config().WorkspaceDir, wt2)
 	}
 }
 
-func TestEngineSetSandboxFeaturesPersistsGlobalAndRequiresExplicitReset(t *testing.T) {
+func TestEngineUnsandboxedHostWarning(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -1761,10 +1760,9 @@ func TestEngineSetSandboxFeaturesPersistsGlobalAndRequiresExplicitReset(t *testi
 		t.Fatal(err)
 	}
 
-	prov := sandbox.NewMockProvider()
 	eng, err := NewEngine(Options{
 		Config:          cfg,
-		SandboxProvider: prov,
+		SandboxProvider: sandbox.NewHostProvider(),
 		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
 			return &scriptedProvider{profile: cfg.Settings.Models["test-model"]}, nil
 		},
@@ -1777,46 +1775,15 @@ func TestEngineSetSandboxFeaturesPersistsGlobalAndRequiresExplicitReset(t *testi
 	}
 	defer func() { _ = eng.Shutdown(ctx) }()
 
-	// Unknown feature is rejected.
-	if err := eng.SetSandboxFeatures([]string{"not-a-real-feature"}); err == nil {
-		t.Fatalf("expected error for unknown sandbox feature")
+	ev1 := <-eng.Events()
+	ready, ok := ev1.(SessionReadyEvent)
+	if !ok || ready.SandboxBackend != sandbox.BackendNone || ready.SandboxStatus != "unsandboxed" {
+		t.Fatalf("unexpected SessionReadyEvent: %#v", ev1)
 	}
-
-	// Enabling "go" persists globally without recreating the running sandbox.
-	if err := eng.SetSandboxFeatures([]string{"go"}); err != nil {
-		t.Fatalf("SetSandboxFeatures: %v", err)
-	}
-	if prov.ResetCount != 0 || prov.CreateCount != 1 {
-		t.Fatalf("SetSandboxFeatures must not silently recreate sandbox: reset=%d create=%d", prov.ResetCount, prov.CreateCount)
-	}
-	reloaded, err := config.LoadGlobalSettings(globalDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(reloaded.Sandbox.Features) != 1 || reloaded.Sandbox.Features[0] != "go" {
-		t.Fatalf("saved global features = %v, want [go]", reloaded.Sandbox.Features)
-	}
-
-	// Explicit ResetSandbox materializes the feature under globalDir/kits and recreates.
-	if err := eng.ResetSandbox(ctx); err != nil {
-		t.Fatalf("ResetSandbox with go feature: %v", err)
-	}
-	if prov.ResetCount != 1 || prov.CreateCount != 2 {
-		t.Fatalf("expected explicit ResetSandbox to recreate: reset=%d create=%d", prov.ResetCount, prov.CreateCount)
-	}
-
-	// Switching to a second worktree with a legacy (manifestless) sandbox fails safely,
-	// and ResetAndSwitchWorkspace explicitly recreates and switches into it.
-	wt2 := t.TempDir()
-	prov.SeedLegacyInstance(wt2, sandbox.ModeDirect)
-	if err := eng.SwitchWorkspace(ctx, wt2); err == nil || !strings.Contains(err.Error(), "legacy sandbox") {
-		t.Fatalf("expected SwitchWorkspace legacy mismatch error, got %v", err)
-	}
-	if err := eng.ResetAndSwitchWorkspace(ctx, wt2); err != nil {
-		t.Fatalf("ResetAndSwitchWorkspace failed: %v", err)
-	}
-	if eng.Config().WorkspaceDir != wt2 {
-		t.Fatalf("WorkspaceDir = %q, want %q", eng.Config().WorkspaceDir, wt2)
+	ev2 := <-eng.Events()
+	warn, ok := ev2.(WarningEvent)
+	if !ok || warn.Code != "sandbox_unsandboxed" {
+		t.Fatalf("expected sandbox_unsandboxed warning, got %#v", ev2)
 	}
 }
 
@@ -1845,7 +1812,7 @@ func TestEngineDegradedChatOnlyModeWhenSandboxUnavailable(t *testing.T) {
 	}
 
 	prov := sandbox.NewMockProvider()
-	prov.PreflightErr = fmt.Errorf("sandboxd is not running (connection refused)")
+	prov.PreflightErr = fmt.Errorf("bwrap (bubblewrap) not found on PATH")
 
 	scripted := &scriptedProvider{
 		profile: cfg.Settings.Models["test-model"],
@@ -1858,10 +1825,6 @@ func TestEngineDegradedChatOnlyModeWhenSandboxUnavailable(t *testing.T) {
 			},
 			{
 				{Type: llm.EventTextDelta, Text: "Sandbox is offline, so we can just chat."},
-				{Type: llm.EventDone, StopReason: "stop"},
-			},
-			{
-				{Type: llm.EventTextDelta, Text: "Sandbox is back online!"},
 				{Type: llm.EventDone, StopReason: "stop"},
 			},
 		},
@@ -1937,30 +1900,5 @@ turn1Done:
 	}
 	if !strings.Contains(scripted.seen[0].SystemPrompt, "Sandbox status: UNAVAILABLE") {
 		t.Fatalf("system prompt missing UNAVAILABLE notice")
-	}
-
-	// Live recovery via ResetSandbox restores sandbox and re-enables sandbox tools on next turn.
-	prov.PreflightErr = nil
-	if err := eng.ResetSandbox(ctx); err != nil {
-		t.Fatalf("ResetSandbox live recovery failed: %v", err)
-	}
-	if err := eng.SendMessage("now with sandbox"); err != nil {
-		t.Fatalf("SendMessage after recovery: %v", err)
-	}
-	for ev := range eng.Events() {
-		if _, ok := ev.(TurnFinishedEvent); ok {
-			break
-		}
-	}
-	lastReq := scripted.seen[len(scripted.seen)-1]
-	hasBash := false
-	for _, td := range lastReq.Tools {
-		if td.Name == "bash" {
-			hasBash = true
-			break
-		}
-	}
-	if !hasBash {
-		t.Fatalf("expected bash tool to be re-advertised after ResetSandbox recovery")
 	}
 }

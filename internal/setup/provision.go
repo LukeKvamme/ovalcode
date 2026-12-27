@@ -10,7 +10,7 @@ import (
 	"github.com/LukeKvamme/ovalcode/internal/sandbox"
 )
 
-// ProvisionStep describes one host setup action for Docker Sandboxes (sbx) / KVM.
+// ProvisionStep describes one host setup action for OS-native sandboxing.
 type ProvisionStep struct {
 	ID          string
 	Title       string
@@ -19,100 +19,43 @@ type ProvisionStep struct {
 	Commands    []string
 }
 
-// BuildProvisionPlan inspects the current host environment and preflight error and returns
-// only the missing steps required to get Docker Sandboxes (sbx) + KVM running locally.
-func BuildProvisionPlan(env sandbox.HostEnvStatus, preflightErr error, networkPolicy string) []ProvisionStep {
-	var steps []ProvisionStep
-
-	// Step 1: Install standalone sbx CLI if absent.
-	if !env.SBXInstalled {
-		switch env.GOOS {
-		case "linux":
-			steps = append(steps, ProvisionStep{
-				ID:          "install_sbx",
-				Title:       "Install Docker Sandboxes (sbx)",
-				Description: "Adds Docker's apt repository and installs the standalone docker-sbx package.",
-				NeedsSudo:   true,
-				Commands: []string{
-					"curl -fsSL https://get.docker.com | sudo REPO_ONLY=1 sh",
-					"sudo apt-get update && sudo apt-get install -y docker-sbx",
-				},
-			})
-		case "darwin":
-			steps = append(steps, ProvisionStep{
-				ID:          "install_sbx",
-				Title:       "Install Docker Sandboxes (sbx)",
-				Description: "Installs sbx via Homebrew.",
-				Commands: []string{
-					"brew trust docker/tap",
-					"brew install docker/tap/sbx",
-				},
-			})
-		case "windows":
-			steps = append(steps, ProvisionStep{
-				ID:          "install_sbx",
-				Title:       "Install Docker Sandboxes (sbx)",
-				Description: "Installs sbx via WinGet.",
-				Commands: []string{
-					"winget install -h Docker.sbx",
-				},
-			})
-		}
+// BuildProvisionPlan inspects the current host environment and returns any missing
+// installation step required for OS-native sandboxing (bubblewrap on Linux/WSL2).
+func BuildProvisionPlan(env sandbox.HostEnvStatus, backend string) []ProvisionStep {
+	if strings.EqualFold(strings.TrimSpace(backend), config.SandboxBackendNone) {
+		return nil
 	}
-
-	// Step 2: Grant KVM group access on Linux/WSL2 if /dev/kvm exists and user isn't in kvm group yet.
-	if env.KVMRequired && env.KVMDeviceExists && !env.KVMAvailable && !env.KVMGroupConfigured {
-		steps = append(steps, ProvisionStep{
-			ID:          "grant_kvm",
-			Title:       "Grant KVM access (/dev/kvm)",
-			Description: "Adds your user to the kvm group so local microVMs can run with hardware virtualization.",
+	if env.GOOS == "linux" && !env.BwrapInstalled {
+		cmds := linuxBwrapInstallCommands()
+		return []ProvisionStep{{
+			ID:          "install_bwrap",
+			Title:       "Install bubblewrap (bwrap)",
+			Description: "Lightweight unprivileged Linux namespace sandbox (~5ms startup, no daemon).",
 			NeedsSudo:   true,
-			Commands: []string{
-				`sudo usermod -aG kvm "$USER"`,
-			},
-		})
-	}
-
-	// Step 3: Initialize local policy & enable the experimental local SDK runtime.
-	needsKVMGroupRefresh := env.GOOS == "linux" && env.KVMRequired && (!env.KVMAvailable || (env.DaemonRunning && !env.DaemonHasKVM))
-	if !env.SBXInstalled || !env.PolicyInitialized || preflightErr != nil || needsKVMGroupRefresh {
-		policyMode := "deny-all"
-		if networkPolicy == config.NetworkPolicyAllowAll {
-			policyMode = "allow-all"
-		}
-
-		restartCmd := "sbx daemon restart"
-		needsSudo := false
-		if needsKVMGroupRefresh {
-			// `sudo -u "$USER"` reloads supplementary groups (including kvm) immediately without needing a reboot.
-			restartCmd = `sudo -u "$USER" sbx daemon restart`
-			needsSudo = true
-		}
-
-		var cmds []string
-		if !env.SBXInstalled || preflightErr != nil {
-			cmds = append(cmds,
-				"sbx login",
-				"sbx settings set platform.allowExperimentalFeatures true",
-				"sbx settings set feature.runtime-backend true",
-			)
-		}
-		cmds = append(cmds, restartCmd)
-		if !env.SBXInstalled || !env.PolicyInitialized {
-			cmds = append(cmds, fmt.Sprintf("sbx policy ls >/dev/null 2>&1 || sbx policy init %s", policyMode))
-		}
-		cmds = append(cmds, "sbx daemon status")
-
-		steps = append(steps, ProvisionStep{
-			ID:          "configure_sbx",
-			Title:       "Configure SBX runtime, policy & daemon",
-			Description: "Enables the local SDK runtime, restarts sandboxd with KVM access, and initializes local mount/network policy.",
-			NeedsSudo:   needsSudo,
 			Commands:    cmds,
-		})
+		}}
 	}
+	return nil
+}
 
-	return steps
+func linuxBwrapInstallCommands() []string {
+	switch {
+	case hasBinary("apt-get"):
+		return []string{"sudo apt-get update && sudo apt-get install -y bubblewrap"}
+	case hasBinary("dnf"):
+		return []string{"sudo dnf install -y bubblewrap"}
+	case hasBinary("pacman"):
+		return []string{"sudo pacman -S --noconfirm bubblewrap"}
+	case hasBinary("apk"):
+		return []string{"sudo apk add bubblewrap"}
+	default:
+		return []string{"sudo apt-get update && sudo apt-get install -y bubblewrap"}
+	}
+}
+
+func hasBinary(name string) bool {
+	_, err := exec.LookPath(name)
+	return err == nil
 }
 
 // BuildExecCommand constructs an interactive command suitable for tea.ExecProcess that runs

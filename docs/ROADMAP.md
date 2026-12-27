@@ -31,17 +31,14 @@ This guide gives future developers and AI agents concrete, file-level implementa
   - Enforces configurable `sandbox.max_concurrent` (default `3`) and stops/deletes completed task VMs promptly while keeping `~/.oval/worktrees/<repo>/<branch>` on disk until merged/removed.
   - Also supports `ov --worktree <branch>` for users who want a standalone terminal window attached to a worktree.
 
-### Phase 2D — Trusted Opt-In Sandbox Kits & Toolchains
-> **Full Specification**: See [`docs/SANDBOX_KITS.md`](SANDBOX_KITS.md).
-- **Trust boundary (implemented and host-validated in the current working tree)**: ignore repo-local `sandbox.kit` with a `config_trust` warning; preserve trusted global selection; stop writing `kit` from `InitProject`. Focused config tests, `make vet`, and the full race-enabled `make test` passed on the host; regression coverage and embedded documentation are included.
-- **Feasibility proven with disposable host probes**: CLI local-source build/create works, including two simultaneous mixins; direct SDK local-path and local-template kit creation fail; SDK attach/exec/sandbox-stop/start/delete works on CLI-created sandboxes with read-write workspaces. Scoped policy exact-ID persistence/revocation across SDK-driven sandbox stop/start also passed, with default deny preserved and disposable resources cleaned up. No `sandboxd`/service restart or outbound data-plane enforcement was tested. This is not yet production integration coverage.
-- **Next**: define and test a narrow explicit host-side creation adapter (trusted global feature sources → user-initiated `sbx create` → SDK attach). Cover kit args only after obtaining a real schema, workspace identity, persistent reuse, reset/recreate, ephemeral cleanup, and failure paths. If daemon/service-restart persistence is required, design a separate maintenance-window probe that protects active workspaces. Never silently build repo-supplied sources or delete an existing sandbox after failure.
-- **Then**: implement one pinned opt-in toolchain vertical slice with SHA256 verification, build-time smoke tests, and offline dependency tests. Add setup/`/settings` feature selection only after recreation semantics work; feature changes require explicit sandbox recreation.
-- Keep runtime egress `deny-all` by default. Existing global-only `sandbox.network.allow_hosts` remains the scoped exception mechanism; any cache-warming flow needs separate explicit approval and revocation design.
+### Phase 2D — OS-Native Sandboxing (`bwrap` + macOS Seatbelt + `--no-sandbox`) (**DONE**)
+> **Full Specification**: See [`docs/SANDBOX.md`](SANDBOX.md).
+- Replaced Docker Sandboxes (`sbx`), `github.com/docker/sandbox-sdk/go`, local kit builds, `sandbox_warm`, and daemon recovery/cleanup complexity with lightweight, zero-daemon OS-native sandboxing (`bwrap` on Linux/WSL2, Seatbelt `sandbox-exec` on macOS, plus explicit opt-in `--no-sandbox` / `backend: "none"`).
+- Host developer toolchains and caches are mounted read-only automatically (plus global-only `sandbox.ro_paths`), workspace + private per-session `/tmp` are mounted read-write, `~/.oval`/`~/.ssh`/`~/.aws`/`/mnt/c` stay hidden, environment variables are sanitized (`--clearenv`), and network defaults to `deny_all` with instant live toggling via `/sandbox net online|offline`, `/settings`, or `--sandbox-net`.
 
 ### Phase 2E — Host-Mediated Web Search (LAN SearXNG + Tavily) & Web Fetch
 > **Full Specification**: See [`docs/WEB_TOOLS.md`](WEB_TOOLS.md).
-- Keep microVM egress strictly `deny-all` (zero LAN access, zero Tavily API keys in VM).
+- Keep sandbox egress strictly `deny_all` by default (zero LAN access, zero Tavily API keys in sandbox).
 - Add global-only `web` config block in `~/.oval/settings.json` (`provider`, `searxng_url`, `tavily_api_key`, `allow_private_fetch: false`; strictly ignored in repo `.oval/settings.json`).
 - Implement pure-Go `internal/web` (SearXNG JSON + Tavily Search API + SSRF-safe `web_fetch` blocking private/loopback/metadata IPs after DNS resolution and across redirects) and register `web_search` / `web_fetch` in `internal/tools/web_tools.go` gated by `ApprovalAwareTool` + global `approved_tools`.
 
@@ -77,18 +74,6 @@ Because `internal/core.Engine` has zero UI dependencies, all Phase 3 frontends a
 ### Phase 3E — MCP Tools & Direct-API Pricing Fallback
 - **MCP Integration**: Carefully evaluate trust boundaries before wiring MCP servers — host-side stdio MCP servers run *outside* the microVM (see Docker Sandboxes isolation docs), so any host-side MCP tool MUST be gated by the explicit global `tools.host_allowlist` invariant!
 - **Per-Provider Pricing Fallback Table**: Currently OpenRouter reports exact `usage.cost` live. For direct Anthropic and OpenAI APIs (which return token counts without `cost`), optionally add an overridable pricing map in `~/.oval/settings.json` (or `internal/llm/pricing.go`) to compute estimated USD cost for direct API keys as well.
-
----
-
-## Deferred Reliability Follow-Ups
-
-### Sandbox Startup Diagnostics & Recovery Guidance — **DEFERRED**
-**Files**: `internal/sandbox/sdk.go`, `internal/core/engine.go`, `cmd/oval/main.go`, `docs/ARCHITECTURE.md`
-- A reported startup sequence began with `sandboxd` Unix-socket `connection refused`, then returned HTTP 504 while starting the existing persistent workspace sandbox. Removing that sandbox and letting the next `ov` invocation create a replacement restored access.
-- This established an unhealthy existing-sandbox/startup path, **not a proven root cause or image corruption**. Daemon health, Linux/WSL2 KVM group membership, and microVM runtime state remain possible contributors.
-- When work resumes, first add a reproducible diagnostic capture procedure: run `oval doctor`, `sbx daemon status`, `sbx ls`, `sbx policy ls`, inspect `/dev/kvm` and the live `sandboxd` groups, and collect daemon/runtime logs **before** deleting or resetting a sandbox.
-- Improve the existing-sandbox start-failure message with targeted next steps (`oval doctor`, daemon diagnostics, and the explicit `oval --reset-sandbox` or `/sandbox reset` recovery options). Do not automatically delete, retry indefinitely, or recreate persistent sandboxes until the failure mode is understood.
-- Add regression coverage for daemon-unavailable and existing-sandbox start-timeout paths once the supported diagnostics and recovery contract are defined.
 
 ---
 

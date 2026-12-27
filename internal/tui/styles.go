@@ -11,8 +11,6 @@ type theme struct {
 	// Chrome / Header / Footer / Composer
 	headerBar       lipgloss.Style
 	brand           lipgloss.Style
-	modeDirectBadge lipgloss.Style
-	modeCloneBadge  lipgloss.Style
 	metaMuted       lipgloss.Style
 	statusRunning   lipgloss.Style
 	statusStopped   lipgloss.Style

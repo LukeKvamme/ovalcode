@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"time"
 
@@ -44,21 +43,14 @@ type EngineClient interface {
 	SetAutoCompactPercent(pct int) error
 	SetUIPrefs(showThinking, showTools bool) error
 	SetUITheme(themeName string) error
-	SetSandboxLifecycle(lifecycle string) error
-	SetSandboxFeatures(features []string) error
+	SetSandboxNetwork(policy string) error
 	ReloadPrompts() (string, error)
 	SetThinking(level string) error
 	Thinking() string
 	SwitchAgent(name string) error
 	ListModels(ctx context.Context) ([]string, []llm.ModelInfo, error)
 	CompactHistory(ctx context.Context) error
-	ResetSandbox(ctx context.Context) error
-	WarmSandbox(ctx context.Context, ecosystem string) (*sandbox.WarmResult, error)
-	StopSandbox(ctx context.Context) error
-	RestartSandboxDaemon(ctx context.Context) error
 	SandboxStatus(ctx context.Context) (core.SandboxStatusEvent, error)
-	PlanExit(ctx context.Context) (core.ExitPlan, error)
-	ApproveExit(plan core.ExitPlan)
 	ClearHistory() error
 	SessionInfo() (id, path string, messageCount int)
 	ListSessions() ([]session.Summary, error)
@@ -93,8 +85,6 @@ type EngineClient interface {
 	GitBranchDiff(ctx context.Context, branch string) (string, error)
 	GitBranchMergePreview(ctx context.Context, branch string) (*git.MergePreview, error)
 	SwitchWorkspace(ctx context.Context, targetDir string) error
-	ResetAndSwitchWorkspace(ctx context.Context, targetDir string) error
-	SwitchWorkspaceRecover(ctx context.Context, targetDir string, action core.SandboxRecoveryAction) error
 }
 
 type coreEventMsg struct {
@@ -206,6 +196,7 @@ type App struct {
 	modelName       string
 	thinkingLevel   string
 	agentName       string
+	sandboxBackend  sandbox.Backend
 	sandboxStatus   string
 	networkMode     string
 	contextUsed     int
@@ -279,16 +270,8 @@ type App struct {
 	gitBranchDel      *git.Branch
 	gitBranchJumpName string
 	gitBranchJumpWT   string
-	gitResetWTBranch  string
-	gitResetWTPath    string
-	gitResetWTReason  string
 
-	pendingApproval   *core.ApprovalRequestedEvent
-	sandboxRecovery   *sandboxRecoveryPrompt
-	sbxRestartConfirm bool
-	exitPlanning      bool
-	exitSeq           uint64
-	pendingExit       *core.ExitPlan
+	pendingApproval *core.ApprovalRequestedEvent
 
 	suggestions      []suggestion
 	suggestIdx       int
@@ -477,9 +460,6 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.applyRenderFrame(m)
 		return a, nil
 
-	case exitPlanMsg:
-		return a.updateExitPlan(m)
-
 	case coreEventMsg:
 		if !m.ok {
 			return a, nil
@@ -534,9 +514,6 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case gitActionResultMsg:
 		a.gitLoading = false
 		if m.err != nil {
-			if a.maybeOpenSandboxRecovery(m.err, m.targetDir, m.targetBranch) {
-				return a, nil
-			}
 			a.gitMsg = "✖ " + m.err.Error()
 			return a, nil
 		}
@@ -610,16 +587,6 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.gitMsg = ""
 		return a, nil
 
-	case gitWTResetPromptMsg:
-		a.gitLoading = false
-		a.gitTab = 3
-		a.gitResetWTBranch = m.branch
-		a.gitResetWTPath = m.path
-		a.gitResetWTReason = m.reason
-		a.gitMode = "confirm_wt_reset_switch"
-		a.gitMsg = ""
-		return a, nil
-
 	case gitCommitDraftMsg:
 		a.gitLoading = false
 		if m.err != nil {
@@ -662,24 +629,6 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Highest priority: interactive tool/action approval prompt.
 		if a.pendingApproval != nil {
 			return a.updateApprovalKey(m)
-		}
-		if a.exitPlanning {
-			if key == "esc" || key == "ctrl+c" {
-				a.exitSeq++
-				a.exitPlanning = false
-				a.appendLocalEntry(viewEntry{kind: entryInfo, text: "Exit planning cancelled."})
-				a.refreshViewport()
-			}
-			return a, nil
-		}
-		if a.pendingExit != nil {
-			return a.updateExitPromptKey(m)
-		}
-		if a.sandboxRecovery != nil {
-			return a.updateSandboxRecoveryKey(m)
-		}
-		if a.sbxRestartConfirm {
-			return a.updateSBXRestartConfirmKey(m)
 		}
 
 		// When the right-side Git panel is open, route keys directly to it.
@@ -837,7 +786,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			now := time.Now()
 			if now.Sub(a.lastCtrlC) < 2*time.Second {
-				return a, a.requestExit()
+				return a, tea.Quit
 			}
 			a.lastCtrlC = now
 			a.appendLocalEntry(viewEntry{kind: entryInfo, text: "Press Ctrl+C again (or /quit) to exit."})
@@ -953,7 +902,7 @@ func (a *App) View() tea.View {
 			body = lipgloss.JoinHorizontal(lipgloss.Top, body, rail)
 		}
 		composerStyle := a.theme.composerFocus
-		if a.focusedTile != "" || a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen || a.gitOpen || a.pendingApproval != nil || a.sandboxRecovery != nil || a.sbxRestartConfirm || a.pendingExit != nil || a.exitPlanning {
+		if a.focusedTile != "" || a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen || a.gitOpen || a.pendingApproval != nil {
 			composerStyle = a.theme.composerBox
 		}
 		composer := composerStyle.Width(a.width).Render(a.composer.View())
@@ -961,12 +910,6 @@ func (a *App) View() tea.View {
 		parts := []string{header, body}
 		if a.pendingApproval != nil {
 			parts = append(parts, a.renderApprovalBanner())
-		} else if a.pendingExit != nil {
-			parts = append(parts, a.renderExitPrompt())
-		} else if a.sandboxRecovery != nil {
-			parts = append(parts, a.renderSandboxRecoveryBanner())
-		} else if a.sbxRestartConfirm {
-			parts = append(parts, a.renderSBXRestartBanner())
 		} else if len(a.suggestions) > 0 {
 			parts = append(parts, a.renderSuggestionsPopup())
 		}
@@ -1015,16 +958,16 @@ var slashCommands = []slashCmdMeta{
 	{name: "/thinking", desc: "alias for /effort", insertText: "/thinking ", primary: false},
 	{name: "/sessions", desc: "search & switch past sessions (alias: /resume)", insertText: "/sessions", primary: true},
 	{name: "/resume", desc: "alias for /sessions", insertText: "/resume", primary: false},
-	{name: "/settings", desc: "toggle tiles, auto-resume, defaults & sandbox lifecycle", insertText: "/settings", primary: true},
+	{name: "/settings", desc: "toggle tiles, auto-resume, defaults & sandbox network", insertText: "/settings", primary: true},
 	{name: "/stats", desc: "cumulative session, project, sandbox & global cost/tokens", insertText: "/stats", primary: true},
 	{name: "/git", desc: "stage, diff, commit, sync, branches & worktrees", insertText: "/git", primary: true},
-	{name: "/sbx", desc: "manage workspace microVM (status, warm, reset, stop, restart-daemon)", insertText: "/sbx ", primary: true},
-	{name: "/sandbox", desc: "alias for /sbx", insertText: "/sandbox ", primary: false},
+	{name: "/sandbox", desc: "inspect sandbox status or toggle offline/online network", insertText: "/sandbox ", primary: true},
+	{name: "/sbx", desc: "alias for /sandbox", insertText: "/sbx ", primary: false},
 	{name: "/copy", desc: "copy last agent turn output (/copy, /copy code, /copy all)", insertText: "/copy", primary: true},
 	{name: "/compact", desc: "compact now, or set auto-compact limit (e.g. /compact 70%)", insertText: "/compact", primary: true},
-	{name: "/new", desc: "start a fresh session (keeps sandbox)", insertText: "/new", primary: true},
+	{name: "/new", desc: "start a fresh session", insertText: "/new", primary: true},
 	{name: "/help", desc: "toggle right-side help guide", insertText: "/help", primary: true},
-	{name: "/quit", desc: "stop repo SBXs & exit ovalcode", insertText: "/quit", primary: true},
+	{name: "/quit", desc: "exit ovalcode cleanly", insertText: "/quit", primary: true},
 	{name: "/show-thinking", desc: "toggle right-side live Thinking tile", insertText: "/show-thinking ", primary: false},
 	{name: "/show-tools", desc: "toggle right-side live Tools tile", insertText: "/show-tools ", primary: false},
 	{name: "/default", desc: "save active model and/or effort as default", insertText: "/default ", primary: false},
@@ -1047,15 +990,6 @@ func (a *App) layout() {
 	}
 	headerH := 1
 	popupH := a.approvalBannerHeight()
-	if popupH == 0 {
-		popupH = a.exitPromptHeight()
-	}
-	if popupH == 0 {
-		popupH = a.sandboxRecoveryBannerHeight()
-	}
-	if popupH == 0 {
-		popupH = a.sbxRestartBannerHeight()
-	}
 	if popupH == 0 {
 		popupH = a.popupHeight()
 	}
@@ -1255,16 +1189,14 @@ func (a *App) computeSuggestions() []suggestion {
 		return out
 	}
 
-	// /sbx and /sandbox -> show identical subcommands.
-	for _, prefix := range []string{"/sbx", "/sandbox"} {
+	// /sandbox and /sbx -> show subcommands.
+	for _, prefix := range []string{"/sandbox", "/sbx"} {
 		if lower == prefix || strings.HasPrefix(lower, prefix+" ") {
 			argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, prefix))
 			subs := []struct{ name, desc string }{
-				{"status", "inspect running workspace microVM"},
-				{"warm", "temporarily warm dependency caches & restore deny-all"},
-				{"reset", "delete & recreate clean sandbox"},
-				{"stop", "stop microVM (keeps files & caches)"},
-				{"restart-daemon", "restart host sbx daemon (stops all local sandboxes)"},
+				{"status", "inspect active OS-native sandbox backend & network policy"},
+				{"net offline", "block outbound network (deny_all; recommended)"},
+				{"net online", "allow outbound network (allow_all) for package downloads"},
 			}
 			var out []suggestion
 			for _, s := range subs {
@@ -1433,11 +1365,15 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 			a.thinkingLevel = e.Thinking
 		}
 		a.agentName = e.AgentName
+		a.sandboxBackend = e.SandboxBackend
 		a.sandboxStatus = e.SandboxStatus
 		a.networkMode = e.NetworkMode
 		a.contextLimit = e.ContextLimit
 
 	case core.SandboxStatusEvent:
+		if e.Backend != "" {
+			a.sandboxBackend = e.Backend
+		}
 		if e.State != "" {
 			a.sandboxStatus = e.State
 		}
@@ -1513,6 +1449,7 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 		a.behind = e.Behind
 		a.isWorktree = e.IsWorktree
 		a.dirtyTree = e.DirtyTree
+		a.sandboxBackend = e.SandboxBackend
 		a.sandboxStatus = e.SandboxStatus
 		a.networkMode = e.NetworkMode
 		a.totalInput = e.Totals.InputTokens
@@ -1578,7 +1515,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 
 	switch cmd {
 	case "/quit", "/exit":
-		return a.requestExit()
+		return tea.Quit
 
 	case "/help":
 		if a.helpOpen && a.helpTab == 0 {
@@ -1837,15 +1774,64 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 	}
 }
 
+func (a *App) handleSandboxSlashCommand(_, arg string) tea.Cmd {
+	parts := strings.Fields(strings.ToLower(strings.TrimSpace(arg)))
+	sub := ""
+	subArg := ""
+	if len(parts) > 0 {
+		sub = parts[0]
+	}
+	if len(parts) > 1 {
+		subArg = parts[1]
+	}
+	switch sub {
+	case "", "status":
+		return func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			st, err := a.eng.SandboxStatus(ctx)
+			if err != nil {
+				return slashResultMsg{err: err}
+			}
+			extra := ""
+			if st.Message != "" {
+				extra = " — " + st.Message
+			}
+			return slashResultMsg{output: fmt.Sprintf("Sandbox: backend=%s, state=%s, network=%s (id=%s)%s",
+				st.Backend, st.State, st.NetworkMode, st.DisplayName, extra)}
+		}
+	case "net", "network":
+		var policy string
+		switch subArg {
+		case "offline", "off", "deny", "deny_all", "deny-all":
+			policy = config.NetworkPolicyDenyAll
+		case "online", "on", "allow", "allow_all", "allow-all":
+			policy = config.NetworkPolicyAllowAll
+		default:
+			a.appendLocalEntry(viewEntry{
+				kind: entryInfo,
+				text: fmt.Sprintf("Current sandbox network policy: %s\nUsage: /sandbox net <offline|online>", a.networkMode),
+			})
+			return nil
+		}
+		if err := a.eng.SetSandboxNetwork(policy); err != nil {
+			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
+			return nil
+		}
+		a.networkMode = policy
+		a.appendLocalEntry(viewEntry{kind: entryInfo, text: fmt.Sprintf("Sandbox network policy set to %s (saved to ~/.oval/settings.json).", policy)})
+		return nil
+	default:
+		a.appendLocalEntry(viewEntry{
+			kind: entryError,
+			text: "Usage: /sandbox [status | net offline | net online]",
+		})
+		return nil
+	}
+}
+
 func (a *App) renderHeader() string {
 	brand := a.theme.brand.Render("ovalcode")
-
-	var modeBadge string
-	if a.mode == sandbox.ModeClone {
-		modeBadge = a.theme.modeCloneBadge.Render("CLONE RO")
-	} else {
-		modeBadge = a.theme.modeDirectBadge.Render("DIRECT RW")
-	}
 
 	branchText := "no-git"
 	if a.branch != "" {
@@ -1866,13 +1852,23 @@ func (a *App) renderHeader() string {
 	}
 	branchPart := a.theme.metaMuted.Render("git:" + truncatePlain(branchText, 24))
 
-	sbxStyle := a.theme.statusRunning
-	dot := "●"
-	if a.sandboxStatus != "running" {
-		sbxStyle = a.theme.statusStopped
-		dot = "○"
+	var sbxPart string
+	switch {
+	case a.sandboxBackend == sandbox.BackendNone || a.sandboxStatus == "unsandboxed":
+		sbxPart = a.theme.warnBanner.Render("⚠ UNSANDBOXED")
+	case a.sandboxStatus == "running":
+		backendLbl := string(a.sandboxBackend)
+		if backendLbl == "" {
+			backendLbl = "sandbox"
+		}
+		netTag := "offline"
+		if a.networkMode == config.NetworkPolicyAllowAll {
+			netTag = "online"
+		}
+		sbxPart = a.theme.statusRunning.Render(fmt.Sprintf("● %s (%s)", backendLbl, netTag))
+	default:
+		sbxPart = a.theme.statusStopped.Render("○ " + a.sandboxStatus)
 	}
-	sbxPart := sbxStyle.Render(fmt.Sprintf("SBX:%s %s", dot, a.sandboxStatus))
 
 	modelDisplay := a.modelName
 	if modelDisplay == "" {
@@ -1887,7 +1883,7 @@ func (a *App) renderHeader() string {
 	effortPart := a.theme.effortPill.Render("effort:" + effortVal)
 
 	sep := a.theme.metaMuted.Render(" │ ")
-	parts := []string{brand, modeBadge, branchPart, sbxPart, modelPart + " " + effortPart}
+	parts := []string{brand, branchPart, sbxPart, modelPart + " " + effortPart}
 	line := strings.Join(parts, sep)
 	return a.theme.headerBar.Width(a.width).MaxWidth(a.width).MaxHeight(1).Render(line)
 }
@@ -2009,15 +2005,15 @@ func (a *App) refreshHelpContent() {
 			row("/model [name]", "Open multi-provider model picker or switch model (session-only)"),
 			row("/thinking [lvl] or /effort [lvl]", "Set thinking/effort level (auto, off, low, medium, high, max)"),
 			row("/sessions [query]  (or /resume)", "Search & switch between past sessions for this project"),
-			row("/settings", "Toggle Thinking/Tools tiles, auto-resume, defaults & sandbox lifecycle"),
+			row("/settings", "Toggle Thinking/Tools tiles, auto-resume, defaults & sandbox network"),
 			row("/git [changes|sync|branches|worktrees]", "Stage, diff, commit, fetch/pull/push, branches & worktrees"),
-			row("/sbx [status|reset|stop|restart-daemon]", "Manage microVM or restart host sbx daemon (alias: /sandbox)"),
+			row("/sandbox [status|net offline|net online]", "Inspect OS-native sandbox or toggle offline/online network (alias: /sbx)"),
 			row("/copy [code|all]", "Copy all assistant output since your last prompt (or last code block / transcript)"),
 			row("/stats", "Cumulative Session / Project / Sandbox / Global cost & tokens"),
 			row("/compact [N%|off]", "Compact now, or set auto-compact threshold checked at turn/tool boundaries (e.g. /compact 70%)"),
-			row("/new  (or /clear)", "Start a fresh session (keeps sandbox)"),
+			row("/new  (or /clear)", "Start a fresh session"),
 			row("/help", "Toggle this side guide"),
-			row("/quit", "Stop repo SBXs & exit ovalcode (shared repo SBXs prompt)"),
+			row("/quit", "Exit ovalcode cleanly"),
 		}, "\n")
 	case 1: // Keys
 		body = strings.Join([]string{
@@ -2032,7 +2028,7 @@ func (a *App) refreshHelpContent() {
 			row("Up / Down", "Input history, option picker, or focused tile scroll"),
 			row("Tab / Shift+Tab", "Switch Help tabs or fill option"),
 			row("Esc", "Close Help/Picker, exit tile scroll, or close popup"),
-			row("Ctrl+C", "Cancel turn/compaction; twice when idle runs repo exit cleanup"),
+			row("Ctrl+C", "Cancel turn/compaction; twice when idle exits ovalcode"),
 		}, "\n")
 	case 2: // Status
 		sessID, sessPath, msgCount := a.eng.SessionInfo()
@@ -2093,7 +2089,7 @@ func (a *App) refreshHelpContent() {
 		}
 		rows = append(rows,
 			kv("Workspace", a.workspace),
-			kv("Sandbox", fmt.Sprintf("%s (%s, %s)", a.mode, a.sandboxStatus, a.networkMode)),
+			kv("Sandbox", fmt.Sprintf("%s (%s, net=%s)", a.sandboxBackend, a.sandboxStatus, a.networkMode)),
 			kv("Tiles", fmt.Sprintf("thinking:%s  tools:%s", onOff(a.showThinkingTile), onOff(a.showToolsTile))),
 			kv("Session", fmt.Sprintf("%s (%d msgs)", sessID, msgCount)),
 			kv("File", sessPath),
@@ -3019,7 +3015,7 @@ func (a *App) scrollSideTile(target, action string) {
 const settingsBaseRowCount = 11
 
 func settingsTotalRows() int {
-	return settingsBaseRowCount + len(sandbox.BuiltinFeatures())
+	return settingsBaseRowCount
 }
 
 func (a *App) openSettings() {
@@ -3143,16 +3139,17 @@ func (a *App) applySettingRow(row, dir int, activate bool) tea.Cmd {
 		}
 		a.settingsMsg = fmt.Sprintf("✓ Default effort set to %s (saved)", nextLvl)
 
-	case 5: // Sandbox lifecycle (persist vs ephemeral)
-		next := config.LifecycleEphemeral
-		if cfg != nil && cfg.Settings.Sandbox.Lifecycle == config.LifecycleEphemeral {
-			next = config.LifecyclePersist
+	case 5: // Sandbox network policy (deny_all offline vs allow_all online)
+		next := config.NetworkPolicyAllowAll
+		if cfg != nil && cfg.Settings.Sandbox.Network.DefaultPolicy == config.NetworkPolicyAllowAll {
+			next = config.NetworkPolicyDenyAll
 		}
-		if err := a.eng.SetSandboxLifecycle(next); err != nil {
+		if err := a.eng.SetSandboxNetwork(next); err != nil {
 			a.settingsMsg = "✖ " + err.Error()
 			return nil
 		}
-		a.settingsMsg = fmt.Sprintf("✓ Sandbox lifecycle set to %s (saved)", next)
+		a.networkMode = next
+		a.settingsMsg = fmt.Sprintf("✓ Sandbox network set to %s (applied & saved)", next)
 
 	case 6: // Save active model as default
 		if _, err := a.eng.SaveDefaultModel(); err != nil {
@@ -3220,35 +3217,6 @@ func (a *App) applySettingRow(row, dir int, activate bool) tea.Cmd {
 			return nil
 		}
 		a.settingsMsg = fmt.Sprintf("✓ Theme set to %s (saved)", next.Name)
-
-	default:
-		features := sandbox.BuiltinFeatures()
-		featIdx := row - settingsBaseRowCount
-		if featIdx < 0 || featIdx >= len(features) {
-			return nil
-		}
-		feat := features[featIdx]
-		var current []string
-		if cfg != nil {
-			current = cfg.Settings.Sandbox.Features
-		}
-		enabled := slices.Contains(current, feat.Name)
-		updated := make([]string, 0, len(current)+1)
-		for _, f := range current {
-			if f != feat.Name {
-				updated = append(updated, f)
-			}
-		}
-		action := "disabled"
-		if !enabled {
-			updated = append(updated, feat.Name)
-			action = "enabled"
-		}
-		if err := a.eng.SetSandboxFeatures(updated); err != nil {
-			a.settingsMsg = "✖ " + err.Error()
-			return nil
-		}
-		a.settingsMsg = fmt.Sprintf("✓ Kit feature %s %s (saved; run /sandbox reset to recreate VM)", feat.DisplayName, action)
 	}
 	return nil
 }
@@ -3445,7 +3413,7 @@ func (a *App) renderSettingsPanel(width, height int) string {
 
 	autoResume := false
 	autoCompactPct := 0
-	lifecycle := config.LifecyclePersist
+	netPolicy := config.NetworkPolicyDenyAll
 	isDefaultModel := false
 	hasRepoPrompt := false
 	hasAgentsMD := false
@@ -3454,8 +3422,8 @@ func (a *App) renderSettingsPanel(width, height int) string {
 		autoCompactPct = cfg.Settings.Sessions.AutoCompactPercent
 		hasRepoPrompt = cfg.HasRepoSystemPrompt()
 		hasAgentsMD = cfg.HasAgentsMD()
-		if cfg.Settings.Sandbox.Lifecycle != "" {
-			lifecycle = cfg.Settings.Sandbox.Lifecycle
+		if cfg.Settings.Sandbox.Network.DefaultPolicy != "" {
+			netPolicy = cfg.Settings.Sandbox.Network.DefaultPolicy
 		}
 		if prof, ok := cfg.Model(cfg.Settings.DefaultModel); ok {
 			isDefaultModel = cfg.Settings.DefaultModel == a.modelProfile && prof.Model == a.modelName
@@ -3521,9 +3489,9 @@ func (a *App) renderSettingsPanel(width, height int) string {
 			desc:  "Thinking/effort level saved on active profile (←/→ or Space)",
 		},
 		{
-			label: "Sandbox lifecycle",
-			value: badgeVal(lifecycle),
-			desc:  "persist keeps VM packages/caches; ephemeral deletes VM on exit",
+			label: "Sandbox network",
+			value: badgeVal(netPolicy),
+			desc:  "deny_all blocks outbound/LAN (offline); allow_all permits package installs",
 		},
 		{
 			label: "Default model",
@@ -3550,18 +3518,6 @@ func (a *App) renderSettingsPanel(width, height int) string {
 			value: badgeVal(a.themeName),
 			desc:  "Live UI/Markdown/diagram theme (←/→ or ~/.oval/themes/*.json)",
 		},
-	}
-
-	var enabledFeatures []string
-	if cfg != nil {
-		enabledFeatures = cfg.Settings.Sandbox.Features
-	}
-	for _, feat := range sandbox.BuiltinFeatures() {
-		rows = append(rows, settingRow{
-			label: "Kit: " + feat.DisplayName,
-			value: badgeBool(slices.Contains(enabledFeatures, feat.Name)),
-			desc:  feat.Description + " (requires /sandbox reset)",
-		})
 	}
 
 	// Window visible rows so small terminals never clip selected rows or the status footer.

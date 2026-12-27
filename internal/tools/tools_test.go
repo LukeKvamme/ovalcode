@@ -232,14 +232,6 @@ func TestBuiltinGitToolsAndApprovalFlags(t *testing.T) {
 		t.Fatalf("git_branch_merge MUST implement PerCallApprovalTool with AlwaysPrompt()==true")
 	}
 
-	// Clone Mode guard rejects host branch mutations cleanly.
-	cloneEnv := env
-	cloneEnv.SandboxMode = sandbox.ModeClone
-	res, _ = reg.Execute(ctx, cloneEnv, "git_branch_create", json.RawMessage(`{"name":"feat/clone-blocked"}`))
-	if !res.IsError || !strings.Contains(res.Content, "Direct Mode") {
-		t.Fatalf("expected Clone Mode guard error, got: %+v", res)
-	}
-
 	// Create and switch to feat/llm-branch in Direct Mode.
 	res, _ = reg.Execute(ctx, env, "git_branch_create", json.RawMessage(`{"name":"feat/llm-branch","switch":true}`))
 	if res.IsError || !strings.Contains(res.Content, "feat/llm-branch") {
@@ -299,21 +291,6 @@ func TestOvalDocsToolAndDocDriftGuard(t *testing.T) {
 	}
 	if err := RegisterBuiltinDocsTool(reg); err != nil {
 		t.Fatal(err)
-	}
-	if err := RegisterBuiltinWarmTool(reg); err != nil {
-		t.Fatal(err)
-	}
-
-	// Verify sandbox_warm enforces PerCallApprovalTool (never auto-approvable).
-	wt, ok := reg.Get("sandbox_warm")
-	if !ok || wt.Target() != TargetSandbox || wt.ReadOnly() {
-		t.Fatalf("expected sandbox_warm registered as non-readonly TargetSandbox tool")
-	}
-	if aa, ok := wt.(ApprovalAwareTool); !ok || !aa.NeedsApproval() {
-		t.Fatalf("expected sandbox_warm NeedsApproval()==true")
-	}
-	if pc, ok := wt.(PerCallApprovalTool); !ok || !pc.AlwaysPrompt() {
-		t.Fatalf("expected sandbox_warm AlwaysPrompt()==true")
 	}
 
 	// Verify oval_docs metadata: read-only, no approval needed.

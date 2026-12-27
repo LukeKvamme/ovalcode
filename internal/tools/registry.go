@@ -188,7 +188,7 @@ func (r *Registry) Execute(ctx context.Context, env ExecEnv, name string, rawArg
 	target := normalizedTarget(t.Target())
 	if target == TargetSandbox && env.Sandbox == nil {
 		return Result{
-			Content: "error: sandbox is unavailable (running in chat-only mode; run /sandbox reset or `oval doctor` to restore workspace file and shell tools)",
+			Content: "error: sandbox is unavailable (running in chat-only mode; run `oval doctor` or launch with `--no-sandbox` to restore workspace file and shell tools)",
 			IsError: true,
 		}, target
 	}

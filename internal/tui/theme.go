@@ -501,8 +501,6 @@ func compileTheme(spec ThemeSpec) theme {
 		// Chrome
 		headerBar:       ov("header", applyColorFG(applyColorBG(lipgloss.NewStyle(), tok("bg_bar")), tok("fg_primary")).Padding(0, 1)),
 		brand:           ov("brand", fg("accent").Bold(true)),
-		modeDirectBadge: ov("badge.direct", applyColorFG(applyColorBG(lipgloss.NewStyle(), tok("yellow_bg")), tok("yellow")).Bold(true).Padding(0, 1)),
-		modeCloneBadge:  ov("badge.clone", applyColorFG(applyColorBG(lipgloss.NewStyle(), tok("green_bg")), tok("green")).Bold(true).Padding(0, 1)),
 		metaMuted:       ov("muted", fg("fg_muted")),
 		statusRunning:   ov("status.running", fg("green")),
 		statusStopped:   ov("status.stopped", fg("red")),

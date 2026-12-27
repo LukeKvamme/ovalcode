@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/LukeKvamme/ovalcode/internal/git"
-	"github.com/LukeKvamme/ovalcode/internal/sandbox"
 )
 
 // RegisterBuiltinGitTools registers ovalcode's 12 constrained host-mediated Git tools.
@@ -343,12 +342,6 @@ func (gitPushTool) Execute(ctx context.Context, env ExecEnv, rawArgs json.RawMes
 func checkHostBranchWriteAllowed(env ExecEnv, toolName string) *Result {
 	if strings.TrimSpace(env.WorkspaceDir) == "" {
 		return &Result{Content: toolName + ": workspace directory not configured", IsError: true}
-	}
-	if env.SandboxMode == sandbox.ModeClone {
-		return &Result{
-			Content: fmt.Sprintf("%s is only available in Direct Mode workspaces (in Clone Mode, host branch mutations are handled via the review/merge workflow)", toolName),
-			IsError: true,
-		}
 	}
 	return nil
 }

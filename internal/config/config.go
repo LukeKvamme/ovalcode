@@ -29,16 +29,16 @@ const (
 	ApprovalTiered = "tiered"
 	ApprovalStrict = "strict"
 
-	SandboxModeDirect = "direct"
-	SandboxModeClone  = "clone"
+	SandboxBackendAuto     = "auto"
+	SandboxBackendBwrap    = "bwrap"
+	SandboxBackendSeatbelt = "seatbelt"
+	SandboxBackendNone     = "none"
 
-	LifecyclePersist   = "persist"
-	LifecycleEphemeral = "ephemeral"
+	SandboxModeDirect = "direct"
 
 	NetworkPolicyDenyAll  = "deny_all"
 	NetworkPolicyAllowAll = "allow_all"
 
-	DefaultKit             = "sbx/shell"
 	DefaultAgentName       = "default"
 	DefaultMaxOutputBytes  = 32 * 1024
 	DefaultCmdTimeoutSec   = 120
@@ -56,7 +56,7 @@ const (
 	AgentsMDFileName     = "AGENTS.md"
 )
 
-const DefaultSystemPrompt = `You are ovalcode, a pragmatic software engineering assistant operating inside an isolated Docker Sandbox microVM.
+const DefaultSystemPrompt = `You are ovalcode, a pragmatic software engineering assistant operating inside an isolated workspace sandbox.
 
 Guidelines:
 - Inspect files before editing them. Prefer edit_file for targeted changes and write_file for new files.
@@ -291,22 +291,17 @@ type TimeoutsConfig struct {
 	StreamIdleSeconds int `json:"stream_idle_seconds,omitempty"`
 }
 
-// SandboxConfig configures Docker Sandbox execution.
+// SandboxConfig configures OS-native sandbox execution (bwrap on Linux/WSL2, Seatbelt on macOS, or opt-in none).
 type SandboxConfig struct {
-	Mode       string        `json:"mode,omitempty"`
-	Lifecycle  string        `json:"lifecycle,omitempty"`
-	Kit        string        `json:"kit,omitempty"`
-	Features   []string      `json:"features,omitempty"`
-	SocketPath string        `json:"socket_path,omitempty"`
-	CPUs       int           `json:"cpus,omitempty"`
-	MemoryMiB  int           `json:"memory_mib,omitempty"`
-	Network    NetworkConfig `json:"network,omitzero"`
+	Backend string        `json:"backend,omitempty"`
+	Mode    string        `json:"mode,omitempty"`
+	ROPaths []string      `json:"ro_paths,omitempty"`
+	Network NetworkConfig `json:"network,omitzero"`
 }
 
-// NetworkConfig defines sandbox egress policy.
+// NetworkConfig defines sandbox outbound network policy.
 type NetworkConfig struct {
-	DefaultPolicy string   `json:"default_policy,omitempty"`
-	AllowHosts    []string `json:"allow_hosts,omitempty"`
+	DefaultPolicy string `json:"default_policy,omitempty"`
 }
 
 // ToolsConfig defines tool execution boundaries and limits.
@@ -590,15 +585,15 @@ func (r *Resolved) Validate() error {
 	if _, ok := approvalRank(r.Settings.ApprovalPolicy); !ok {
 		return fmt.Errorf("invalid approval_policy %q (expected auto, tiered, or strict)", r.Settings.ApprovalPolicy)
 	}
-	switch r.Settings.Sandbox.Mode {
-	case SandboxModeDirect, SandboxModeClone:
+	switch r.Settings.Sandbox.Backend {
+	case SandboxBackendAuto, SandboxBackendBwrap, SandboxBackendSeatbelt, SandboxBackendNone:
 	default:
-		return fmt.Errorf("invalid sandbox.mode %q (expected direct or clone)", r.Settings.Sandbox.Mode)
+		return fmt.Errorf("invalid sandbox.backend %q (expected auto, bwrap, seatbelt, or none)", r.Settings.Sandbox.Backend)
 	}
-	switch r.Settings.Sandbox.Lifecycle {
-	case LifecyclePersist, LifecycleEphemeral:
+	switch r.Settings.Sandbox.Mode {
+	case SandboxModeDirect:
 	default:
-		return fmt.Errorf("invalid sandbox.lifecycle %q (expected persist or ephemeral)", r.Settings.Sandbox.Lifecycle)
+		return fmt.Errorf("invalid sandbox.mode %q (expected direct)", r.Settings.Sandbox.Mode)
 	}
 	switch r.Settings.Sandbox.Network.DefaultPolicy {
 	case NetworkPolicyDenyAll, NetworkPolicyAllowAll:
@@ -884,9 +879,8 @@ func defaultSettings() Settings {
 		ApprovalPolicy: ApprovalAuto,
 		Models:         map[string]ModelProfile{},
 		Sandbox: SandboxConfig{
-			Mode:      SandboxModeDirect,
-			Lifecycle: LifecyclePersist,
-			Kit:       DefaultKit,
+			Backend: SandboxBackendAuto,
+			Mode:    SandboxModeDirect,
 			Network: NetworkConfig{
 				DefaultPolicy: NetworkPolicyDenyAll,
 			},
@@ -977,45 +971,30 @@ func mergeGlobalSettings(dst *Settings, src Settings) {
 		}
 		maps.Copy(dst.Models, src.Models)
 	}
+	if src.Sandbox.Backend != "" {
+		dst.Sandbox.Backend = strings.ToLower(strings.TrimSpace(src.Sandbox.Backend))
+	}
 	if src.Sandbox.Mode != "" {
-		dst.Sandbox.Mode = src.Sandbox.Mode
+		dst.Sandbox.Mode = strings.ToLower(strings.TrimSpace(src.Sandbox.Mode))
 	}
-	if src.Sandbox.Lifecycle != "" {
-		dst.Sandbox.Lifecycle = src.Sandbox.Lifecycle
-	}
-	if src.Sandbox.Kit != "" {
-		dst.Sandbox.Kit = src.Sandbox.Kit
-	}
-	if len(src.Sandbox.Features) > 0 {
-		seen := make(map[string]struct{}, len(src.Sandbox.Features))
-		out := make([]string, 0, len(src.Sandbox.Features))
-		for _, f := range src.Sandbox.Features {
-			f = strings.ToLower(strings.TrimSpace(f))
-			if f == "" {
+	if len(src.Sandbox.ROPaths) > 0 {
+		seen := make(map[string]struct{}, len(src.Sandbox.ROPaths))
+		out := make([]string, 0, len(src.Sandbox.ROPaths))
+		for _, p := range src.Sandbox.ROPaths {
+			p = strings.TrimSpace(p)
+			if p == "" {
 				continue
 			}
-			if _, ok := seen[f]; ok {
+			if _, ok := seen[p]; ok {
 				continue
 			}
-			seen[f] = struct{}{}
-			out = append(out, f)
+			seen[p] = struct{}{}
+			out = append(out, p)
 		}
-		dst.Sandbox.Features = out
-	}
-	if src.Sandbox.SocketPath != "" {
-		dst.Sandbox.SocketPath = src.Sandbox.SocketPath
-	}
-	if src.Sandbox.CPUs > 0 {
-		dst.Sandbox.CPUs = src.Sandbox.CPUs
-	}
-	if src.Sandbox.MemoryMiB > 0 {
-		dst.Sandbox.MemoryMiB = src.Sandbox.MemoryMiB
+		dst.Sandbox.ROPaths = out
 	}
 	if src.Sandbox.Network.DefaultPolicy != "" {
-		dst.Sandbox.Network.DefaultPolicy = src.Sandbox.Network.DefaultPolicy
-	}
-	if len(src.Sandbox.Network.AllowHosts) > 0 {
-		dst.Sandbox.Network.AllowHosts = slices.Clone(src.Sandbox.Network.AllowHosts)
+		dst.Sandbox.Network.DefaultPolicy = strings.ToLower(strings.TrimSpace(src.Sandbox.Network.DefaultPolicy))
 	}
 	if len(src.Tools.HostAllowlist) > 0 {
 		dst.Tools.HostAllowlist = slices.Clone(src.Tools.HostAllowlist)
@@ -1052,16 +1031,13 @@ func mergeRepoSettings(dst *Settings, repo Settings) (warnings []string) {
 	if len(repo.Models) > 0 {
 		warnings = append(warnings, "ignored repo .oval/settings.json \"models\" (security: model endpoints/credentials must be defined in global ~/.oval/settings.json)")
 	}
-	if repo.Sandbox.SocketPath != "" {
-		warnings = append(warnings, "ignored repo .oval/settings.json \"sandbox.socket_path\" (security: daemon socket is global-only)")
+	if repo.Sandbox.Backend != "" {
+		warnings = append(warnings, "ignored repo .oval/settings.json \"sandbox.backend\" (security: sandbox backend must be configured in global ~/.oval/settings.json)")
 	}
-	if repo.Sandbox.Kit != "" {
-		warnings = append(warnings, "ignored repo .oval/settings.json \"sandbox.kit\" (security: kit selection and any associated build must be explicitly configured in global ~/.oval/settings.json)")
+	if len(repo.Sandbox.ROPaths) > 0 {
+		warnings = append(warnings, "ignored repo .oval/settings.json \"sandbox.ro_paths\" (security: extra host read-only mounts must be configured in global ~/.oval/settings.json)")
 	}
-	if len(repo.Sandbox.Features) > 0 {
-		warnings = append(warnings, "ignored repo .oval/settings.json \"sandbox.features\" (security: opt-in kit features and any associated build must be explicitly configured in global ~/.oval/settings.json)")
-	}
-	if repo.Sandbox.Network.DefaultPolicy != "" || len(repo.Sandbox.Network.AllowHosts) > 0 {
+	if repo.Sandbox.Network.DefaultPolicy != "" {
 		warnings = append(warnings, "ignored repo .oval/settings.json \"sandbox.network\" (security: network egress policy is global-only)")
 	}
 	if len(repo.Tools.HostAllowlist) > 0 {
@@ -1097,24 +1073,6 @@ func mergeRepoSettings(dst *Settings, repo Settings) (warnings []string) {
 	}
 	if repo.Sandbox.Mode != "" {
 		dst.Sandbox.Mode = repo.Sandbox.Mode
-	}
-	if repo.Sandbox.Lifecycle != "" {
-		dst.Sandbox.Lifecycle = repo.Sandbox.Lifecycle
-	}
-	// Resource requests are bounded by global caps when global caps are set.
-	if repo.Sandbox.CPUs > 0 {
-		if dst.Sandbox.CPUs > 0 && repo.Sandbox.CPUs > dst.Sandbox.CPUs {
-			warnings = append(warnings, fmt.Sprintf("clamped repo sandbox.cpus (%d) to global limit (%d)", repo.Sandbox.CPUs, dst.Sandbox.CPUs))
-		} else {
-			dst.Sandbox.CPUs = repo.Sandbox.CPUs
-		}
-	}
-	if repo.Sandbox.MemoryMiB > 0 {
-		if dst.Sandbox.MemoryMiB > 0 && repo.Sandbox.MemoryMiB > dst.Sandbox.MemoryMiB {
-			warnings = append(warnings, fmt.Sprintf("clamped repo sandbox.memory_mib (%d) to global limit (%d)", repo.Sandbox.MemoryMiB, dst.Sandbox.MemoryMiB))
-		} else {
-			dst.Sandbox.MemoryMiB = repo.Sandbox.MemoryMiB
-		}
 	}
 	if repo.Tools.MaxOutputBytes > 0 && (dst.Tools.MaxOutputBytes == 0 || repo.Tools.MaxOutputBytes < dst.Tools.MaxOutputBytes) {
 		dst.Tools.MaxOutputBytes = repo.Tools.MaxOutputBytes

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -64,9 +63,8 @@ func run(args []string) error {
 		workspace    string
 		modelName    string
 		agentName    string
-		modeStr      string
-		ephemeral    bool
-		resetSandbox bool
+		noSandbox    bool
+		sandboxNet   bool
 		continueLast bool
 		forceNew     bool
 		resumeID     string
@@ -79,9 +77,8 @@ func run(args []string) error {
 	fs.StringVar(&modelName, "m", "", "Shorthand for --model")
 	fs.StringVar(&agentName, "agent", "", "Override active agent persona")
 	fs.StringVar(&agentName, "a", "", "Shorthand for --agent")
-	fs.StringVar(&modeStr, "mode", "", "Sandbox workspace mode: direct (MVP) or clone (Phase 2)")
-	fs.BoolVar(&ephemeral, "ephemeral", false, "Delete sandbox on exit instead of stopping/persisting it")
-	fs.BoolVar(&resetSandbox, "reset-sandbox", false, "Delete and recreate workspace sandbox on startup")
+	fs.BoolVar(&noSandbox, "no-sandbox", false, "Disable OS-native sandbox and run file/shell tools directly on host")
+	fs.BoolVar(&sandboxNet, "sandbox-net", false, "Allow outbound network inside the sandbox for this session (allow_all)")
 	fs.BoolVar(&continueLast, "continue", false, "Resume most recent JSONL session in this workspace")
 	fs.BoolVar(&continueLast, "c", false, "Shorthand for --continue")
 	fs.BoolVar(&forceNew, "new", false, "Start a fresh session (overrides sessions.auto_resume)")
@@ -124,13 +121,18 @@ func run(args []string) error {
 		return err
 	}
 
-	var sbxProvider sandbox.Provider
-	if sdkProv, err := sandbox.NewSDKProvider(cfg.Settings.Sandbox.SocketPath); err != nil {
-		sbxProvider = sandbox.NewUnavailableProvider(err)
-	} else {
-		sdkProv.SetStateDir(filepath.Join(cfg.GlobalDir, "sandboxes"))
-		sdkProv.SetApprovedKitRoot(filepath.Join(cfg.GlobalDir, "kits"))
-		sbxProvider = sdkProv
+	backend := sandbox.Backend(cfg.Settings.Sandbox.Backend)
+	if noSandbox {
+		backend = sandbox.BackendNone
+	}
+	sbxProvider, err := sandbox.NewProvider(backend)
+	if err != nil {
+		sbxProvider = sandbox.NewUnavailableProvider(backend, err)
+	}
+
+	netOverride := ""
+	if sandboxNet {
+		netOverride = config.NetworkPolicyAllowAll
 	}
 
 	var resumePath string
@@ -161,15 +163,13 @@ func run(args []string) error {
 		ResumeSessionPath: resumePath,
 		ModelOverride:     modelName,
 		AgentOverride:     agentName,
-		ModeOverride:      sandbox.Mode(strings.TrimSpace(modeStr)),
-		EphemeralSandbox:  ephemeral,
-		ResetSandbox:      resetSandbox,
+		NetworkOverride:   netOverride,
 	})
 	if err != nil {
 		return err
 	}
 
-	startCtx, cancelStart := context.WithTimeout(ctx, 2*time.Minute)
+	startCtx, cancelStart := context.WithTimeout(ctx, 15*time.Second)
 	if err := engine.Start(startCtx); err != nil {
 		cancelStart()
 		reportStartupFailure(ctx, sbxProvider, err)
@@ -178,7 +178,7 @@ func run(args []string) error {
 	cancelStart()
 
 	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := engine.Shutdown(shutdownCtx); err != nil {
 			fmt.Fprintf(os.Stderr, "oval: shutdown warning: %v\n", err)
@@ -191,7 +191,7 @@ func run(args []string) error {
 func runSetup(args []string) error {
 	fs := flag.NewFlagSet("oval setup", flag.ContinueOnError)
 	var sandboxOnly bool
-	fs.BoolVar(&sandboxOnly, "sandbox", false, "Jump straight to SBX / KVM system checks and guided installation")
+	fs.BoolVar(&sandboxOnly, "sandbox", false, "Jump straight to OS-native sandbox checks and guided installation")
 	fs.BoolVar(&sandboxOnly, "s", false, "Shorthand for --sandbox")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -222,23 +222,21 @@ func runSetup(args []string) error {
 	if src := res.Profile.APIKeySource(); src != "" {
 		fmt.Printf("  API key:       %s\n", src)
 	}
-	fmt.Printf("  Sandbox:       mode=%s, lifecycle=%s, network=%s, kit=%s\n",
-		res.Sandbox.Mode, res.Sandbox.Lifecycle, res.Sandbox.Network.DefaultPolicy, res.Sandbox.Kit)
+	fmt.Printf("  Sandbox:       backend=%s, network=%s\n", res.Sandbox.Backend, res.Sandbox.Network.DefaultPolicy)
+	if len(res.Sandbox.ROPaths) > 0 {
+		fmt.Printf("  Extra RO dirs: %s\n", strings.Join(res.Sandbox.ROPaths, ", "))
+	}
 
 	if envName := res.Profile.ConfiguredEnvVar(); envName != "" && res.Profile.ResolveAPIKey() == "" {
 		fmt.Printf("\n! Export your API key before launching (or re-run `oval setup` to save a key in ~/.oval/settings.json):\n  export %s=<your-key>\n", envName)
 	}
 
-	if res.HostEnv.KVMRequired && res.HostEnv.KVMGroupConfigured && !res.HostEnv.KVMAvailable && !res.HostEnv.DaemonHasKVM {
-		fmt.Printf("\n! Your user is in the kvm group — open a new WSL terminal and run `sbx daemon restart` (or `sudo -u \"$USER\" sbx daemon restart`).\n")
-	}
-
 	if res.PreflightErr != nil && res.PreflightReport != nil && len(res.PreflightReport.Remediation) > 0 {
-		fmt.Printf("\nDocker Sandboxes (sbx) is not ready yet. Re-run `oval setup --sandbox` anytime or run:\n")
+		fmt.Printf("\nOS-native sandbox is not ready yet. Re-run `oval setup --sandbox` anytime or run:\n")
 		for _, step := range res.PreflightReport.Remediation {
 			fmt.Printf("  %s\n", step)
 		}
-		fmt.Printf("\nThen verify with `oval doctor` and launch with `oval` (or `ov`).\n")
+		fmt.Printf("\nThen verify with `oval doctor` and launch with `oval` (or `ov`, or `oval --no-sandbox`).\n")
 	} else {
 		fmt.Printf("\nReady! Launch anytime with `oval` (or `ov`).\n")
 	}
@@ -599,8 +597,8 @@ func runDoctor(args []string) error {
 	verInfo := version.Current()
 	fmt.Printf("ovalcode doctor (%s)\n\n", cfg.WorkspaceDir)
 	fmt.Printf("✓ ovalcode:    %s\n", strings.TrimPrefix(version.OneLine(), "ovalcode "))
-	fmt.Printf("✓ Config:      %s (mode=%s, lifecycle=%s, auto_resume=%v, auto_compact=%s, host_allowlist=%v)\n",
-		cfg.GlobalDir, cfg.Settings.Sandbox.Mode, cfg.Settings.Sandbox.Lifecycle, cfg.Settings.Sessions.AutoResume, config.FormatAutoCompactPercent(cfg.Settings.Sessions.AutoCompactPercent), cfg.Settings.Tools.HostAllowlist)
+	fmt.Printf("✓ Config:      %s (backend=%s, network=%s, auto_resume=%v, auto_compact=%s, host_allowlist=%v)\n",
+		cfg.GlobalDir, cfg.Settings.Sandbox.Backend, cfg.Settings.Sandbox.Network.DefaultPolicy, cfg.Settings.Sessions.AutoResume, config.FormatAutoCompactPercent(cfg.Settings.Sessions.AutoCompactPercent), cfg.Settings.Tools.HostAllowlist)
 	fmt.Printf("✓ Prompt:      %s\n", cfg.PromptSummary(cfg.Settings.DefaultAgent))
 	if docs, derr := selfdocs.List(globalDir); derr == nil && len(docs) > 0 {
 		fmt.Printf("✓ Docs:        %s (%d files synced)\n", selfdocs.Dir(globalDir), len(docs))
@@ -616,7 +614,6 @@ func runDoctor(args []string) error {
 	// Check host Git binary and minimum version (>= 2.38.0 for merge-tree --write-tree).
 	toolCtx, toolCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	gitTool := version.DetectTool(toolCtx, "git", []string{"--version"}, version.TestedMinGit)
-	sbxTool := version.DetectTool(toolCtx, "sbx", []string{"--version"}, version.TestedMinSBX)
 	toolCancel()
 	switch {
 	case gitTool.Error != "":
@@ -629,49 +626,18 @@ func runDoctor(args []string) error {
 		fmt.Printf("✓ Git:         %s\n", gitTool.Path)
 	}
 
-	// Check host virtualization + sbx CLI.
-	env := sandbox.InspectHostEnv()
-	if env.KVMRequired {
-		switch {
-		case env.KVMAvailable:
-			fmt.Printf("✓ KVM:         /dev/kvm accessible\n")
-		case env.KVMGroupConfigured && env.DaemonRunning && env.DaemonHasKVM:
-			fmt.Printf("✓ KVM:         sandboxd has kvm group (open a new shell to refresh this shell's groups)\n")
-		case env.KVMGroupConfigured:
-			fmt.Printf("! KVM:         in kvm group — open a new WSL terminal and run `sbx daemon restart`\n")
-		default:
-			fmt.Printf("✗ KVM:         /dev/kvm not accessible (%s)\n", env.KVMAccessErr)
-		}
-	}
-	if env.SBXInstalled {
-		switch {
-		case sbxTool.Version != "" && !sbxTool.MeetsMin:
-			fmt.Printf("! sbx CLI:     %s (v%s — older than tested min v%s; upgrade recommended)\n", env.SBXPath, sbxTool.Version, version.TestedMinSBX)
-		case sbxTool.Version != "":
-			fmt.Printf("✓ sbx CLI:     %s (v%s)\n", env.SBXPath, sbxTool.Version)
-		default:
-			fmt.Printf("✓ sbx CLI:     %s\n", env.SBXPath)
-		}
-		if env.PolicyInitialized {
-			fmt.Printf("✓ SBX policy:  local policy initialized\n")
-		} else {
-			fmt.Printf("✗ SBX policy:  not initialized (run `sbx policy init deny-all`)\n")
-		}
-	} else {
-		fmt.Printf("✗ sbx CLI:     not found on PATH\n")
-	}
-
-	// Check Docker Sandboxes daemon API.
-	sbxProvider, err := sandbox.NewSDKProvider(cfg.Settings.Sandbox.SocketPath)
+	// Check OS-native sandbox backend (bwrap on Linux/WSL2, Seatbelt on macOS, or opt-in none).
+	backend := sandbox.Backend(cfg.Settings.Sandbox.Backend)
+	sbxProvider, err := sandbox.NewProvider(backend)
 	if err != nil {
-		fmt.Printf("✗ SBX client:  %v\n", err)
+		fmt.Printf("✗ Sandbox:     %v\n", err)
 		return errAlreadyReported
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	report, err := sbxProvider.Preflight(ctx)
 	if err != nil {
-		fmt.Printf("✗ SBX daemon:  not ready (%v)\n", err)
+		fmt.Printf("✗ Sandbox:     %s not ready (%v)\n", sbxProvider.Backend(), err)
 		if report != nil && len(report.Remediation) > 0 {
 			fmt.Printf("\nNext steps:\n")
 			for _, step := range report.Remediation {
@@ -680,12 +646,15 @@ func runDoctor(args []string) error {
 		}
 		return errAlreadyReported
 	}
-
-	sdkPart := ""
-	if sdkVer := version.SandboxSDKVersion(); sdkVer != "" {
-		sdkPart = "sdk=" + sdkVer + ", "
+	if sbxProvider.Backend() == sandbox.BackendNone {
+		fmt.Printf("! Sandbox:     UNSANDBOXED (backend=none; commands execute directly on host)\n")
+	} else {
+		toolNote := ""
+		if report != nil && report.ToolPath != "" {
+			toolNote = " (" + report.ToolPath + ")"
+		}
+		fmt.Printf("✓ Sandbox:     %s ready%s (network=%s)\n", sbxProvider.Backend(), toolNote, cfg.Settings.Sandbox.Network.DefaultPolicy)
 	}
-	fmt.Printf("✓ SBX daemon:  ready (%shost_path=%v, policies=%v)\n", sdkPart, report.SupportsHostPath, report.SupportsPolicies)
 
 	if verbose && len(verInfo.DirectDeps) > 0 {
 		fmt.Printf("\nCompiled-in Go modules:\n")
@@ -726,18 +695,7 @@ func checkLLMProfile(name string, prof config.ModelProfile) {
 }
 
 func reportStartupFailure(ctx context.Context, prov sandbox.Provider, startErr error) {
-	if errors.Is(startErr, sandbox.ErrProvisioningMismatch) {
-		fmt.Fprintf(os.Stderr, "oval: %v\n", startErr)
-		return
-	}
-	if errors.Is(startErr, sandbox.ErrHybridCreateNotApproved) {
-		fmt.Fprintf(os.Stderr, "oval: %v\n  Run `oval --reset-sandbox` to explicitly build and create the workspace sandbox with your configured ~/.oval/settings.json sandbox.features.\n", startErr)
-		return
-	}
-	fmt.Fprintf(os.Stderr, "oval: failed to start workspace sandbox\n  %v\n", startErr)
-	if writeStartTimeoutRecovery(os.Stderr, startErr) {
-		return
-	}
+	fmt.Fprintf(os.Stderr, "oval: failed to start workspace session\n  %v\n", startErr)
 	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if report, err := prov.Preflight(checkCtx); err != nil && report != nil && len(report.Remediation) > 0 {
@@ -748,45 +706,28 @@ func reportStartupFailure(ctx context.Context, prov sandbox.Provider, startErr e
 	}
 }
 
-func writeStartTimeoutRecovery(w io.Writer, startErr error) bool {
-	var timeout *sandbox.StartTimeoutError
-	if !errors.As(startErr, &timeout) {
-		return false
-	}
-	fmt.Fprintf(w, "\nSandbox start recovery for %s:\n", timeout.SandboxName)
-	if timeout.DaemonHint != "" {
-		fmt.Fprintf(w, "  %s\n", timeout.DaemonHint)
-	}
-	fmt.Fprintln(w, "Next steps:")
-	fmt.Fprintln(w, "  1. Retry `oval`; the daemon may still finish the original start.")
-	fmt.Fprintln(w, "  2. Run `sbx daemon restart` (stops ALL local sandboxes), then retry `oval`.")
-	fmt.Fprintln(w, "  3. Run `oval --reset-sandbox` to recreate only this workspace sandbox; host files are not deleted.")
-	return true
-}
-
 func printUsage() {
-	fmt.Print(`ovalcode — personal AI agent harness with Docker Sandboxes (SBX)
+	fmt.Print(`ovalcode — personal AI coding agent harness with OS-native sandboxing
 (CLI shorthands: oval, ov)
 
 Usage:
-  oval [flags] [workspace]       Launch TUI in current directory (auto-initializes ~/.oval/)
-  oval setup [--sandbox]         Interactive setup wizard (LLM, models, sandbox, guided SBX/KVM install)
-  oval doctor [--verbose]        Check versions, config, LLM endpoint, git, KVM, sbx CLI, and daemon
-  oval version [--verbose|--json] Show ovalcode version, compiled Go modules, and host tool versions
-  oval init [--project]          Create starter ~/.oval/ (or ./.oval/ with --project)
-  oval sessions [query]          List or search saved JSONL sessions for the current workspace
-  oval stats [--all] [--json]    Show cumulative token & cost stats per project, sandbox, and model
+  oval [flags] [workspace]        Launch TUI in current directory (auto-initializes ~/.oval/)
+  oval setup [--sandbox]          Interactive setup wizard (LLM, models, OS-native sandbox)
+  oval doctor [--verbose]         Check versions, config, LLM endpoint, git, and OS sandbox
+  oval version [--verbose|--json] Show ovalcode version, compiled Go modules, and host tools
+  oval init [--project]           Create starter ~/.oval/ (or ./.oval/ with --project)
+  oval sessions [query]           List or search saved JSONL sessions for the current workspace
+  oval stats [--all] [--json]     Show cumulative token & cost stats per project, sandbox, and model
 
 Flags:
-  -v, --version                  Print ovalcode version and exit
-  -c, --continue                 Resume the most recent session in this workspace
-  -n, --new                      Start a fresh session (overrides sessions.auto_resume)
-  -r, --resume <id>              Resume a specific session ID (or unique prefix)
-  -m, --model <profile>          Select model profile from ~/.oval/settings.json
-  -a, --agent <name>             Select agent persona from .oval/agents.json
-  -w, --workspace <dir>          Workspace directory (default ".")
-      --mode <direct|clone>      Sandbox workspace mode (default "direct")
-      --ephemeral                Delete sandbox on exit instead of stopping/persisting
-      --reset-sandbox            Recreate a clean workspace sandbox on startup
+  -v, --version                   Print ovalcode version and exit
+  -c, --continue                  Resume the most recent session in this workspace
+  -n, --new                       Start a fresh session (overrides sessions.auto_resume)
+  -r, --resume <id>               Resume a specific session ID (or unique prefix)
+  -m, --model <profile>           Select model profile from ~/.oval/settings.json
+  -a, --agent <name>              Select agent persona from .oval/agents.json
+  -w, --workspace <dir>           Workspace directory (default ".")
+      --no-sandbox                Disable OS-native sandbox and run commands directly on host
+      --sandbox-net               Allow outbound network inside the sandbox for this session
 `)
 }

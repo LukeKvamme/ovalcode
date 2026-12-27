@@ -1,338 +1,179 @@
 package sandbox
 
 import (
-	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"strings"
 	"sync"
-	"time"
 )
 
-// MockProvider is an in-process test implementation of Provider that executes commands
-// inside a controlled local directory without requiring a live Docker Sandboxes daemon.
+// MockProvider is an in-memory/temp-directory sandbox provider for unit tests.
+// When ExecuteLocally is true, commands execute directly in a temporary directory
+// so tool and engine tests can run without bwrap/sandbox-exec.
 type MockProvider struct {
-	mu               sync.Mutex
-	instances        map[string]*MockInstance
-	manifests        map[string]*ProvisioningManifest
-	PreflightErr     error
-	RestartErr       error
-	ListErr          error
-	StopByIDErr      error
-	EnsureErrors     []error
-	NetworkMode      string
-	NetworkPolicyErr error
-	CreateCount      int
-	ResetCount       int
-	EnsureCalls      int
-	RetryCount       int
-	RestartCount     int
+	mu             sync.Mutex
+	PreflightErr   error
+	EnsureErr      error
+	ExecuteLocally bool
+	BackendKind    Backend
+	ExecHandler    func(ctx context.Context, req ExecRequest) (*ExecResult, error)
+	Instances      map[string]*MockInstance
+	EnsureCount    int
 }
 
+// NewMockProvider creates a MockProvider configured for unit testing.
 func NewMockProvider() *MockProvider {
 	return &MockProvider{
-		instances:   map[string]*MockInstance{},
-		manifests:   map[string]*ProvisioningManifest{},
-		NetworkMode: "deny_all",
+		ExecuteLocally: true,
+		BackendKind:    BackendBwrap,
+		Instances:      make(map[string]*MockInstance),
 	}
 }
 
-// SeedLegacyInstance registers a pre-existing sandbox with no provisioning manifest
-// so tests can verify conservative legacy mismatch handling.
-func (p *MockProvider) SeedLegacyInstance(workspaceDir string, mode Mode) *MockInstance {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	absDir, _ := filepath.Abs(workspaceDir)
-	if mode == "" {
-		mode = ModeDirect
+func (m *MockProvider) Backend() Backend {
+	if m.BackendKind != "" {
+		return m.BackendKind
 	}
-	name := DisplayName(absDir, mode)
-	inst := &MockInstance{
-		id:          "legacy-" + name,
-		displayName: name,
-		mode:        mode,
-		workDir:     absDir,
-		status:      "stopped",
-		networkMode: p.NetworkMode,
-	}
-	p.instances[name] = inst
-	delete(p.manifests, name)
-	return inst
+	return BackendBwrap
 }
 
-func (p *MockProvider) Preflight(context.Context) (*PreflightReport, error) {
-	if p.PreflightErr != nil {
-		return &PreflightReport{Ready: false, Err: p.PreflightErr}, p.PreflightErr
+func (m *MockProvider) Preflight(context.Context) (*PreflightReport, error) {
+	if m.PreflightErr != nil {
+		return &PreflightReport{Ready: false, Backend: m.Backend(), Err: m.PreflightErr}, m.PreflightErr
 	}
-	return &PreflightReport{
-		Ready:            true,
-		SupportsHostPath: true,
-		SupportsPolicies: true,
-	}, nil
+	return &PreflightReport{Ready: true, Backend: m.Backend()}, nil
 }
 
-func (p *MockProvider) Ensure(_ context.Context, spec Spec) (Instance, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+func (m *MockProvider) Ensure(_ context.Context, spec Spec) (Instance, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.EnsureCount++
 
-	p.EnsureCalls++
-	if len(p.EnsureErrors) > 0 {
-		err := p.EnsureErrors[0]
-		p.EnsureErrors = p.EnsureErrors[1:]
-		if err != nil {
-			return nil, err
-		}
+	if m.EnsureErr != nil {
+		return nil, m.EnsureErr
 	}
-
+	if strings.TrimSpace(spec.WorkspaceDir) == "" {
+		return nil, errors.New("mock sandbox: WorkspaceDir is required")
+	}
 	absDir, err := filepath.Abs(spec.WorkspaceDir)
 	if err != nil {
 		return nil, err
 	}
-	mode := spec.Mode
-	if mode == "" {
-		mode = ModeDirect
+	backend := spec.Backend
+	if backend == "" || backend == BackendAuto {
+		backend = m.Backend()
 	}
-	if mode == ModeClone {
-		return nil, errors.New("sandbox: clone mode is scheduled for Phase 2; use --mode direct for the Phase 1 MVP")
+	name := DisplayName(absDir, backend)
+	netPolicy := normalizeNetworkPolicy(spec.Network.DefaultPolicy)
+	if backend == BackendNone {
+		netPolicy = "host"
 	}
-	name := spec.DisplayName
-	if name == "" {
-		name = DisplayName(absDir, mode)
-	}
-
-	desiredID, err := CanonicalizeIdentity(spec)
-	if err != nil {
-		return nil, err
-	}
-	desiredFP, err := desiredID.Fingerprint()
-	if err != nil {
-		return nil, err
+	status := "running"
+	if backend == BackendNone {
+		status = "unsandboxed"
 	}
 
-	if existing, ok := p.instances[name]; ok {
-		if cmpErr := CompareManifest(name, p.manifests[name], desiredID); cmpErr != nil {
-			// Never delete or mutate the existing sandbox on mismatch.
-			return nil, cmpErr
-		}
-		existing.mu.Lock()
-		existing.status = "running"
-		existing.mu.Unlock()
-		return existing, nil
-	}
-
-	p.CreateCount++
 	inst := &MockInstance{
-		id:               "mock-" + name,
-		displayName:      name,
-		mode:             mode,
-		workDir:          absDir,
-		status:           "running",
-		networkMode:      p.NetworkMode,
-		networkPolicyErr: p.NetworkPolicyErr,
+		id:             "mock-" + name,
+		displayName:    name,
+		backend:        backend,
+		mode:           ModeDirect,
+		workDir:        absDir,
+		status:         status,
+		networkPolicy:  netPolicy,
+		executeLocally: m.ExecuteLocally,
+		execHandler:    m.ExecHandler,
 	}
-	p.instances[name] = inst
-	p.manifests[name] = &ProvisioningManifest{
-		DisplayName: name,
-		SandboxID:   inst.id,
-		Fingerprint: desiredFP,
-		Identity:    desiredID,
-		Adapter:     "mock",
-		CreatedAt:   time.Now().UTC(),
-	}
+	m.Instances[name] = inst
 	return inst, nil
 }
 
-// EnsureWithRetry deterministically retries typed start timeouts without
-// sleeping, allowing core recovery tests to exercise the same provider contract.
-func (p *MockProvider) EnsureWithRetry(ctx context.Context, spec Spec) (Instance, error) {
-	p.mu.Lock()
-	p.RetryCount++
-	p.mu.Unlock()
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		inst, err := p.Ensure(ctx, spec)
-		if err == nil || !IsStartTimeout(err) {
-			return inst, err
-		}
-		lastErr = err
-	}
-	return nil, lastErr
-}
-
-// RestartDaemon models the host-wide effect of restarting sandboxd: every
-// known mock microVM is stopped before the engine re-ensures its workspace.
-func (p *MockProvider) RestartDaemon(context.Context) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.RestartCount++
-	if p.RestartErr != nil {
-		return p.RestartErr
-	}
-	for _, inst := range p.instances {
-		inst.mu.Lock()
-		inst.status = "stopped"
-		inst.mu.Unlock()
-	}
-	return nil
-}
-
-// List returns a stable snapshot of all mock sandboxes for repo-cleanup tests.
-func (p *MockProvider) List(context.Context) ([]SandboxDescriptor, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.ListErr != nil {
-		return nil, p.ListErr
-	}
-	result := make([]SandboxDescriptor, 0, len(p.instances))
-	for _, inst := range p.instances {
-		inst.mu.Lock()
-		result = append(result, SandboxDescriptor{
-			ID:            inst.id,
-			DisplayName:   inst.displayName,
-			Status:        inst.status,
-			WorkspaceDirs: []string{inst.workDir},
-		})
-		inst.mu.Unlock()
-	}
-	sort.Slice(result, func(i, j int) bool { return result[i].DisplayName < result[j].DisplayName })
-	return result, nil
-}
-
-// StopByID stops exactly one mock instance.
-func (p *MockProvider) StopByID(ctx context.Context, id string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.StopByIDErr != nil {
-		return p.StopByIDErr
-	}
-	for _, inst := range p.instances {
-		if inst.id == id {
-			return inst.Stop(ctx)
-		}
-	}
-	return errors.New("mock sandbox not found: " + id)
-}
-
-func (p *MockProvider) Reset(ctx context.Context, spec Spec) (Instance, error) {
-	p.mu.Lock()
-	absDir, err := filepath.Abs(spec.WorkspaceDir)
-	if err != nil {
-		p.mu.Unlock()
-		return nil, err
-	}
-	mode := spec.Mode
-	if mode == "" {
-		mode = ModeDirect
-	}
-	name := spec.DisplayName
-	if name == "" {
-		name = DisplayName(absDir, mode)
-	}
-	delete(p.instances, name)
-	delete(p.manifests, name)
-	p.ResetCount++
-	p.mu.Unlock()
-	return p.Ensure(ctx, spec)
-}
-
-// MockInstance executes commands inside workDir for deterministic unit and integration tests.
+// MockInstance implements Instance for tests.
 type MockInstance struct {
-	mu               sync.Mutex
-	id               string
-	displayName      string
-	mode             Mode
-	workDir          string
-	status           string
-	networkMode      string
-	networkPolicyErr error
-	StopCalls        int
-	DeleteCalls      int
+	mu             sync.Mutex
+	id             string
+	displayName    string
+	backend        Backend
+	mode           Mode
+	workDir        string
+	status         string
+	networkPolicy  string
+	executeLocally bool
+	execHandler    func(ctx context.Context, req ExecRequest) (*ExecResult, error)
+	ExecHistory    []ExecRequest
+	Stopped        bool
+	Deleted        bool
 }
 
-func (m *MockInstance) ID() string          { return m.id }
-func (m *MockInstance) DisplayName() string { return m.displayName }
-func (m *MockInstance) Mode() Mode          { return m.mode }
-func (m *MockInstance) WorkDir() string     { return m.workDir }
+func (i *MockInstance) ID() string          { return i.id }
+func (i *MockInstance) DisplayName() string { return i.displayName }
+func (i *MockInstance) Backend() Backend    { return i.backend }
+func (i *MockInstance) Mode() Mode          { return i.mode }
+func (i *MockInstance) WorkDir() string     { return i.workDir }
 
-func (m *MockInstance) Status() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.status
+func (i *MockInstance) Status() string {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.status
 }
 
-func (m *MockInstance) Exec(ctx context.Context, req ExecRequest) (*ExecResult, error) {
-	execCtx := ctx
-	var cancel context.CancelFunc
-	if req.Timeout > 0 {
-		execCtx, cancel = context.WithTimeout(ctx, req.Timeout)
-		defer cancel()
+func (i *MockInstance) NetworkPolicy(context.Context) (NetworkSummary, error) {
+	return NetworkSummary{Mode: i.networkPolicy}, nil
+}
+
+func (i *MockInstance) Stop(context.Context) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.Stopped = true
+	i.status = "stopped"
+	return nil
+}
+
+func (i *MockInstance) Delete(context.Context) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.Deleted = true
+	i.status = "deleted"
+	return nil
+}
+
+func (i *MockInstance) Exec(ctx context.Context, req ExecRequest) (*ExecResult, error) {
+	i.mu.Lock()
+	i.ExecHistory = append(i.ExecHistory, req)
+	handler := i.execHandler
+	local := i.executeLocally
+	workDir := i.workDir
+	i.mu.Unlock()
+
+	if handler != nil {
+		return handler(ctx, req)
+	}
+	if !local {
+		return &ExecResult{Stdout: "", ExitCode: 0}, nil
 	}
 
-	cmd := exec.CommandContext(execCtx, req.Command, req.Args...)
-	if req.Dir != "" {
-		cmd.Dir = req.Dir
-	} else {
-		cmd.Dir = m.workDir
+	dir := resolveExecDir(workDir, req.Dir)
+	if _, err := os.Stat(dir); err != nil {
+		return nil, fmt.Errorf("mock exec dir %q: %w", dir, err)
 	}
+
+	cmd := exec.Command(req.Command, req.Args...)
+	cmd.Dir = dir
 	if len(req.Env) > 0 {
-		cmd.Env = append(cmd.Environ(), req.Env...)
+		cmd.Env = append(os.Environ(), req.Env...)
 	}
-	cmd.Stdin = req.Stdin
-
-	var stdoutBuf, stderrBuf bytes.Buffer
-	cmd.Stdout = &streamWriter{buf: &stdoutBuf, cb: req.OnStdout}
-	cmd.Stderr = &streamWriter{buf: &stderrBuf, cb: req.OnStderr}
-
-	start := time.Now()
-	err := cmd.Run()
-	dur := time.Since(start)
-
-	res := &ExecResult{
-		Stdout:   stdoutBuf.String(),
-		Stderr:   stderrBuf.String(),
-		Duration: dur,
+	if req.Stdin != nil {
+		// Copy stdin defensively so ExecHistory retains no exhausted reader side effects.
+		data, err := io.ReadAll(req.Stdin)
+		if err != nil {
+			return nil, err
+		}
+		req.Stdin = strings.NewReader(string(data))
 	}
-	if err == nil {
-		return res, nil
-	}
-	if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-		res.TimedOut = true
-		res.ExitCode = 124
-		return res, nil
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		res.ExitCode = exitErr.ExitCode()
-		return res, nil
-	}
-	return res, err
-}
-
-func (m *MockInstance) NetworkPolicy(context.Context) (NetworkSummary, error) {
-	if m.networkPolicyErr != nil {
-		return NetworkSummary{}, m.networkPolicyErr
-	}
-	mode := m.networkMode
-	if mode == "" {
-		mode = "deny_all"
-	}
-	return NetworkSummary{Mode: mode, Verified: true}, nil
-}
-
-func (m *MockInstance) Stop(context.Context) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.status = "stopped"
-	m.StopCalls++
-	return nil
-}
-
-func (m *MockInstance) Delete(context.Context) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.status = "deleted"
-	m.DeleteCalls++
-	return nil
+	return runCommand(ctx, cmd, req)
 }

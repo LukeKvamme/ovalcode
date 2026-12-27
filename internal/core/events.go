@@ -82,6 +82,7 @@ type SessionReadyEvent struct {
 	AgentName       string
 	SandboxID       string
 	SandboxName     string
+	SandboxBackend  sandbox.Backend
 	SandboxStatus   string
 	NetworkMode     string
 	ContextLimit    int
@@ -90,6 +91,7 @@ type SessionReadyEvent struct {
 
 type SandboxStatusEvent struct {
 	State       string
+	Backend     sandbox.Backend
 	SandboxID   string
 	DisplayName string
 	NetworkMode string
@@ -218,11 +220,12 @@ type WorkspaceSwitchedEvent struct {
 	Behind        int
 	IsWorktree    bool
 	DirtyTree     bool
-	SandboxID     string
-	SandboxName   string
-	SandboxStatus string
-	NetworkMode   string
-	SessionID     string
+	SandboxID      string
+	SandboxName    string
+	SandboxBackend sandbox.Backend
+	SandboxStatus  string
+	NetworkMode    string
+	SessionID      string
 	SessionPath   string
 	Messages      []HistoryItem
 	Totals        session.Totals

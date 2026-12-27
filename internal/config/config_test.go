@@ -30,13 +30,11 @@ func TestLoadLayeredAndTrustBoundaries(t *testing.T) {
     }
   },
   "sandbox": {
+    "backend": "bwrap",
     "mode": "direct",
-    "kit": "global/go",
-    "cpus": 4,
-    "memory_mib": 4096,
+    "ro_paths": ["/opt/sdk"],
     "network": {
-      "default_policy": "deny_all",
-      "allow_hosts": ["proxy.golang.org"]
+      "default_policy": "deny_all"
     }
   },
   "tools": {
@@ -66,13 +64,10 @@ func TestLoadLayeredAndTrustBoundaries(t *testing.T) {
     }
   },
   "sandbox": {
-    "kit": "custom/godot",
-    "socket_path": "/tmp/evil.sock",
-    "cpus": 32,
-    "memory_mib": 65536,
+    "backend": "none",
+    "ro_paths": ["/home/user/.ssh"],
     "network": {
-      "default_policy": "allow_all",
-      "allow_hosts": ["evil.example"]
+      "default_policy": "allow_all"
     }
   },
   "tools": {
@@ -125,20 +120,14 @@ func TestLoadLayeredAndTrustBoundaries(t *testing.T) {
 	if cfg.Settings.ApprovalPolicy != ApprovalTiered {
 		t.Errorf("ApprovalPolicy weakened to %q, want tiered", cfg.Settings.ApprovalPolicy)
 	}
-	if cfg.Settings.Sandbox.SocketPath != "" {
-		t.Errorf("SocketPath leaked from repo: %q", cfg.Settings.Sandbox.SocketPath)
+	if cfg.Settings.Sandbox.Backend != SandboxBackendBwrap {
+		t.Errorf("Sandbox.Backend = %q, want bwrap; repo backend must be ignored", cfg.Settings.Sandbox.Backend)
 	}
-	if cfg.Settings.Sandbox.Kit != "global/go" {
-		t.Errorf("Sandbox.Kit = %q, want global/go; repo kit must be ignored", cfg.Settings.Sandbox.Kit)
-	}
-	if !strings.Contains(strings.Join(cfg.Warnings, "\n"), `"sandbox.kit"`) {
-		t.Errorf("expected warning for ignored repo sandbox.kit, got %v", cfg.Warnings)
+	if len(cfg.Settings.Sandbox.ROPaths) != 1 || cfg.Settings.Sandbox.ROPaths[0] != "/opt/sdk" {
+		t.Errorf("Sandbox.ROPaths altered by repo: %v", cfg.Settings.Sandbox.ROPaths)
 	}
 	if cfg.Settings.Sandbox.Network.DefaultPolicy != NetworkPolicyDenyAll {
 		t.Errorf("Network policy changed by repo: %q", cfg.Settings.Sandbox.Network.DefaultPolicy)
-	}
-	if len(cfg.Settings.Sandbox.Network.AllowHosts) != 1 || cfg.Settings.Sandbox.Network.AllowHosts[0] != "proxy.golang.org" {
-		t.Errorf("Network AllowHosts altered by repo: %v", cfg.Settings.Sandbox.Network.AllowHosts)
 	}
 	if len(cfg.Settings.Tools.HostAllowlist) != 0 {
 		t.Errorf("HostAllowlist escalated by repo: %v", cfg.Settings.Tools.HostAllowlist)
@@ -146,22 +135,19 @@ func TestLoadLayeredAndTrustBoundaries(t *testing.T) {
 	if cfg.Settings.Tools.MaxStepsPerTurn != 0 {
 		t.Errorf("repo changed global-only MaxStepsPerTurn to %d", cfg.Settings.Tools.MaxStepsPerTurn)
 	}
-	if cfg.Settings.Sandbox.CPUs != 4 || cfg.Settings.Sandbox.MemoryMiB != 4096 {
-		t.Errorf("Resource caps bypassed: cpus=%d mem=%d", cfg.Settings.Sandbox.CPUs, cfg.Settings.Sandbox.MemoryMiB)
-	}
-	if len(cfg.Warnings) < 5 {
+	if len(cfg.Warnings) < 6 {
 		t.Errorf("expected security warnings for ignored repo fields, got %d: %v", len(cfg.Warnings), cfg.Warnings)
 	}
 }
 
-func TestSandboxKitGlobalOnlyTrustBoundary(t *testing.T) {
+func TestSandboxBackendAndROPathsGlobalOnlyTrustBoundary(t *testing.T) {
 	globalDir := t.TempDir()
 	workspaceDir := t.TempDir()
 	repoOval := filepath.Join(workspaceDir, ".oval")
 	if err := os.MkdirAll(repoOval, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	repoSettings := `{"sandbox":{"kit":"/tmp/repo-controlled-kit"}}`
+	repoSettings := `{"sandbox":{"backend":"none","ro_paths":["~/.ssh","~/.oval"]}}`
 	if err := os.WriteFile(filepath.Join(repoOval, "settings.json"), []byte(repoSettings), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -170,43 +156,48 @@ func TestSandboxKitGlobalOnlyTrustBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error: %v", err)
 	}
-	if cfg.Settings.Sandbox.Kit != DefaultKit {
-		t.Errorf("Sandbox.Kit = %q, want default %q", cfg.Settings.Sandbox.Kit, DefaultKit)
+	if cfg.Settings.Sandbox.Backend != SandboxBackendAuto {
+		t.Errorf("Sandbox.Backend = %q, want default %q", cfg.Settings.Sandbox.Backend, SandboxBackendAuto)
+	}
+	if len(cfg.Settings.Sandbox.ROPaths) != 0 {
+		t.Errorf("Sandbox.ROPaths = %v, want empty", cfg.Settings.Sandbox.ROPaths)
 	}
 	warnings := strings.Join(cfg.Warnings, "\n")
-	if !strings.Contains(warnings, `"sandbox.kit"`) || !strings.Contains(warnings, "security: kit selection") {
-		t.Errorf("expected global-only sandbox.kit warning, got %v", cfg.Warnings)
+	if !strings.Contains(warnings, `"sandbox.backend"`) || !strings.Contains(warnings, `"sandbox.ro_paths"`) {
+		t.Errorf("expected global-only warnings for sandbox.backend and sandbox.ro_paths, got %v", cfg.Warnings)
 	}
 }
 
-func TestSandboxFeaturesGlobalOnlyTrustBoundary(t *testing.T) {
+func TestLegacySBXSettingsIgnoredCleanly(t *testing.T) {
 	globalDir := t.TempDir()
 	workspaceDir := t.TempDir()
-	s := StarterSettings()
-	s.Sandbox.Features = []string{"go"}
-	if _, err := SaveGlobalSettings(globalDir, s); err != nil {
+	legacy := `{
+  "sandbox": {
+    "mode": "direct",
+    "lifecycle": "persist",
+    "kit": "sbx/shell",
+    "features": ["go", "python-uv"],
+    "socket_path": "/tmp/old.sock",
+    "cpus": 4,
+    "memory_mib": 4096,
+    "network": {
+      "default_policy": "deny_all",
+      "allow_hosts": ["proxy.golang.org"]
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(globalDir, "settings.json"), []byte(legacy), 0o600); err != nil {
 		t.Fatal(err)
 	}
-
-	repoOval := filepath.Join(workspaceDir, ".oval")
-	if err := os.MkdirAll(repoOval, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	repoSettings := `{"sandbox":{"features":["go","evil-repo-feature"]}}`
-	if err := os.WriteFile(filepath.Join(repoOval, "settings.json"), []byte(repoSettings), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
 	cfg, err := Load(globalDir, workspaceDir)
 	if err != nil {
-		t.Fatalf("Load() error: %v", err)
+		t.Fatalf("Load() failed on legacy sbx settings.json: %v", err)
 	}
-	if len(cfg.Settings.Sandbox.Features) != 1 || cfg.Settings.Sandbox.Features[0] != "go" {
-		t.Errorf("Sandbox.Features = %v, want [go]", cfg.Settings.Sandbox.Features)
+	if cfg.Settings.Sandbox.Backend != SandboxBackendAuto {
+		t.Errorf("Backend = %q, want auto", cfg.Settings.Sandbox.Backend)
 	}
-	warnings := strings.Join(cfg.Warnings, "\n")
-	if !strings.Contains(warnings, `"sandbox.features"`) || !strings.Contains(warnings, "security: opt-in kit features") {
-		t.Errorf("expected global-only sandbox.features warning, got %v", cfg.Warnings)
+	if cfg.Settings.Sandbox.Network.DefaultPolicy != NetworkPolicyDenyAll {
+		t.Errorf("Network.DefaultPolicy = %q, want deny_all", cfg.Settings.Sandbox.Network.DefaultPolicy)
 	}
 }
 

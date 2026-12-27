@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
-	"time"
 
 	"github.com/LukeKvamme/ovalcode/internal/config"
 	"github.com/LukeKvamme/ovalcode/internal/git"
@@ -41,43 +41,10 @@ func (e *Engine) GitStatus(ctx context.Context) (*git.StatusReport, error) {
 	return rep, nil
 }
 
-// SandboxRecoveryAction selects an explicit, human-approved recovery strategy
-// for a workspace switch whose sandbox start had an uncertain outcome.
-type SandboxRecoveryAction string
-
-const (
-	RecoveryNone          SandboxRecoveryAction = ""
-	RecoveryPollRetry     SandboxRecoveryAction = "poll_retry"
-	RecoveryRestartDaemon SandboxRecoveryAction = "restart_daemon"
-	RecoveryResetTarget   SandboxRecoveryAction = "reset_target"
-)
-
 // SwitchWorkspace swaps the active workspace (such as switching into a Git worktree under
-// ~/.oval/worktrees/<repo>/<branch> or back to main), attaching/starting its dedicated microVM
-// and opening or resuming its workspace JSONL session. Mismatched or legacy sandboxes are
-// never silently deleted or rebuilt.
+// ~/.oval/worktrees/<repo>/<branch> or back to main), refreshing the lightweight OS-native
+// sandbox for targetDir and opening or resuming its workspace JSONL session.
 func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
-	return e.switchWorkspace(ctx, targetDir, RecoveryNone)
-}
-
-// ResetAndSwitchWorkspace explicitly recreates the target sandbox, allowing
-// configured global sandbox.features builds, and transitions the live session into it.
-func (e *Engine) ResetAndSwitchWorkspace(ctx context.Context, targetDir string) error {
-	return e.switchWorkspace(ctx, targetDir, RecoveryResetTarget)
-}
-
-// SwitchWorkspaceRecover retries a failed workspace switch using only the
-// recovery action explicitly selected by the user.
-func (e *Engine) SwitchWorkspaceRecover(ctx context.Context, targetDir string, action SandboxRecoveryAction) error {
-	switch action {
-	case RecoveryPollRetry, RecoveryRestartDaemon, RecoveryResetTarget:
-		return e.switchWorkspace(ctx, targetDir, action)
-	default:
-		return fmt.Errorf("unsupported sandbox recovery action %q", action)
-	}
-}
-
-func (e *Engine) switchWorkspace(ctx context.Context, targetDir string, recovery SandboxRecoveryAction) error {
 	absTarget, err := filepath.Abs(strings.TrimSpace(targetDir))
 	if err != nil {
 		return fmt.Errorf("resolve workspace path: %w", err)
@@ -98,9 +65,6 @@ func (e *Engine) switchWorkspace(ctx context.Context, targetDir string, recovery
 	}
 	if filepath.Clean(e.cfg.WorkspaceDir) == filepath.Clean(absTarget) {
 		e.mu.Unlock()
-		if recovery == RecoveryResetTarget {
-			return e.ResetSandbox(ctx)
-		}
 		e.emit(InfoEvent{Message: "Already in workspace " + absTarget})
 		return nil
 	}
@@ -108,15 +72,11 @@ func (e *Engine) switchWorkspace(ctx context.Context, targetDir string, recovery
 	activeModel := e.activeModel
 	activeAgent := e.activeAgent
 	sbxMode := e.sbxMode
-	ephemeral := e.ephemeral
+	netOverride := e.networkOverride
 	ctxLimit := e.contextLimit
 	oldSbx := e.sbx
 	oldStore := e.store
-	oldSpec, specErr := e.sandboxSpecLocked(false)
 	e.mu.Unlock()
-	if specErr != nil {
-		return fmt.Errorf("prepare current workspace sandbox spec: %w", specErr)
-	}
 
 	newCfg, err := config.Load(globalDir, absTarget)
 	if err != nil {
@@ -127,58 +87,43 @@ func (e *Engine) switchWorkspace(ctx context.Context, targetDir string, recovery
 		gitInfo = &git.RepoInfo{}
 	}
 
-	// Ensure the new workspace sandbox BEFORE tearing down the current one so any failure leaves state intact.
-	newStateDir := ""
-	var newFeatures []sandbox.FeatureSource
-	if strings.TrimSpace(newCfg.GlobalDir) != "" {
-		newStateDir = filepath.Join(newCfg.GlobalDir, "sandboxes")
-	}
-	if len(newCfg.Settings.Sandbox.Features) > 0 {
-		if strings.TrimSpace(newCfg.GlobalDir) == "" {
-			return fmt.Errorf("sandbox features for %s require a host-owned global config directory", absTarget)
-		}
-		var matErr error
-		newFeatures, matErr = sandbox.MaterializeFeatures(filepath.Join(newCfg.GlobalDir, "kits"), newCfg.Settings.Sandbox.Features)
-		if matErr != nil {
-			return fmt.Errorf("materialize sandbox features for %s: %w", absTarget, matErr)
-		}
+	netPolicy := newCfg.Settings.Sandbox.Network.DefaultPolicy
+	if netOverride != "" {
+		netPolicy = netOverride
 	}
 	newSpec := sandbox.Spec{
 		WorkspaceDir: newCfg.WorkspaceDir,
+		Backend:      e.sbxProv.Backend(),
 		Mode:         sbxMode,
-		Kit:          newCfg.Settings.Sandbox.Kit,
-		Features:     newFeatures,
-		CPUs:         newCfg.Settings.Sandbox.CPUs,
-		MemoryMiB:    newCfg.Settings.Sandbox.MemoryMiB,
+		ROPaths:      slices.Clone(newCfg.Settings.Sandbox.ROPaths),
 		Network: sandbox.NetworkSpec{
-			DefaultPolicy: newCfg.Settings.Sandbox.Network.DefaultPolicy,
-			AllowHosts:    newCfg.Settings.Sandbox.Network.AllowHosts,
+			DefaultPolicy: netPolicy,
 		},
-		StateDir:          newStateDir,
-		AllowHybridCreate: recovery == RecoveryResetTarget,
 	}
-	var newInst sandbox.Instance
-	switch recovery {
-	case RecoveryNone:
+
+	var (
+		newInst       sandbox.Instance
+		newSbxErr     error
+		sbxID         string
+		sbxName       string
+		sbxBackend    = e.sbxProv.Backend()
+		sbxStatus     = "unavailable"
+		netMode       = "unavailable"
+	)
+	if _, perr := e.sbxProv.Preflight(ctx); perr != nil {
+		newSbxErr = fmt.Errorf("sandbox preflight failed: %w", perr)
+	} else {
 		newInst, err = e.sbxProv.Ensure(ctx, newSpec)
-	case RecoveryPollRetry:
-		newInst, err = e.sbxProv.EnsureWithRetry(ctx, newSpec)
-	case RecoveryResetTarget:
-		newInst, err = e.sbxProv.Reset(ctx, newSpec)
-	case RecoveryRestartDaemon:
-		e.emit(SandboxStatusEvent{State: "restarting", Message: "Restarting sbx daemon for workspace recovery (all local sandboxes will stop)..."})
-		if restartErr := e.sbxProv.RestartDaemon(ctx); restartErr != nil {
-			return fmt.Errorf("restart sbx daemon for %s: %w", absTarget, restartErr)
+		if err != nil {
+			return fmt.Errorf("ensure sandbox for %s: %w", absTarget, err)
 		}
-		newInst, err = e.sbxProv.EnsureWithRetry(ctx, newSpec)
-	default:
-		return fmt.Errorf("unsupported sandbox recovery action %q", recovery)
+		sbxID = newInst.ID()
+		sbxName = newInst.DisplayName()
+		sbxBackend = newInst.Backend()
+		sbxStatus = newInst.Status()
+		netSum, netErr := newInst.NetworkPolicy(ctx)
+		netMode = sandbox.ResolveNetworkMode(netSum, netErr, netPolicy)
 	}
-	if err != nil {
-		return e.workspaceRecoveryError(ctx, recovery, oldSpec, fmt.Errorf("ensure sandbox for %s: %w", absTarget, err))
-	}
-	netSum, netErr := newInst.NetworkPolicy(ctx)
-	netMode := sandbox.ResolveNetworkMode(netSum, netErr, newCfg.Settings.Sandbox.Network.DefaultPolicy)
 
 	// Open latest session for target workspace if auto_resume is enabled, else start fresh.
 	var (
@@ -202,28 +147,24 @@ func (e *Engine) switchWorkspace(ctx context.Context, targetDir string, recovery
 			Mode:        string(sbxMode),
 			Model:       activeModel,
 			Agent:       activeAgent,
-			SandboxName: newInst.DisplayName(),
+			SandboxName: sbxName,
 		})
 		if err != nil {
 			_ = e.cleanupSandboxOnError(ctx, newInst)
-			return e.workspaceRecoveryError(ctx, recovery, oldSpec, fmt.Errorf("create session for %s: %w", absTarget, err))
+			return fmt.Errorf("create session for %s: %w", absTarget, err)
 		}
 	}
 
 	_ = newStore.Append(session.Record{
 		Type:        session.TypeSandboxEvent,
-		SandboxName: newInst.DisplayName(),
-		State:       newInst.Status(),
+		SandboxName: sbxName,
+		State:       sbxStatus,
 		Detail:      fmt.Sprintf("switch mode=%s network=%s", sbxMode, netMode),
 	})
 
-	// Stop (or delete if ephemeral) the previous sandbox & close the previous session store cleanly.
+	// Clean up the previous sandbox temp dir & close the previous session store cleanly.
 	if oldSbx != nil {
-		if ephemeral {
-			_ = oldSbx.Delete(ctx)
-		} else {
-			_ = oldSbx.Stop(ctx)
-		}
+		_ = oldSbx.Stop(ctx)
 	}
 	if oldStore != nil {
 		_ = oldStore.Close()
@@ -234,7 +175,7 @@ func (e *Engine) switchWorkspace(ctx context.Context, targetDir string, recovery
 	e.mu.Lock()
 	e.cfg = newCfg
 	e.sbx = newInst
-	e.sbxErr = nil
+	e.sbxErr = newSbxErr
 	e.store = newStore
 	e.gitInfo = gitInfo
 	e.messages = replayedMsgs
@@ -250,43 +191,27 @@ func (e *Engine) switchWorkspace(ctx context.Context, targetDir string, recovery
 		e.emit(WarningEvent{Code: "config_trust", Message: w})
 	}
 	e.emit(WorkspaceSwitchedEvent{
-		Workspace:     absTarget,
-		Branch:        gitInfo.Branch,
-		Upstream:      gitInfo.Upstream,
-		Ahead:         gitInfo.Ahead,
-		Behind:        gitInfo.Behind,
-		IsWorktree:    gitInfo.IsWorktree,
-		DirtyTree:     gitInfo.Dirty,
-		SandboxID:     newInst.ID(),
-		SandboxName:   newInst.DisplayName(),
-		SandboxStatus: newInst.Status(),
-		NetworkMode:   netMode,
-		SessionID:     newStore.ID(),
-		SessionPath:   newStore.Path(),
-		Messages:      resumedItems,
-		Totals:        resumedTotals,
-		ContextUsed:   ctxUsed,
-		ContextLimit:  ctxLimit,
+		Workspace:      absTarget,
+		Branch:         gitInfo.Branch,
+		Upstream:       gitInfo.Upstream,
+		Ahead:          gitInfo.Ahead,
+		Behind:         gitInfo.Behind,
+		IsWorktree:     gitInfo.IsWorktree,
+		DirtyTree:      gitInfo.Dirty,
+		SandboxID:      sbxID,
+		SandboxName:    sbxName,
+		SandboxBackend: sbxBackend,
+		SandboxStatus:  sbxStatus,
+		NetworkMode:    netMode,
+		SessionID:      newStore.ID(),
+		SessionPath:    newStore.Path(),
+		Messages:       resumedItems,
+		Totals:         resumedTotals,
+		ContextUsed:    ctxUsed,
+		ContextLimit:   ctxLimit,
 	})
 	e.emit(GitStatusEvent{Info: *gitInfo})
-	if recovery == RecoveryResetTarget {
-		e.emitWarmHint(absTarget)
-	}
 	return nil
-}
-
-func (e *Engine) workspaceRecoveryError(ctx context.Context, recovery SandboxRecoveryAction, oldSpec sandbox.Spec, switchErr error) error {
-	if recovery != RecoveryRestartDaemon {
-		return switchErr
-	}
-	// The daemon restart already stopped the old workspace. Give restoration a
-	// fresh bounded context so a target retry cannot consume its entire deadline.
-	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-	defer cancel()
-	if _, restoreErr := e.reensureActiveSandbox(restoreCtx, oldSpec); restoreErr != nil {
-		return fmt.Errorf("%w; additionally failed to restore previous workspace sandbox: %v", switchErr, restoreErr)
-	}
-	return switchErr
 }
 
 // GitInit runs `git init` in the active workspace directory.

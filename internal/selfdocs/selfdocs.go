@@ -278,8 +278,9 @@ var docAliases = map[string]string{
 	"git":          "GIT_DESIGN.md",
 	"worktrees":    "GIT_DESIGN.md",
 	"roadmap":      "ROADMAP.md",
-	"kits":         "SANDBOX_KITS.md",
-	"sandbox":      "SANDBOX_KITS.md",
+	"sandbox":      "SANDBOX.md",
+	"bwrap":        "SANDBOX.md",
+	"seatbelt":     "SANDBOX.md",
 	"web":          "WEB_TOOLS.md",
 	"search":       "WEB_TOOLS.md",
 }

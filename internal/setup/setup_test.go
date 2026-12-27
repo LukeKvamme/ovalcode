@@ -62,22 +62,16 @@ func TestSetupWizardOllamaFlowAndSave(t *testing.T) {
 			m.probeOK, m.fieldValue(fieldDefaultModel), m.probeMsg)
 	}
 
-	// Step 1 -> Step 2 (Sandbox) -> Step 3 (Toolchains: toggle go) -> Step 4 (Review) -> Save.
+	// Step 1 -> Step 2 (Sandbox: add RO path) -> Step 3 (Review) -> Save.
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(*Model)
-	m.allowHostsIn.SetValue("proxy.golang.org, registry.npmjs.org")
-
-	// Enter -> stepKitFeatures, Space toggles first feature ("go"), Enter -> stepReview.
-	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	m = next.(*Model)
-	if m.step != stepKitFeatures {
-		t.Fatalf("expected stepKitFeatures, got %v", m.step)
-	}
-	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeySpace})
-	m = next.(*Model)
+	m.roPathsIn.SetValue("/opt/godot, ~/my-sdk")
 
 	next, checkCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(*Model)
+	if m.step != stepReview {
+		t.Fatalf("expected stepReview, got %v", m.step)
+	}
 	if checkCmd != nil {
 		next, _ = m.Update(checkCmd())
 		m = next.(*Model)
@@ -96,8 +90,8 @@ func TestSetupWizardOllamaFlowAndSave(t *testing.T) {
 	if !ok || prof.Model != "qwen2.5-coder:32b" || prof.BaseURL != srv.URL {
 		t.Errorf("unexpected saved profile: %+v (ok=%v)", prof, ok)
 	}
-	if len(loaded.Settings.Sandbox.Features) != 1 || loaded.Settings.Sandbox.Features[0] != "go" {
-		t.Errorf("saved Sandbox.Features = %v, want [go]", loaded.Settings.Sandbox.Features)
+	if len(loaded.Settings.Sandbox.ROPaths) != 2 || loaded.Settings.Sandbox.ROPaths[0] != "/opt/godot" {
+		t.Errorf("saved Sandbox.ROPaths = %v, want [/opt/godot ~/my-sdk]", loaded.Settings.Sandbox.ROPaths)
 	}
 }
 
@@ -162,9 +156,7 @@ func TestSetupWizardOpenRouterEnvDetectedAndLiteralOverride(t *testing.T) {
 		t.Fatalf("expected dropdown selection meta/muse-ember-1.1, got %q", m.fieldValue(fieldDefaultModel))
 	}
 
-	// Save with env var reference first (stepModel -> stepSandbox -> stepKitFeatures -> stepReview -> Save).
-	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	m = next.(*Model)
+	// Save with env var reference first (stepModel -> stepSandbox -> stepReview -> Save).
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(*Model)
 	next, checkCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -200,8 +192,6 @@ func TestSetupWizardOpenRouterEnvDetectedAndLiteralOverride(t *testing.T) {
 	m2.fields[m2.fieldIndex(fieldAPIKey)].input.SetValue("sk-or-v1-manual-override")
 	next, _ = m2.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m2 = next.(*Model)
-	next, _ = m2.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	m2 = next.(*Model)
 	next, checkCmd = m2.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m2 = next.(*Model)
 	if checkCmd != nil {
@@ -233,55 +223,31 @@ func TestSetupWizardOpenRouterEnvDetectedAndLiteralOverride(t *testing.T) {
 }
 
 func TestBuildProvisionPlanAndConfirmFlow(t *testing.T) {
-	// 1. Fresh Linux/WSL2 host: missing sbx, missing kvm group, preflight failed -> 3 steps.
+	// 1. Linux/WSL2 host missing bwrap -> 1 step (install_bwrap).
 	plan := BuildProvisionPlan(sandbox.HostEnvStatus{
-		GOOS:               "linux",
-		SBXInstalled:       false,
-		KVMRequired:        true,
-		KVMDeviceExists:    true,
-		KVMAvailable:       false,
-		KVMGroupConfigured: false,
-	}, os.ErrNotExist, config.NetworkPolicyDenyAll)
-	if len(plan) != 3 {
-		t.Fatalf("expected 3 provision steps, got %d: %+v", len(plan), plan)
-	}
-	if plan[0].ID != "install_sbx" || plan[1].ID != "grant_kvm" || plan[2].ID != "configure_sbx" {
-		t.Errorf("unexpected step order: %+v", plan)
-	}
-	if !strings.Contains(strings.Join(plan[2].Commands, "\n"), "sbx policy init deny-all") {
-		t.Errorf("expected sbx policy init deny-all in configure_sbx commands: %v", plan[2].Commands)
+		GOOS:           "linux",
+		BwrapInstalled: false,
+	}, config.SandboxBackendAuto)
+	if len(plan) != 1 || plan[0].ID != "install_bwrap" {
+		t.Fatalf("expected 1 install_bwrap step, got %+v", plan)
 	}
 
-	// 2. sbx installed and kvm already in /etc/group, only daemon/policy missing -> 1 step.
+	// 2. Linux host with bwrap installed -> 0 steps.
 	plan2 := BuildProvisionPlan(sandbox.HostEnvStatus{
-		GOOS:               "linux",
-		SBXInstalled:       true,
-		PolicyInitialized:  false,
-		KVMRequired:        true,
-		KVMDeviceExists:    true,
-		KVMAvailable:       false,
-		KVMGroupConfigured: true,
-	}, os.ErrNotExist, config.NetworkPolicyAllowAll)
-	if len(plan2) != 1 || plan2[0].ID != "configure_sbx" {
-		t.Fatalf("expected only configure_sbx step, got %+v", plan2)
-	}
-	if !strings.Contains(strings.Join(plan2[0].Commands, "\n"), "sbx policy init allow-all") {
-		t.Errorf("expected sbx policy init allow-all, got %v", plan2[0].Commands)
+		GOOS:           "linux",
+		BwrapInstalled: true,
+		BwrapUsable:    true,
+	}, config.SandboxBackendAuto)
+	if len(plan2) != 0 {
+		t.Fatalf("expected 0 steps when bwrap installed, got %+v", plan2)
 	}
 
-	// 3. Everything ready (including policy & daemon kvm) -> empty plan.
-	plan3 := BuildProvisionPlan(sandbox.HostEnvStatus{
-		GOOS:              "linux",
-		SBXInstalled:      true,
-		PolicyInitialized: true,
-		KVMRequired:       true,
-		KVMDeviceExists:   true,
-		KVMAvailable:      true,
-		DaemonRunning:     true,
-		DaemonHasKVM:      true,
-	}, nil, config.NetworkPolicyDenyAll)
-	if len(plan3) != 0 {
-		t.Fatalf("expected 0 steps when ready, got %+v", plan3)
+	// 3. macOS (Seatbelt built-in) or unsandboxed backend=none -> 0 steps.
+	if p := BuildProvisionPlan(sandbox.HostEnvStatus{GOOS: "darwin", SeatbeltAvailable: true}, config.SandboxBackendAuto); len(p) != 0 {
+		t.Fatalf("expected 0 steps on macOS, got %+v", p)
+	}
+	if p := BuildProvisionPlan(sandbox.HostEnvStatus{GOOS: "linux", BwrapInstalled: false}, config.SandboxBackendNone); len(p) != 0 {
+		t.Fatalf("expected 0 steps for backend=none, got %+v", p)
 	}
 
 	// 4. Verify SandboxOnly jump + 'i' confirm preview + Esc back.
@@ -299,12 +265,12 @@ func TestBuildProvisionPlanAndConfirmFlow(t *testing.T) {
 		t.Fatalf("expected SandboxOnly to start on stepReview, got %v", m.step)
 	}
 	next, _ := m.Update(systemCheckMsg{
-		hostEnv: sandbox.HostEnvStatus{GOOS: "linux", KVMRequired: true, KVMDeviceExists: true},
+		hostEnv: sandbox.HostEnvStatus{GOOS: "linux", BwrapInstalled: false},
 		sbxErr:  os.ErrNotExist,
 	})
 	m = next.(*Model)
-	if len(m.provisionPlan) != 3 {
-		t.Fatalf("expected 3 steps in model provisionPlan, got %d", len(m.provisionPlan))
+	if len(m.provisionPlan) != 1 {
+		t.Fatalf("expected 1 step in model provisionPlan, got %d", len(m.provisionPlan))
 	}
 
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'i', Text: "i"})
@@ -312,8 +278,8 @@ func TestBuildProvisionPlanAndConfirmFlow(t *testing.T) {
 	if m.step != stepProvisionConfirm {
 		t.Fatalf("expected stepProvisionConfirm on 'i', got %v", m.step)
 	}
-	if !strings.Contains(m.View().Content, "sudo usermod -aG kvm") {
-		t.Errorf("expected command preview to show exact kvm command:\n%s", m.View().Content)
+	if !strings.Contains(m.View().Content, "bubblewrap") {
+		t.Errorf("expected command preview to show bubblewrap install command:\n%s", m.View().Content)
 	}
 
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})

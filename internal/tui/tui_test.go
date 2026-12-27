@@ -56,15 +56,8 @@ type stubEngine struct {
 	gitDeletedBranch      string
 	gitDeletedForce       bool
 	gitMergedBranch       string
-	switchedWorkspace     string
-	switchWorkspaceErr    error
-	switchWorkspaceRecErr error
-	recoveryAction        core.SandboxRecoveryAction
-	restartDaemonCalls    int
-	restartDaemonErr      error
-	exitPlan              core.ExitPlan
-	exitPlanErr           error
-	approvedExit          *core.ExitPlan
+	switchedWorkspace  string
+	switchWorkspaceErr error
 }
 
 func (s *stubEngine) Events() <-chan core.Event  { return s.events }
@@ -119,12 +112,8 @@ func (s *stubEngine) SetUITheme(themeName string) error {
 	}
 	return nil
 }
-func (s *stubEngine) SetSandboxLifecycle(lifecycle string) error {
-	s.cfg.Settings.Sandbox.Lifecycle = lifecycle
-	return nil
-}
-func (s *stubEngine) SetSandboxFeatures(features []string) error {
-	s.cfg.Settings.Sandbox.Features = append([]string(nil), features...)
+func (s *stubEngine) SetSandboxNetwork(policy string) error {
+	s.cfg.Settings.Sandbox.Network.DefaultPolicy = policy
 	return nil
 }
 func (s *stubEngine) ReloadPrompts() (string, error) {
@@ -165,24 +154,8 @@ func (s *stubEngine) CompactHistory(ctx context.Context) error {
 	}
 	return s.compactErr
 }
-func (s *stubEngine) ResetSandbox(context.Context) error { return nil }
-func (s *stubEngine) WarmSandbox(_ context.Context, _ string) (*sandbox.WarmResult, error) {
-	return &sandbox.WarmResult{Revoked: true}, nil
-}
-func (s *stubEngine) StopSandbox(context.Context) error { return nil }
-func (s *stubEngine) RestartSandboxDaemon(context.Context) error {
-	s.restartDaemonCalls++
-	return s.restartDaemonErr
-}
 func (s *stubEngine) SandboxStatus(context.Context) (core.SandboxStatusEvent, error) {
-	return core.SandboxStatusEvent{State: "running", DisplayName: "ovalcode-test", NetworkMode: "deny_all"}, nil
-}
-func (s *stubEngine) PlanExit(context.Context) (core.ExitPlan, error) {
-	return s.exitPlan, s.exitPlanErr
-}
-func (s *stubEngine) ApproveExit(plan core.ExitPlan) {
-	cp := plan
-	s.approvedExit = &cp
+	return core.SandboxStatusEvent{State: "running", Backend: sandbox.BackendBwrap, DisplayName: "bwrap-test", NetworkMode: "deny_all"}, nil
 }
 func (s *stubEngine) ClearHistory() error                { return nil }
 func (s *stubEngine) SessionInfo() (string, string, int) { return "sess-1", "/tmp/sess-1.jsonl", 2 }
@@ -307,15 +280,6 @@ func (s *stubEngine) SwitchWorkspace(_ context.Context, targetDir string) error 
 	s.switchedWorkspace = targetDir
 	return s.switchWorkspaceErr
 }
-func (s *stubEngine) SwitchWorkspaceRecover(_ context.Context, targetDir string, action core.SandboxRecoveryAction) error {
-	s.switchedWorkspace = targetDir
-	s.recoveryAction = action
-	return s.switchWorkspaceRecErr
-}
-func (s *stubEngine) ResetAndSwitchWorkspace(_ context.Context, targetDir string) error {
-	s.switchedWorkspace = targetDir
-	return nil
-}
 
 func TestTUIRenderingEventsAndCommands(t *testing.T) {
 	cfg, err := config.Load(t.TempDir(), t.TempDir())
@@ -357,10 +321,10 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 		app = m.(*App)
 	}
 
-	// Verify model ID + thinking effort appear prominently on screen.
+	// Verify sandbox status + model ID + thinking effort appear prominently on screen.
 	view := app.View()
-	if !strings.Contains(view.Content, "DIRECT RW") {
-		t.Errorf("expected DIRECT RW badge in view:\n%s", view.Content)
+	if strings.Contains(view.Content, "DIRECT RW") {
+		t.Errorf("did not expect obsolete DIRECT RW badge in view:\n%s", view.Content)
 	}
 	if !strings.Contains(view.Content, "meta/muse-ember-1.1") || !strings.Contains(view.Content, "effort:medium") {
 		t.Errorf("expected model ID and effort badge in header:\n%s", view.Content)
@@ -741,13 +705,13 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 		}
 	}
 
-	// Test /settings panel: flat instant toggles for auto-resume, tiles, effort, lifecycle, default model.
+	// Test /settings panel: flat instant toggles for auto-resume, tiles, effort, sandbox network, default model.
 	app.handleSlashCommand("/settings")
 	if !app.settingsOpen {
 		t.Fatal("expected /settings to open right-side Settings panel")
 	}
 	setView := app.View().Content
-	if !strings.Contains(setView, "Auto-resume session") || !strings.Contains(setView, "Auto-compact") || !strings.Contains(setView, "Sandbox lifecycle") {
+	if !strings.Contains(setView, "Auto-resume session") || !strings.Contains(setView, "Auto-compact") || !strings.Contains(setView, "Sandbox network") {
 		t.Errorf("expected Settings rows in view:\n%s", setView)
 	}
 
@@ -779,12 +743,12 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 		t.Errorf("expected Row 2 toggle to flip & persist ShowThinking: tile=%v cfg=%v", app.showThinkingTile, cfg.Settings.UI.ShowThinking)
 	}
 
-	// Row 5: Move to Sandbox lifecycle and toggle persist -> ephemeral.
+	// Row 5: Move to Sandbox network and toggle deny_all -> allow_all.
 	app.settingsIdx = 5
 	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	app = m.(*App)
-	if cfg.Settings.Sandbox.Lifecycle != config.LifecycleEphemeral {
-		t.Errorf("expected Row 5 toggle to switch lifecycle to ephemeral, got %q", cfg.Settings.Sandbox.Lifecycle)
+	if cfg.Settings.Sandbox.Network.DefaultPolicy != config.NetworkPolicyAllowAll {
+		t.Errorf("expected Row 5 toggle to switch sandbox network to allow_all, got %q", cfg.Settings.Sandbox.Network.DefaultPolicy)
 	}
 
 	// Esc closes Settings cleanly.

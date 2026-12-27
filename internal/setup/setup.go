@@ -153,7 +153,6 @@ const (
 	stepProvider wizardStep = iota
 	stepModel
 	stepSandbox
-	stepKitFeatures
 	stepReview
 	stepProvisionConfirm
 )
@@ -257,16 +256,10 @@ type Model struct {
 	dropdownActive bool
 
 	// Sandbox step state
-	sbxFocus     int // 0=lifecycle, 1=network, 2=allowHosts, 3=kit
-	lifecycleIdx int // 0=persist, 1=ephemeral
-	networkIdx   int // 0=deny_all, 1=allow_all
-	allowHostsIn textinput.Model
-	kitIn        textinput.Model
-
-	// Toolchain / kit features step state
-	kitFeatures []sandbox.FeatureSpec
-	kitSelected map[string]bool
-	kitFeatIdx  int
+	sbxFocus   int // 0=backend, 1=network, 2=ro_paths
+	backendIdx int // 0=auto (bwrap/seatbelt), 1=none (unsandboxed)
+	networkIdx int // 0=deny_all, 1=allow_all
+	roPathsIn  textinput.Model
 
 	// Review & provisioning step state
 	checking      bool
@@ -303,23 +296,14 @@ func NewModel(opts Options) (*Model, error) {
 	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
 	sp.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("#7aa2f7"))
 
-	allowIn := textinput.New()
-	allowIn.Placeholder = "e.g. proxy.golang.org, registry.npmjs.org (optional)"
-	allowIn.SetWidth(46)
-	allowIn.SetValue(strings.Join(existing.Sandbox.Network.AllowHosts, ", "))
+	roIn := textinput.New()
+	roIn.Placeholder = "e.g. /opt/godot, ~/my-sdk (optional, read-only)"
+	roIn.SetWidth(46)
+	roIn.SetValue(strings.Join(existing.Sandbox.ROPaths, ", "))
 
-	kitIn := textinput.New()
-	kitIn.Placeholder = config.DefaultKit
-	kitIn.SetWidth(36)
-	kitVal := existing.Sandbox.Kit
-	if kitVal == "" {
-		kitVal = config.DefaultKit
-	}
-	kitIn.SetValue(kitVal)
-
-	lifecycleIdx := 0
-	if existing.Sandbox.Lifecycle == config.LifecycleEphemeral {
-		lifecycleIdx = 1
+	backendIdx := 0
+	if existing.Sandbox.Backend == config.SandboxBackendNone {
+		backendIdx = 1
 	}
 	networkIdx := 0
 	if existing.Sandbox.Network.DefaultPolicy == config.NetworkPolicyAllowAll {
@@ -339,27 +323,18 @@ func NewModel(opts Options) (*Model, error) {
 		initialStep = stepReview
 	}
 
-	kitFeatures := sandbox.BuiltinFeatures()
-	kitSelected := make(map[string]bool, len(kitFeatures))
-	for _, f := range existing.Sandbox.Features {
-		kitSelected[strings.ToLower(strings.TrimSpace(f))] = true
-	}
-
 	m := &Model{
-		opts:         opts,
-		existing:     existing,
-		styles:       defaultWizardStyles(),
-		spin:         sp,
-		width:        86,
-		step:         initialStep,
-		providerIdx:  providerIdx,
-		lifecycleIdx: lifecycleIdx,
-		networkIdx:   networkIdx,
-		allowHostsIn: allowIn,
-		kitIn:        kitIn,
-		kitFeatures:  kitFeatures,
-		kitSelected:  kitSelected,
-		checking:     opts.SandboxOnly,
+		opts:        opts,
+		existing:    existing,
+		styles:      defaultWizardStyles(),
+		spin:        sp,
+		width:       86,
+		step:        initialStep,
+		providerIdx: providerIdx,
+		backendIdx:  backendIdx,
+		networkIdx:  networkIdx,
+		roPathsIn:   roIn,
+		checking:    opts.SandboxOnly,
 	}
 	m.initModelFields(presets[providerIdx])
 	return m, nil
@@ -551,14 +526,9 @@ func (m *Model) focusModelField(idx int) {
 func (m *Model) focusSandboxField(idx int) {
 	m.sbxFocus = idx
 	if idx == 2 {
-		m.allowHostsIn.Focus()
+		m.roPathsIn.Focus()
 	} else {
-		m.allowHostsIn.Blur()
-	}
-	if idx == 3 {
-		m.kitIn.Focus()
-	} else {
-		m.kitIn.Blur()
+		m.roPathsIn.Blur()
 	}
 }
 
@@ -607,7 +577,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.llmCheckOK = msg.llmOK
 		m.llmCheckMsg = msg.llmStatus
 		sbx := m.buildSandboxConfig()
-		m.provisionPlan = BuildProvisionPlan(msg.hostEnv, msg.sbxErr, sbx.Network.DefaultPolicy)
+		m.provisionPlan = BuildProvisionPlan(msg.hostEnv, sbx.Backend)
 		return m, nil
 
 	case provisionDoneMsg:
@@ -617,7 +587,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.provisionMsg = fmt.Sprintf("Provisioning exited with error: %v", msg.err)
 		} else {
-			m.provisionMsg = "Finished running SBX/KVM setup commands — re-checking status..."
+			m.provisionMsg = "Finished running sandbox setup commands — re-checking status..."
 		}
 		return m, m.runSystemCheckCmd()
 
@@ -632,8 +602,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateModelStep(msg)
 		case stepSandbox:
 			return m.updateSandboxStep(msg)
-		case stepKitFeatures:
-			return m.updateKitFeaturesStep(msg)
 		case stepReview:
 			return m.updateReviewStep(msg)
 		case stepProvisionConfirm:
@@ -647,13 +615,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.fields[m.formFocus].input, cmd = m.fields[m.formFocus].input.Update(msg)
 		return m, cmd
 	}
-	if m.step == stepSandbox {
+	if m.step == stepSandbox && m.sbxFocus == 2 {
 		var cmd tea.Cmd
-		if m.sbxFocus == 2 {
-			m.allowHostsIn, cmd = m.allowHostsIn.Update(msg)
-		} else if m.sbxFocus == 3 {
-			m.kitIn, cmd = m.kitIn.Update(msg)
-		}
+		m.roPathsIn, cmd = m.roPathsIn.Update(msg)
 		return m, cmd
 	}
 	return m, nil
@@ -776,22 +740,22 @@ func (m *Model) updateSandboxStep(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.focusModelField(m.formFocus)
 		return m, nil
 	case "tab", "down":
-		next := (m.sbxFocus + 1) % 4
-		if next == 2 && m.networkIdx == 1 {
-			next = 3
+		if m.backendIdx == 1 {
+			m.focusSandboxField(0)
+			return m, nil
 		}
-		m.focusSandboxField(next)
+		m.focusSandboxField((m.sbxFocus + 1) % 3)
 		return m, nil
 	case "shift+tab", "up":
-		prev := (m.sbxFocus - 1 + 4) % 4
-		if prev == 2 && m.networkIdx == 1 {
-			prev = 1
+		if m.backendIdx == 1 {
+			m.focusSandboxField(0)
+			return m, nil
 		}
-		m.focusSandboxField(prev)
+		m.focusSandboxField((m.sbxFocus - 1 + 3) % 3)
 		return m, nil
 	case "left", "right", "space":
 		if m.sbxFocus == 0 {
-			m.lifecycleIdx = 1 - m.lifecycleIdx
+			m.backendIdx = 1 - m.backendIdx
 			return m, nil
 		}
 		if m.sbxFocus == 1 {
@@ -799,48 +763,17 @@ func (m *Model) updateSandboxStep(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	case "enter":
-		m.step = stepKitFeatures
-		m.formErr = ""
-		return m, nil
-	}
-
-	var cmd tea.Cmd
-	if m.sbxFocus == 2 {
-		m.allowHostsIn, cmd = m.allowHostsIn.Update(msg)
-	} else if m.sbxFocus == 3 {
-		m.kitIn, cmd = m.kitIn.Update(msg)
-	}
-	return m, cmd
-}
-
-func (m *Model) updateKitFeaturesStep(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case "esc":
-		m.step = stepSandbox
-		m.focusSandboxField(0)
-		return m, nil
-	case "up", "k":
-		if len(m.kitFeatures) > 0 {
-			m.kitFeatIdx = (m.kitFeatIdx - 1 + len(m.kitFeatures)) % len(m.kitFeatures)
-		}
-		return m, nil
-	case "down", "j":
-		if len(m.kitFeatures) > 0 {
-			m.kitFeatIdx = (m.kitFeatIdx + 1) % len(m.kitFeatures)
-		}
-		return m, nil
-	case "space":
-		if m.kitFeatIdx >= 0 && m.kitFeatIdx < len(m.kitFeatures) {
-			name := m.kitFeatures[m.kitFeatIdx].Name
-			m.kitSelected[name] = !m.kitSelected[name]
-		}
-		return m, nil
-	case "enter":
 		m.step = stepReview
 		m.checking = true
 		m.checkDone = false
 		m.formErr = ""
 		return m, m.runSystemCheckCmd()
+	}
+
+	if m.sbxFocus == 2 {
+		var cmd tea.Cmd
+		m.roPathsIn, cmd = m.roPathsIn.Update(msg)
+		return m, cmd
 	}
 	return m, nil
 }
@@ -851,7 +784,8 @@ func (m *Model) updateReviewStep(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m.opts.SandboxOnly {
 			return m, tea.Quit
 		}
-		m.step = stepKitFeatures
+		m.step = stepSandbox
+		m.focusSandboxField(0)
 		return m, nil
 	case "q":
 		return m, tea.Quit
@@ -958,38 +892,26 @@ func (m *Model) buildModelProfile() (profileName string, prof config.ModelProfil
 }
 
 func (m *Model) buildSandboxConfig() config.SandboxConfig {
-	sbx := m.existing.Sandbox
-	sbx.Mode = config.SandboxModeDirect
-	if m.lifecycleIdx == 1 {
-		sbx.Lifecycle = config.LifecycleEphemeral
+	sbx := config.SandboxConfig{
+		Mode: config.SandboxModeDirect,
+	}
+	if m.backendIdx == 1 {
+		sbx.Backend = config.SandboxBackendNone
 	} else {
-		sbx.Lifecycle = config.LifecyclePersist
+		sbx.Backend = config.SandboxBackendAuto
 	}
 	if m.networkIdx == 1 {
 		sbx.Network.DefaultPolicy = config.NetworkPolicyAllowAll
-		sbx.Network.AllowHosts = nil
 	} else {
 		sbx.Network.DefaultPolicy = config.NetworkPolicyDenyAll
-		var hosts []string
-		for _, part := range strings.Split(m.allowHostsIn.Value(), ",") {
-			if h := strings.TrimSpace(part); h != "" {
-				hosts = append(hosts, h)
-			}
-		}
-		sbx.Network.AllowHosts = hosts
 	}
-	kit := strings.TrimSpace(m.kitIn.Value())
-	if kit == "" {
-		kit = config.DefaultKit
-	}
-	sbx.Kit = kit
-	var selected []string
-	for _, f := range m.kitFeatures {
-		if m.kitSelected[f.Name] {
-			selected = append(selected, f.Name)
+	var roPaths []string
+	for _, part := range strings.Split(m.roPathsIn.Value(), ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			roPaths = append(roPaths, p)
 		}
 	}
-	sbx.Features = selected
+	sbx.ROPaths = roPaths
 	return sbx
 }
 
@@ -1078,7 +1000,7 @@ func (m *Model) runSystemCheckCmd() tea.Cmd {
 		prof = m.existing.Models[name]
 	}
 	sbxProv := m.opts.SandboxProvider
-	socketPath := m.existing.Sandbox.SocketPath
+	sbxCfg := m.buildSandboxConfig()
 
 	return func() tea.Msg {
 		msg := systemCheckMsg{
@@ -1110,9 +1032,9 @@ func (m *Model) runSystemCheckCmd() tea.Cmd {
 			}
 		}
 
-		// 2. Check Docker Sandboxes daemon preflight.
+		// 2. Check OS-native sandbox backend preflight.
 		if sbxProv == nil {
-			if p, err := sandbox.NewSDKProvider(socketPath); err == nil {
+			if p, err := sandbox.NewProvider(sandbox.Backend(sbxCfg.Backend)); err == nil {
 				sbxProv = p
 			} else {
 				msg.sbxErr = err
@@ -1130,7 +1052,7 @@ func (m *Model) runSystemCheckCmd() tea.Cmd {
 
 func (m *Model) View() tea.View {
 	boxW := min(82, max(58, m.width-4))
-	stepLabels := []string{"1. Provider", "2. Model", "3. Sandbox", "4. Toolchains", "5. Setup & Save"}
+	stepLabels := []string{"1. Provider", "2. Model", "3. Sandbox", "4. Review & Save"}
 	activeStepIdx := int(m.step)
 	if m.step == stepProvisionConfirm {
 		activeStepIdx = int(stepReview)
@@ -1157,8 +1079,6 @@ func (m *Model) View() tea.View {
 		body = m.viewModelStep()
 	case stepSandbox:
 		body = m.viewSandboxStep()
-	case stepKitFeatures:
-		body = m.viewKitFeaturesStep()
 	case stepReview:
 		body = m.viewReviewStep()
 	case stepProvisionConfirm:
@@ -1299,85 +1219,47 @@ func (m *Model) viewModelStep() string {
 
 func (m *Model) viewSandboxStep() string {
 	var b strings.Builder
-	b.WriteString(m.styles.subtitle.Render("Configure Docker Sandbox (SBX) workspace defaults:"))
+	b.WriteString(m.styles.subtitle.Render("Configure OS-native workspace sandbox defaults:"))
 	b.WriteString("\n\n")
-
-	fmt.Fprintf(&b, "%s %s\n",
-		m.styles.label.Render("Workspace Mode:"),
-		m.styles.ok.Render("Direct Mode (RW — Phase 1 MVP)")+" "+m.styles.muted.Render("(Clone Mode in Phase 2)"),
-	)
 
 	l0 := m.styles.label
 	if m.sbxFocus == 0 {
 		l0 = m.styles.labelAct
 	}
-	persistBtn := m.styles.toggleOff.Render("Persist per workspace")
-	ephBtn := m.styles.toggleOff.Render("Ephemeral per session")
-	if m.lifecycleIdx == 0 {
-		persistBtn = m.styles.toggleOn.Render("Persist per workspace")
+	autoBtn := m.styles.toggleOff.Render("OS-Native Auto (bwrap / Seatbelt)")
+	noneBtn := m.styles.toggleOff.Render("Unsandboxed (host)")
+	if m.backendIdx == 0 {
+		autoBtn = m.styles.toggleOn.Render("OS-Native Auto (bwrap / Seatbelt)")
 	} else {
-		ephBtn = m.styles.toggleOn.Render("Ephemeral per session")
+		noneBtn = m.styles.toggleOn.Render("Unsandboxed (host)")
 	}
-	fmt.Fprintf(&b, "%s %s %s\n", l0.Render("Sandbox Lifecycle:"), persistBtn, ephBtn)
+	fmt.Fprintf(&b, "%s %s %s\n", l0.Render("Sandbox Backend:"), autoBtn, noneBtn)
 
-	l1 := m.styles.label
-	if m.sbxFocus == 1 {
-		l1 = m.styles.labelAct
-	}
-	denyBtn := m.styles.toggleOff.Render("Deny all (Recommended)")
-	allowBtn := m.styles.toggleOff.Render("Allow all")
-	if m.networkIdx == 0 {
-		denyBtn = m.styles.toggleOn.Render("Deny all (Recommended)")
-	} else {
-		allowBtn = m.styles.toggleOn.Render("Allow all")
-	}
-	fmt.Fprintf(&b, "%s %s %s\n", l1.Render("Network Egress:"), denyBtn, allowBtn)
+	if m.backendIdx == 0 {
+		l1 := m.styles.label
+		if m.sbxFocus == 1 {
+			l1 = m.styles.labelAct
+		}
+		denyBtn := m.styles.toggleOff.Render("Deny all / Offline (Recommended)")
+		allowBtn := m.styles.toggleOff.Render("Allow all (Online)")
+		if m.networkIdx == 0 {
+			denyBtn = m.styles.toggleOn.Render("Deny all / Offline (Recommended)")
+		} else {
+			allowBtn = m.styles.toggleOn.Render("Allow all (Online)")
+		}
+		fmt.Fprintf(&b, "%s %s %s\n", l1.Render("Network Egress:"), denyBtn, allowBtn)
 
-	if m.networkIdx == 0 {
 		l2 := m.styles.label
 		if m.sbxFocus == 2 {
 			l2 = m.styles.labelAct
 		}
-		fmt.Fprintf(&b, "%s %s\n", l2.Render("Allow Hosts:"), m.allowHostsIn.View())
+		fmt.Fprintf(&b, "%s %s\n", l2.Render("Extra RO Paths:"), m.roPathsIn.View())
 	}
-
-	l3 := m.styles.label
-	if m.sbxFocus == 3 {
-		l3 = m.styles.labelAct
-	}
-	fmt.Fprintf(&b, "%s %s\n", l3.Render("Sandbox Kit:"), m.kitIn.View())
 
 	b.WriteString("\n")
-	b.WriteString(m.styles.muted.Render("Tools execute inside the microVM by default (host_allowlist: [])."))
+	b.WriteString(m.styles.muted.Render("Workspace folder is mounted RW; host toolchains are RO; ~/.oval, ~/.ssh, and /mnt/c stay hidden."))
 	b.WriteString("\n\n")
-	b.WriteString(m.styles.keyHint.Render("Tab/↑/↓ field  •  ←/→/Space toggle  •  Enter toolchains  •  Esc back"))
-	return b.String()
-}
-
-func (m *Model) viewKitFeaturesStep() string {
-	var b strings.Builder
-	b.WriteString(m.styles.subtitle.Render("Select optional sandbox toolchains & CLI tools (installed into microVMs on reset):"))
-	b.WriteString("\n\n")
-	for i, f := range m.kitFeatures {
-		cursor := "  "
-		if i == m.kitFeatIdx {
-			cursor = m.styles.selected.Render("▸ ")
-		}
-		check := m.styles.muted.Render("[ ]")
-		if m.kitSelected[f.Name] {
-			check = m.styles.ok.Render("[x]")
-		}
-		name := m.styles.unselect.Render(f.DisplayName)
-		if i == m.kitFeatIdx {
-			name = m.styles.selected.Render(f.DisplayName)
-		}
-		fmt.Fprintf(&b, "%s%s %s %s\n", cursor, check, name, m.styles.muted.Render("("+f.Name+")"))
-		fmt.Fprintf(&b, "      %s\n", m.styles.muted.Render(f.Description))
-	}
-	b.WriteString("\n")
-	b.WriteString(m.styles.muted.Render("Base sbx/shell already includes git, rg, make, curl, and python3. Existing VMs require `ov --reset-sandbox` or `/sandbox reset`."))
-	b.WriteString("\n\n")
-	b.WriteString(m.styles.keyHint.Render("↑/↓ move  •  Space toggle  •  Enter review  •  Esc back"))
+	b.WriteString(m.styles.keyHint.Render("Tab/↑/↓ field  •  ←/→/Space toggle  •  Enter review  •  Esc back"))
 	return b.String()
 }
 
@@ -1404,17 +1286,15 @@ func (m *Model) viewReviewStep() string {
 	if prof.ContextWindow > 0 {
 		fmt.Fprintf(&b, "%s %d tokens\n", m.styles.label.Render("Context Window:"), prof.ContextWindow)
 	}
-	fmt.Fprintf(&b, "%s mode=%s, lifecycle=%s, network=%s, kit=%s\n",
-		m.styles.label.Render("Sandbox:"), sbx.Mode, sbx.Lifecycle, sbx.Network.DefaultPolicy, sbx.Kit)
-	featSummary := "none (base sbx/shell only)"
-	if len(sbx.Features) > 0 {
-		featSummary = strings.Join(sbx.Features, ", ")
+	fmt.Fprintf(&b, "%s backend=%s, network=%s\n",
+		m.styles.label.Render("Sandbox:"), sbx.Backend, sbx.Network.DefaultPolicy)
+	if len(sbx.ROPaths) > 0 {
+		fmt.Fprintf(&b, "%s %s\n", m.styles.label.Render("Extra RO Paths:"), strings.Join(sbx.ROPaths, ", "))
 	}
-	fmt.Fprintf(&b, "%s %s\n", m.styles.label.Render("Toolchains:"), featSummary)
 
 	b.WriteString("\n")
 	if m.checking {
-		b.WriteString(m.spin.View() + " " + m.styles.muted.Render("Running LLM, KVM, and Docker Sandboxes checks..."))
+		b.WriteString(m.spin.View() + " " + m.styles.muted.Render("Running LLM and OS-native sandbox checks..."))
 	} else if m.checkDone {
 		if m.llmCheckOK {
 			fmt.Fprintf(&b, "%s %s\n", m.styles.ok.Render("✓ LLM:"), m.llmCheckMsg)
@@ -1422,40 +1302,16 @@ func (m *Model) viewReviewStep() string {
 			fmt.Fprintf(&b, "%s %s\n", m.styles.warn.Render("! LLM:"), m.llmCheckMsg)
 		}
 
-		if m.hostEnv.KVMRequired {
-			switch {
-			case m.hostEnv.KVMAvailable:
-				fmt.Fprintf(&b, "%s /dev/kvm accessible\n", m.styles.ok.Render("✓ KVM:"))
-			case m.hostEnv.KVMGroupConfigured && m.hostEnv.DaemonRunning && m.hostEnv.DaemonHasKVM:
-				fmt.Fprintf(&b, "%s sandboxd has kvm group (open a new shell for direct /dev/kvm)\n", m.styles.ok.Render("✓ KVM:"))
-			case m.hostEnv.KVMGroupConfigured:
-				fmt.Fprintf(&b, "%s in kvm group — restart daemon from a new shell or press [i]\n", m.styles.warn.Render("! KVM:"))
-			case !m.hostEnv.KVMDeviceExists:
-				fmt.Fprintf(&b, "%s /dev/kvm not found (enable nested virtualization in WSL2/BIOS)\n", m.styles.err.Render("✖ KVM:"))
-			default:
-				fmt.Fprintf(&b, "%s /dev/kvm not accessible yet (missing kvm group membership)\n", m.styles.warn.Render("! KVM:"))
+		if sbx.Backend == config.SandboxBackendNone {
+			fmt.Fprintf(&b, "%s unsandboxed host execution enabled (opt-in)\n", m.styles.warn.Render("! Sandbox:"))
+		} else if m.preflightEr == nil && m.preflight != nil {
+			detail := string(m.preflight.Backend)
+			if m.preflight.ToolPath != "" {
+				detail += " (" + m.preflight.ToolPath + ")"
 			}
-		}
-
-		if m.hostEnv.SBXInstalled {
-			fmt.Fprintf(&b, "%s installed (%s)\n", m.styles.ok.Render("✓ sbx CLI:"), m.hostEnv.SBXPath)
+			fmt.Fprintf(&b, "%s ready — %s\n", m.styles.ok.Render("✓ Sandbox:"), detail)
 		} else {
-			fmt.Fprintf(&b, "%s not installed yet\n", m.styles.warn.Render("! sbx CLI:"))
-		}
-
-		if m.hostEnv.SBXInstalled {
-			if m.hostEnv.PolicyInitialized {
-				fmt.Fprintf(&b, "%s local policy initialized\n", m.styles.ok.Render("✓ SBX policy:"))
-			} else {
-				fmt.Fprintf(&b, "%s local policy not initialized (run `sbx policy init deny-all`)\n", m.styles.warn.Render("! SBX policy:"))
-			}
-		}
-
-		if m.preflightEr == nil {
-			fmt.Fprintf(&b, "%s ready (host_path=%v, policies=%v)\n",
-				m.styles.ok.Render("✓ SBX daemon:"), m.preflight.SupportsHostPath, m.preflight.SupportsPolicies)
-		} else {
-			fmt.Fprintf(&b, "%s not ready yet (%v)\n", m.styles.warn.Render("! SBX daemon:"), m.preflightEr)
+			fmt.Fprintf(&b, "%s not ready yet (%v)\n", m.styles.warn.Render("! Sandbox:"), m.preflightEr)
 		}
 
 		if m.provisionMsg != "" {
@@ -1464,13 +1320,13 @@ func (m *Model) viewReviewStep() string {
 
 		if len(m.provisionPlan) > 0 {
 			fmt.Fprintf(&b, "\n%s\n",
-				m.styles.selected.Render(fmt.Sprintf("▸ Press [i] to install & configure SBX / KVM now (%d step(s))", len(m.provisionPlan))))
+				m.styles.selected.Render(fmt.Sprintf("▸ Press [i] to install bubblewrap now (%d step(s))", len(m.provisionPlan))))
 		}
 	}
 
 	b.WriteString("\n")
 	if m.checkDone && len(m.provisionPlan) > 0 {
-		b.WriteString(m.styles.keyHint.Render("i install/configure SBX & KVM  •  Enter save & finish  •  r re-check  •  Esc back  •  q cancel"))
+		b.WriteString(m.styles.keyHint.Render("i install bubblewrap  •  Enter save & finish  •  r re-check  •  Esc back  •  q cancel"))
 	} else {
 		b.WriteString(m.styles.keyHint.Render("Enter save & finish  •  r re-check  •  Esc back  •  q/Ctrl+C cancel"))
 	}

@@ -65,7 +65,7 @@ func (bashTool) Name() string            { return "bash" }
 func (bashTool) Target() ExecutionTarget { return TargetSandbox }
 func (bashTool) ReadOnly() bool          { return false }
 func (bashTool) Description() string {
-	return "Execute a shell command inside the isolated sandbox microVM. Use for running tests, builds, linters, git inside sandbox, or shell utilities."
+	return "Execute a shell command inside the isolated workspace sandbox. Use for running tests, builds, linters, or shell utilities."
 }
 func (bashTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{

@@ -12,7 +12,7 @@ func TestParseAndCompareSemver(t *testing.T) {
 		want string
 		ok   bool
 	}{
-		{"sbx version v0.57.0 9d19048e5ee8fb (build 49778848696.1)", "0.57.0", true},
+		{"bubblewrap 0.9.0", "0.9.0", true},
 		{"git version 2.53.0", "2.53.0", true},
 		{"git version 2.39.5 (Apple Git-154)", "2.39.5", true},
 		{"git version 2.47.1.windows.1", "2.47.1", true},
