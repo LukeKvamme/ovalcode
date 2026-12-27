@@ -31,6 +31,7 @@ Complete reference for:
 - `LooksLikeEnvVar(s string) bool` — matches `^[A-Z][A-Z0-9_]*$` (len 2..64).
 - `NormalizeThinkingLevel(raw string) (string, error)` — normalizes aliases (`""`/`"default"` → `"auto"`, `"none"`/`"disabled"`/`"0"` → `"off"`, `"minimal"` → `"low"`, `"med"` → `"medium"`, `"xhigh"` → `"max"`).
 - `ParseAutoCompactPercent(raw string) (int, error)` / `FormatAutoCompactPercent(pct int) string` — parses `"off"`/`"0"` or `"10%".."95%"` (`MinAutoCompactPercent..MaxAutoCompactPercent`) into `sessions.auto_compact_percent`.
+- `ToolsConfig.MaxStepsPerTurn` (`tools.max_steps_per_turn`) — global-only LLM/tool-step cap per turn. `0` (default) is unlimited; a positive integer stops the turn with `max_steps`. Negative values are rejected, and repo settings cannot override it.
 - `MaskSecret(s string) string` — safe masked display (`abcd…wxyz` or `••••`).
 
 **Key Methods on `ModelProfile`**:
@@ -116,9 +117,13 @@ type WorkspaceStrategy interface {
 }
 ```
 
-**Implementations**:
-- `NewSDKProvider(socketPath string) (*SDKProvider, error)` — real Docker Sandboxes Go SDK client (`NewLocalClient`, optional `WithLocalSocketPath`).
+**Implementations & Provisioning Helpers**:
+- `NewSDKProvider(socketPath string) (*SDKProvider, error)` — real Docker Sandboxes Go SDK client (`NewLocalClient`, optional `WithLocalSocketPath`). Supports `SetStateDir(dir)` for host-owned provisioning manifests and `SetApprovedKitRoot(root)` for trusted local kit source confinement.
 - `NewMockProvider() *MockProvider` — deterministic in-process local-exec sandbox for unit/integration tests.
+- `ResolveNetworkMode(sum NetworkSummary, inspectErr error, configuredDefault string) string` — distinguishes observed daemon network policy (`sum.Verified == true`) from configured-but-unverified fallback (`"<mode> (configured; unverified)"`, defaulting to `deny_all`).
+- `CanonicalizeIdentity(spec Spec)` / `ProvisioningIdentity.Fingerprint()` / `CompareManifest(...)` / `ManifestStore` — canonical SHA-256 provisioning identity stored in host-owned `~/.oval/sandboxes/<display-name>.json` (mode `0600`). On mismatch or missing legacy manifest, `Ensure` returns `*ProvisioningMismatchError` (`errors.Is(err, ErrProvisioningMismatch)`) without modifying or deleting the existing sandbox.
+- `ValidateFeatureSources(...)` / `HashFeatureDir(...)` / `ReconcileScopedNetworkPolicy(...)` / `RevokeScopedNetworkRules(...)` — trusted hybrid CLI creation (`sbx create ... --kit ...`) + SDK attach + marker verification + exact-ID scoped network policy reconciliation. Gated behind explicit `Spec.AllowHybridCreate`.
+- `BuiltinFeatures()` / `LookupFeature(name)` / `MaterializeFeatures(kitsRoot, names)` (`internal/sandbox/kits.go`) — host-owned pinned opt-in kit catalog materialized under `~/.oval/kits/<name>/` (each with SHA-256 verification, build-time smoke tests, and `/usr/local/share/oval-kits/<name>.marker`): `go` (`1.27.0`), `c-toolchain` (Debian 13 trixie `gcc`/`g++`/`cc`/`c++`/`libc6-dev`/`binutils`), `java` (Temurin OpenJDK 21 LTS `21.0.13.1+2`), `node` (`22.24.0` LTS), `rust` (`1.101.0`), `python-uv` (`0.14.0`), `godot` (`4.8-stable` headless), and `agent-tools` (`jq`, `yq`, `fd`, `ast-grep`/`sg`, `shellcheck`). Configured via global-only `sandbox.features` in `~/.oval/settings.json` or toggled in `/settings` (requiring explicit `/sandbox reset` or `oval --reset-sandbox`).
 - `InspectHostEnv() HostEnvStatus` — probes `sbx` on `PATH`, `sbx policy ls`, Linux `/dev/kvm` existence & RW access, `/etc/group` `kvm` membership (`getent group kvm`), and live `sandboxd` process `Groups:` via `/proc/<pid>/status`.
 - `DisplayName(absWorkspace string, mode Mode) string` — deterministic `ovalcode-<slug>-<mode>-<8hex>` (≤ 63 ASCII chars).
 
@@ -215,7 +220,9 @@ type Tool interface {
 - **Observed Local v0.57.0 `GET /v0/features` Capabilities**:
   - Served: `sandbox.{create,get,list,start,stop,delete,renew_timeout}`, `process.{exec,get,get_output,interact,list,signal,start}`, `file.{export,get_content,import,replace_content}`, `port.*`, `secret.*`, `kit.resolve`, `operation.{get,get_events}`, `policy.*` (`authority: "delegated"`).
   - `sandbox.create.inputs`: `["storage.host_path", "bindings.credentials", "bindings.volumes"]` (`policy_ids` and `labels` are NOT accepted locally in v0.57.0).
-  - `networkpolicy.get`: `served: false` locally.
+  - `networkpolicy.get`: `served: false` locally; `Sandbox.NetworkPolicy(ctx)` returns `sandbox: not supported by this deployment: networkpolicy.get` in the tested configuration.
+  - Local network rules are managed with sandbox-scoped `sbx policy allow/rm network --sandbox NAME ...`; there is no `sbx policy attach` subcommand. `sbx policy ls` supports `--json` and `--wide` for structured/rule-ID inspection. Host-verified scoped rules include exact `scope`/`applies_to` of `sandbox:NAME`, `resource_type: network`, `decision`, `resources`, `status`, `actions`, and a removable rule `id`; cleanup must revalidate scope before using that ID.
+  - `SDKInstance.NetworkPolicy` returns `NetworkSummary{Verified: false}` with the inspection error when `networkpolicy.get` is unserved; callers use `sandbox.ResolveNetworkMode` to display `<configured> (configured; unverified)` rather than presenting configured policy as observed runtime enforcement.
 
 ### 2.2 OpenAI-Compatible / OpenRouter (`internal/llm/openai_compat.go`)
 - **Chat**: `POST <base_url>/chat/completions` with `stream: true`, `stream_options: {"include_usage": true}`, optional `reasoning_effort` (`none`/`low`/`medium`/`high`, or `xhigh` for `max` on `openrouter.ai`). Automatic HTTP 400 fallback retries stripping `stream_options` and/or `reasoning_effort` for older local servers.
@@ -243,6 +250,9 @@ type Tool interface {
 ## 3. On-Disk File Schemas
 
 ### 3.1 `~/.oval/settings.json` (mode `0600`)
+
+`sandbox.kit` is trusted global-only configuration. Repo-local `<workspace>/.oval/settings.json` values for `sandbox.kit` are ignored with a `config_trust` warning; `oval init --project` does not write a repo kit value. Kit source builds require separate explicit user initiation.
+
 ```json
 {
   "default_model": "openrouter",
@@ -277,7 +287,8 @@ type Tool interface {
   "tools": {
     "host_allowlist": [],
     "max_output_bytes": 32768,
-    "default_command_timeout_seconds": 120
+    "default_command_timeout_seconds": 120,
+    "max_steps_per_turn": 0
   },
   "sessions": { "auto_resume": false, "auto_compact_percent": 70 },
   "ui": { "show_thinking": true, "show_tools": true }
@@ -326,3 +337,4 @@ All 6 built-ins have `Target() == TargetSandbox`. File tools validate paths via 
 | `git_branch_delete` | `false` | `true` | **`name`** | Safe delete (`git branch -d` only — never `-D`); refuses current branch, unmerged branches, or branches checked out in another worktree |
 | `git_branch_merge` | `false` | **`per-call`** | **`branch`** | Runs non-destructive `git merge-tree` preflight; implements `PerCallApprovalTool` (`AlwaysPrompt() == true` — ignores `[a]` session allow and global `approved_tools`) |
 | `oval_docs` | `true` | `false` | **`action`** (`list`/`read`/`search`), `doc`, `query`, `offset`, `limit` | Strictly jailed to `~/.oval/documentation/*.md` (blocks traversal & escaping symlinks) |
+| `sandbox_warm` | `false` | **`per-call`** | `ecosystem` (`auto`/`go`/`node`/`rust`/`python`) | Curated dependency cache warming (`go mod download`, `npm ci --ignore-scripts`, `cargo fetch`, `uv sync`); temporarily opens only curated official registry hosts and unconditionally revokes exact rule IDs back to `deny-all`; implements `PerCallApprovalTool` (`AlwaysPrompt() == true`) |

@@ -50,6 +50,156 @@ func (p *scriptedProvider) Stream(_ context.Context, req llm.ChatRequest) (<-cha
 	return ch, nil
 }
 
+func TestEngineUnlimitedToolStepsByDefault(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {
+			Dialect:       config.DialectOpenAICompat,
+			BaseURL:       "http://localhost:9999/v1",
+			Model:         "test-llm",
+			ContextWindow: 1000000,
+		},
+	}
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Settings.Tools.MaxStepsPerTurn != 0 {
+		t.Fatalf("default MaxStepsPerTurn = %d, want 0 (unlimited)", cfg.Settings.Tools.MaxStepsPerTurn)
+	}
+
+	const toolSteps = 40 // Must pass the old hard-coded limit of 32.
+	turns := make([][]llm.StreamEvent, 0, toolSteps+1)
+	for i := 0; i < toolSteps; i++ {
+		turns = append(turns, []llm.StreamEvent{
+			{Type: llm.EventToolCall, ToolCall: &llm.ToolCall{
+				ID:        fmt.Sprintf("call-%d", i),
+				Name:      "bash",
+				Arguments: json.RawMessage(`{"command":"true"}`),
+			}},
+			{Type: llm.EventDone, StopReason: "tool_calls"},
+		})
+	}
+	turns = append(turns, []llm.StreamEvent{
+		{Type: llm.EventTextDelta, Text: "Finished all tool steps."},
+		{Type: llm.EventDone, StopReason: "stop"},
+	})
+	scripted := &scriptedProvider{profile: cfg.Settings.Models["test-model"], turns: turns}
+	eng, err := NewEngine(Options{
+		Config:          cfg,
+		SandboxProvider: sandbox.NewMockProvider(),
+		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
+			return scripted, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if eng.opts.MaxStepsPerTurn != 0 {
+		t.Fatalf("engine MaxStepsPerTurn = %d, want unlimited", eng.opts.MaxStepsPerTurn)
+	}
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+	<-eng.Events() // SessionReadyEvent
+
+	if err := eng.SendMessage("Run more than 32 tool steps"); err != nil {
+		t.Fatal(err)
+	}
+	toolsFinished := 0
+	for ev := range eng.Events() {
+		switch e := ev.(type) {
+		case ToolCallFinishedEvent:
+			toolsFinished++
+		case WarningEvent:
+			if e.Code == "max_steps" {
+				t.Fatalf("unexpected max_steps cutoff: %s", e.Message)
+			}
+		case TurnFinishedEvent:
+			if e.StopReason != "stop" {
+				t.Fatalf("StopReason = %q, want stop", e.StopReason)
+			}
+			goto done
+		}
+	}
+done:
+	if toolsFinished != toolSteps {
+		t.Fatalf("executed %d tool calls, want %d", toolsFinished, toolSteps)
+	}
+	if len(scripted.seen) != toolSteps+1 {
+		t.Fatalf("LLM calls = %d, want %d", len(scripted.seen), toolSteps+1)
+	}
+}
+
+func TestEngineConfiguredMaxStepsStillStopsTurn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.Tools.MaxStepsPerTurn = 2
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {Dialect: config.DialectOpenAICompat, BaseURL: "http://localhost:9999/v1", Model: "test-llm"},
+	}
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolTurn := []llm.StreamEvent{
+		{Type: llm.EventToolCall, ToolCall: &llm.ToolCall{ID: "call", Name: "bash", Arguments: json.RawMessage(`{"command":"true"}`)}},
+		{Type: llm.EventDone, StopReason: "tool_calls"},
+	}
+	scripted := &scriptedProvider{
+		profile: cfg.Settings.Models["test-model"],
+		turns:   [][]llm.StreamEvent{toolTurn, toolTurn},
+	}
+	eng, err := NewEngine(Options{
+		Config:          cfg,
+		SandboxProvider: sandbox.NewMockProvider(),
+		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
+			return scripted, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if eng.opts.MaxStepsPerTurn != 2 {
+		t.Fatalf("engine MaxStepsPerTurn = %d, want configured limit 2", eng.opts.MaxStepsPerTurn)
+	}
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+	<-eng.Events()
+	if err := eng.SendMessage("stop at configured cap"); err != nil {
+		t.Fatal(err)
+	}
+	for ev := range eng.Events() {
+		if e, ok := ev.(TurnFinishedEvent); ok {
+			if e.StopReason != "max_steps" {
+				t.Fatalf("StopReason = %q, want max_steps", e.StopReason)
+			}
+			return
+		}
+	}
+	t.Fatal("turn did not finish")
+}
+
 func TestEngineMultiStepToolLoopAndResume(t *testing.T) {
 	ctx := context.Background()
 	globalDir := t.TempDir()
@@ -505,6 +655,299 @@ doneTurn2:
 	}
 	if !foundComp {
 		t.Errorf("expected TypeCompaction record in JSONL transcript")
+	}
+}
+
+func TestEngineAutoCompactAfterToolOutput(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.Sessions.AutoCompactPercent = 85
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {
+			Dialect: config.DialectOpenAICompat, BaseURL: "http://localhost:9999/v1",
+			Model: "test-llm", ContextWindow: 1000,
+		},
+	}
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The provider reports 80%, then the tool returns enough output to reach 92%.
+	// Compaction must happen before the next agent request, not only after the turn.
+	scripted := &scriptedProvider{
+		profile: cfg.Settings.Models["test-model"],
+		turns: [][]llm.StreamEvent{
+			{
+				{Type: llm.EventToolCall, ToolCall: &llm.ToolCall{
+					ID: "large-output", Name: "bash", Arguments: json.RawMessage(`{"command":"printf '%0480d' 0"}`),
+				}},
+				{Type: llm.EventUsage, Usage: &llm.Usage{PromptTokens: 790, CompletionTokens: 10}},
+				{Type: llm.EventDone, StopReason: "tool_calls"},
+			},
+			{
+				{Type: llm.EventTextDelta, Text: "Summary after large tool output."},
+				{Type: llm.EventDone, StopReason: "stop"},
+			},
+			{
+				{Type: llm.EventTextDelta, Text: "Continued after compaction."},
+				{Type: llm.EventDone, StopReason: "stop"},
+			},
+		},
+	}
+	eng, err := NewEngine(Options{
+		Config: cfg, SandboxProvider: sandbox.NewMockProvider(),
+		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) { return scripted, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+	<-eng.Events()
+
+	// 480 bytes / 4 = 120 estimated tokens: 800 + 120 = 920 / 1000 = 92%.
+
+	if err := eng.SendMessage("produce a large tool result"); err != nil {
+		t.Fatal(err)
+	}
+	var compaction *CompactionEvent
+	for ev := range eng.Events() {
+		switch e := ev.(type) {
+		case CompactionEvent:
+			cp := e
+			compaction = &cp
+		case WarningEvent:
+			if e.Code == "auto_compact_failed" {
+				t.Fatalf("auto-compaction failed: %s", e.Message)
+			}
+		case TurnFinishedEvent:
+			goto finished
+		}
+	}
+finished:
+	if compaction == nil {
+		t.Fatal("expected auto-compaction after tool output reached 92% with an 85% threshold")
+	}
+	if compaction.TriggerPercent < 85 || compaction.ThresholdPercent != 85 {
+		t.Fatalf("unexpected compaction metadata: %+v", *compaction)
+	}
+	if len(scripted.seen) != 3 {
+		t.Fatalf("LLM requests = %d, want tool step + compaction + continued step", len(scripted.seen))
+	}
+	compReq := scripted.seen[1]
+	if compReq.Thinking != config.ThinkingOff {
+		t.Errorf("compaction Thinking = %q, want off", compReq.Thinking)
+	}
+	wantBudget := compactionOutputBudget(1000, 920, compactionMaxTokens)
+	if compReq.MaxTokens != wantBudget {
+		t.Errorf("compaction MaxTokens = %d, want context-bounded %d", compReq.MaxTokens, wantBudget)
+	}
+	continued := scripted.seen[2]
+	if len(continued.Messages) == 0 || !strings.HasPrefix(continued.Messages[0].Content, "[Earlier conversation summary]") {
+		t.Fatalf("continued request did not start with compaction summary: %+v", continued.Messages)
+	}
+	for _, msg := range continued.Messages {
+		if msg.Role == llm.RoleTool {
+			t.Fatalf("retained orphaned tool result after mid-turn compaction: %+v", continued.Messages)
+		}
+	}
+
+	// Reopening the JSONL session must reconstruct the same compacted history.
+	_, sessionPath, _ := eng.SessionInfo()
+	records, err := session.ReadAll(sessionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed, _ := replayRecords(records)
+	eng.mu.Lock()
+	live := append([]llm.Message(nil), eng.messages...)
+	eng.mu.Unlock()
+	if len(replayed) != len(live) {
+		t.Fatalf("replayed message count = %d, live = %d\nreplayed: %+v\nlive: %+v", len(replayed), len(live), replayed, live)
+	}
+	for i := range live {
+		if replayed[i].Role != live[i].Role || replayed[i].Content != live[i].Content {
+			t.Fatalf("replayed message %d differs:\nreplayed: %+v\nlive: %+v", i, replayed[i], live[i])
+		}
+	}
+}
+
+func TestCompactHistoryDisablesThinkingAndRetriesTruncation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {
+			Dialect: config.DialectOpenAICompat, BaseURL: "http://localhost:9999/v1",
+			Model: "reasoning-model", ContextWindow: 20000,
+		},
+	}
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scripted := &scriptedProvider{
+		profile: cfg.Settings.Models["test-model"],
+		turns: [][]llm.StreamEvent{
+			{
+				{Type: llm.EventThinkingDelta, Thinking: "reasoning consumed the output budget"},
+				{Type: llm.EventUsage, Usage: &llm.Usage{PromptTokens: 100, CompletionTokens: 50, CostUSD: 0.01}},
+				{Type: llm.EventDone, StopReason: "length"},
+			},
+			{
+				{Type: llm.EventTextDelta, Text: "Visible summary after retry."},
+				{Type: llm.EventUsage, Usage: &llm.Usage{PromptTokens: 200, CompletionTokens: 25, CostUSD: 0.02}},
+				{Type: llm.EventDone, StopReason: "stop"},
+			},
+		},
+	}
+	eng, err := NewEngine(Options{
+		Config: cfg, SandboxProvider: sandbox.NewMockProvider(),
+		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) { return scripted, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+	<-eng.Events()
+	eng.mu.Lock()
+	eng.messages = []llm.Message{
+		{Role: llm.RoleUser, Content: "first request"},
+		{Role: llm.RoleAssistant, Content: "first answer"},
+	}
+	eng.mu.Unlock()
+
+	if err := eng.CompactHistory(ctx); err != nil {
+		t.Fatalf("CompactHistory() error after truncated first response: %v", err)
+	}
+	if len(scripted.seen) != 2 {
+		t.Fatalf("compaction requests = %d, want initial request + retry", len(scripted.seen))
+	}
+	for i, req := range scripted.seen {
+		if req.Thinking != config.ThinkingOff {
+			t.Errorf("request %d Thinking = %q, want off", i, req.Thinking)
+		}
+		if len(req.Tools) != 0 {
+			t.Errorf("request %d unexpectedly exposed tools to compaction", i)
+		}
+	}
+	if scripted.seen[0].MaxTokens != compactionMaxTokens || scripted.seen[1].MaxTokens != compactionMaxTokens*2 {
+		t.Fatalf("unexpected compaction token budgets: %d then %d", scripted.seen[0].MaxTokens, scripted.seen[1].MaxTokens)
+	}
+	eng.mu.Lock()
+	messages := append([]llm.Message(nil), eng.messages...)
+	eng.mu.Unlock()
+	if len(messages) != 1 || !strings.Contains(messages[0].Content, "Visible summary after retry.") {
+		t.Fatalf("compaction did not install retry summary: %+v", messages)
+	}
+	eng.mu.Lock()
+	totalInput, totalOutput, totalCost := eng.totalInput, eng.totalOutput, eng.totalCostUSD
+	eng.mu.Unlock()
+	if totalInput != 300 || totalOutput != 75 || totalCost != 0.03 {
+		t.Fatalf("retry usage not fully accounted: input=%d output=%d cost=%f", totalInput, totalOutput, totalCost)
+	}
+}
+
+func TestCompactionOutputBudgetReservesContext(t *testing.T) {
+	if got := compactionOutputBudget(0, 0, compactionMaxTokens); got != compactionMaxTokens {
+		t.Fatalf("unbounded context budget = %d, want %d", got, compactionMaxTokens)
+	}
+	if got := compactionOutputBudget(10000, 4000, compactionMaxTokens); got != compactionMaxTokens {
+		t.Fatalf("available context budget = %d, want %d", got, compactionMaxTokens)
+	}
+	if got := compactionOutputBudget(10000, 5000, compactionMaxTokens); got != 3976 {
+		t.Fatalf("reserved context budget = %d, want 3976", got)
+	}
+	if got := compactionOutputBudget(10000, 8000, compactionMaxTokens); got != 976 {
+		t.Fatalf("remaining context budget = %d, want 976", got)
+	}
+	if got := compactionOutputBudget(1000, 1000, compactionMaxTokens); got != 1 {
+		t.Fatalf("full context budget = %d, want minimum 1", got)
+	}
+}
+
+func TestReplayRecordsPreservesCompactionTail(t *testing.T) {
+	records := []session.Record{
+		{Type: session.TypeMessage, Role: "user", Content: "old request"},
+		{Type: session.TypeMessage, Role: "assistant", Content: "old answer"},
+		{Type: session.TypeMessage, Role: "user", Content: "current request"},
+		{Type: session.TypeMessage, Role: "assistant", ToolCalls: []session.ToolCallRecord{{ID: "c1", Name: "bash"}}},
+		{Type: session.TypeToolResult, CallID: "c1", Name: "bash", Content: "large result"},
+		{Type: session.TypeCompaction, Summary: "mid-turn summary"},
+		{Type: session.TypeMessage, Role: "assistant", Content: "continued answer"},
+	}
+	msgs, items := replayRecords(records)
+	if len(msgs) != 2 || !strings.Contains(msgs[0].Content, "mid-turn summary") || msgs[1].Content != "continued answer" {
+		t.Fatalf("unexpected replayed messages: %+v", msgs)
+	}
+	if len(items) != 2 || items[0].Kind != "compaction" || items[1].Text != "continued answer" {
+		t.Fatalf("unexpected replayed display items: %+v", items)
+	}
+
+	// A retained tail must also survive replay, not just a fully summarized history.
+	records = []session.Record{
+		{Type: session.TypeMessage, Role: "user", Content: strings.Repeat("first request ", 100)},
+		{Type: session.TypeMessage, Role: "assistant", Content: strings.Repeat("first answer ", 100)},
+		{Type: session.TypeMessage, Role: "user", Content: strings.Repeat("second request ", 100)},
+		{Type: session.TypeMessage, Role: "assistant", Content: strings.Repeat("second answer ", 100)},
+		{Type: session.TypeMessage, Role: "user", Content: "keep this request"},
+		{Type: session.TypeMessage, Role: "assistant", Content: "keep this answer"},
+		{Type: session.TypeCompaction, Summary: "first turn summary"},
+	}
+	msgs, items = replayRecords(records)
+	if len(msgs) != 3 || msgs[1].Content != "keep this request" || msgs[2].Content != "keep this answer" {
+		t.Fatalf("retained tail was lost during replay: %+v", msgs)
+	}
+	if len(items) != 3 || items[1].Text != "keep this request" || items[2].Text != "keep this answer" {
+		t.Fatalf("retained display tail was lost during replay: %+v", items)
+	}
+
+	// Repeated compactions must compose in record order. Compare replay with the
+	// exact split produced from the same live messages at the second checkpoint.
+	liveBeforeSecond := append([]llm.Message(nil), msgs...)
+	liveBeforeSecond = append(liveBeforeSecond,
+		llm.Message{Role: llm.RoleUser, Content: strings.Repeat("later request ", 100)},
+		llm.Message{Role: llm.RoleAssistant, Content: strings.Repeat("later answer ", 100)},
+	)
+	_, wantTail := chooseCompactionSplit(liveBeforeSecond)
+	records = append(records,
+		session.Record{Type: session.TypeMessage, Role: "user", Content: strings.Repeat("later request ", 100)},
+		session.Record{Type: session.TypeMessage, Role: "assistant", Content: strings.Repeat("later answer ", 100)},
+		session.Record{Type: session.TypeCompaction, Summary: "second summary"},
+		session.Record{Type: session.TypeMessage, Role: "assistant", Content: "final answer"},
+	)
+	msgs, items = replayRecords(records)
+	wantLen := 1 + len(wantTail) + 1
+	if len(msgs) != wantLen || !strings.Contains(msgs[0].Content, "second summary") || msgs[len(msgs)-1].Content != "final answer" {
+		t.Fatalf("unexpected messages after repeated compaction: got %+v, want tail %+v", msgs, wantTail)
+	}
+	for i := range wantTail {
+		if msgs[i+1].Role != wantTail[i].Role || msgs[i+1].Content != wantTail[i].Content {
+			t.Fatalf("repeated compaction tail mismatch at %d: got %+v want %+v", i, msgs[i+1], wantTail[i])
+		}
+	}
+	if len(items) == 0 || items[len(items)-1].Text != "final answer" {
+		t.Fatalf("unexpected display items after repeated compaction: %+v", items)
 	}
 }
 
@@ -1210,5 +1653,314 @@ func TestEngineEmitLosslessCoalescingUnderHighThroughputBurst(t *testing.T) {
 	}
 	if gotText.String() != wantText.String() {
 		t.Fatalf("assistant text stream corrupted or truncated: got len=%d want len=%d", gotText.Len(), wantText.Len())
+	}
+}
+
+func TestEngineNetworkTelemetryDistinguishesUnverifiedConfiguredPolicy(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {
+			Dialect:       config.DialectOpenAICompat,
+			BaseURL:       "http://localhost:9999/v1",
+			Model:         "test-llm",
+			ContextWindow: 32000,
+		},
+	}
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prov := sandbox.NewMockProvider()
+	prov.NetworkPolicyErr = fmt.Errorf("sandbox: not supported by this deployment: networkpolicy.get")
+
+	eng, err := NewEngine(Options{
+		Config:          cfg,
+		SandboxProvider: prov,
+		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
+			return &scriptedProvider{profile: cfg.Settings.Models["test-model"]}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(ctx) }()
+
+	ev := <-eng.Events()
+	ready, ok := ev.(SessionReadyEvent)
+	if !ok {
+		t.Fatalf("first event = %T, want SessionReadyEvent", ev)
+	}
+	const wantMode = "deny_all (configured; unverified)"
+	if ready.NetworkMode != wantMode {
+		t.Fatalf("SessionReadyEvent.NetworkMode = %q, want %q", ready.NetworkMode, wantMode)
+	}
+
+	st, err := eng.SandboxStatus(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.NetworkMode != wantMode {
+		t.Fatalf("SandboxStatus.NetworkMode = %q, want %q", st.NetworkMode, wantMode)
+	}
+
+	if err := eng.ResetSandbox(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var resetStatus *SandboxStatusEvent
+	for {
+		select {
+		case e := <-eng.Events():
+			if se, ok := e.(SandboxStatusEvent); ok && se.State == "running" {
+				cp := se
+				resetStatus = &cp
+			}
+		default:
+			goto checked
+		}
+	}
+checked:
+	if resetStatus == nil || resetStatus.NetworkMode != wantMode {
+		t.Fatalf("ResetSandbox SandboxStatusEvent = %+v, want NetworkMode %q", resetStatus, wantMode)
+	}
+}
+
+func TestEngineSetSandboxFeaturesPersistsGlobalAndRequiresExplicitReset(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {
+			Dialect:       config.DialectOpenAICompat,
+			BaseURL:       "http://localhost:9999/v1",
+			Model:         "test-llm",
+			ContextWindow: 32000,
+		},
+	}
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prov := sandbox.NewMockProvider()
+	eng, err := NewEngine(Options{
+		Config:          cfg,
+		SandboxProvider: prov,
+		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
+			return &scriptedProvider{profile: cfg.Settings.Models["test-model"]}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(ctx) }()
+
+	// Unknown feature is rejected.
+	if err := eng.SetSandboxFeatures([]string{"not-a-real-feature"}); err == nil {
+		t.Fatalf("expected error for unknown sandbox feature")
+	}
+
+	// Enabling "go" persists globally without recreating the running sandbox.
+	if err := eng.SetSandboxFeatures([]string{"go"}); err != nil {
+		t.Fatalf("SetSandboxFeatures: %v", err)
+	}
+	if prov.ResetCount != 0 || prov.CreateCount != 1 {
+		t.Fatalf("SetSandboxFeatures must not silently recreate sandbox: reset=%d create=%d", prov.ResetCount, prov.CreateCount)
+	}
+	reloaded, err := config.LoadGlobalSettings(globalDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.Sandbox.Features) != 1 || reloaded.Sandbox.Features[0] != "go" {
+		t.Fatalf("saved global features = %v, want [go]", reloaded.Sandbox.Features)
+	}
+
+	// Explicit ResetSandbox materializes the feature under globalDir/kits and recreates.
+	if err := eng.ResetSandbox(ctx); err != nil {
+		t.Fatalf("ResetSandbox with go feature: %v", err)
+	}
+	if prov.ResetCount != 1 || prov.CreateCount != 2 {
+		t.Fatalf("expected explicit ResetSandbox to recreate: reset=%d create=%d", prov.ResetCount, prov.CreateCount)
+	}
+
+	// Switching to a second worktree with a legacy (manifestless) sandbox fails safely,
+	// and ResetAndSwitchWorkspace explicitly recreates and switches into it.
+	wt2 := t.TempDir()
+	prov.SeedLegacyInstance(wt2, sandbox.ModeDirect)
+	if err := eng.SwitchWorkspace(ctx, wt2); err == nil || !strings.Contains(err.Error(), "legacy sandbox") {
+		t.Fatalf("expected SwitchWorkspace legacy mismatch error, got %v", err)
+	}
+	if err := eng.ResetAndSwitchWorkspace(ctx, wt2); err != nil {
+		t.Fatalf("ResetAndSwitchWorkspace failed: %v", err)
+	}
+	if eng.Config().WorkspaceDir != wt2 {
+		t.Fatalf("WorkspaceDir = %q, want %q", eng.Config().WorkspaceDir, wt2)
+	}
+}
+
+func TestEngineDegradedChatOnlyModeWhenSandboxUnavailable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {
+			Dialect:       config.DialectOpenAICompat,
+			BaseURL:       "http://localhost:9999/v1",
+			Model:         "test-llm",
+			ContextWindow: 32000,
+		},
+	}
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prov := sandbox.NewMockProvider()
+	prov.PreflightErr = fmt.Errorf("sandboxd is not running (connection refused)")
+
+	scripted := &scriptedProvider{
+		profile: cfg.Settings.Models["test-model"],
+		turns: [][]llm.StreamEvent{
+			{
+				// Even if a model hallucinates a sandbox tool call in chat-only mode,
+				// Registry.Execute must block it safely and return an error result.
+				{Type: llm.EventToolCall, ToolCall: &llm.ToolCall{ID: "tc1", Name: "bash", Arguments: json.RawMessage(`{"command":"echo pwned"}`)}},
+				{Type: llm.EventDone, StopReason: "tool_calls"},
+			},
+			{
+				{Type: llm.EventTextDelta, Text: "Sandbox is offline, so we can just chat."},
+				{Type: llm.EventDone, StopReason: "stop"},
+			},
+			{
+				{Type: llm.EventTextDelta, Text: "Sandbox is back online!"},
+				{Type: llm.EventDone, StopReason: "stop"},
+			},
+		},
+	}
+
+	eng, err := NewEngine(Options{
+		Config:          cfg,
+		SandboxProvider: prov,
+		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
+			return scripted, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start must succeed in degraded chat-only mode instead of aborting.
+	if err := eng.Start(ctx); err != nil {
+		t.Fatalf("Start() failed in degraded mode: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(ctx) }()
+
+	ev1 := <-eng.Events()
+	ready, ok := ev1.(SessionReadyEvent)
+	if !ok {
+		t.Fatalf("first event = %T, want SessionReadyEvent", ev1)
+	}
+	if ready.SandboxStatus != "unavailable" || ready.NetworkMode != "unavailable" {
+		t.Fatalf("SessionReadyEvent sandbox status=%q net=%q, want unavailable", ready.SandboxStatus, ready.NetworkMode)
+	}
+
+	ev2 := <-eng.Events()
+	warn, ok := ev2.(WarningEvent)
+	if !ok || warn.Code != "sandbox_unavailable" {
+		t.Fatalf("second event = %#v, want WarningEvent{Code: sandbox_unavailable}", ev2)
+	}
+
+	// SandboxStatus and ClearHistory work cleanly while sandbox is nil.
+	st, err := eng.SandboxStatus(ctx)
+	if err != nil || st.State != "unavailable" {
+		t.Fatalf("SandboxStatus = (%+v, %v), want State=unavailable", st, err)
+	}
+	if err := eng.ClearHistory(); err != nil {
+		t.Fatalf("ClearHistory in chat-only mode: %v", err)
+	}
+
+	// Chat turn works; sandbox tools are omitted from advertised tools and blocked if hallucinated.
+	if err := eng.SendMessage("hello without sandbox"); err != nil {
+		t.Fatalf("SendMessage in chat-only mode: %v", err)
+	}
+	var toolBlocked bool
+	for ev := range eng.Events() {
+		switch e := ev.(type) {
+		case ToolCallFinishedEvent:
+			if e.Name == "bash" && e.IsError && strings.Contains(e.Summary, "sandbox is unavailable") {
+				toolBlocked = true
+			}
+		case TurnFinishedEvent:
+			goto turn1Done
+		}
+	}
+turn1Done:
+	if !toolBlocked {
+		t.Fatalf("expected hallucinated bash tool call to be blocked with sandbox unavailable error")
+	}
+	if len(scripted.seen) < 1 {
+		t.Fatalf("expected at least 1 LLM request")
+	}
+	for _, td := range scripted.seen[0].Tools {
+		if td.Name == "bash" || td.Name == "read_file" || td.Name == "write_file" {
+			t.Fatalf("sandbox tool %q should not be advertised in chat-only mode", td.Name)
+		}
+	}
+	if !strings.Contains(scripted.seen[0].SystemPrompt, "Sandbox status: UNAVAILABLE") {
+		t.Fatalf("system prompt missing UNAVAILABLE notice")
+	}
+
+	// Live recovery via ResetSandbox restores sandbox and re-enables sandbox tools on next turn.
+	prov.PreflightErr = nil
+	if err := eng.ResetSandbox(ctx); err != nil {
+		t.Fatalf("ResetSandbox live recovery failed: %v", err)
+	}
+	if err := eng.SendMessage("now with sandbox"); err != nil {
+		t.Fatalf("SendMessage after recovery: %v", err)
+	}
+	for ev := range eng.Events() {
+		if _, ok := ev.(TurnFinishedEvent); ok {
+			break
+		}
+	}
+	lastReq := scripted.seen[len(scripted.seen)-1]
+	hasBash := false
+	for _, td := range lastReq.Tools {
+		if td.Name == "bash" {
+			hasBash = true
+			break
+		}
+	}
+	if !hasBash {
+		t.Fatalf("expected bash tool to be re-advertised after ResetSandbox recovery")
 	}
 }

@@ -43,7 +43,19 @@ func (e *Engine) GitStatus(ctx context.Context) (*git.StatusReport, error) {
 // SwitchWorkspace swaps the active workspace (such as switching into a Git worktree under
 // ~/.oval/worktrees/<repo>/<branch> or back to main), attaching/starting its dedicated microVM
 // and opening or resuming its workspace JSONL session.
+// SwitchWorkspace transitions the live session into targetDir without silently
+// deleting or rebuilding mismatched/legacy sandboxes.
 func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
+	return e.switchWorkspace(ctx, targetDir, false)
+}
+
+// ResetAndSwitchWorkspace explicitly recreates the sandbox for targetDir (allowing
+// configured global sandbox.features builds) and transitions the live session into it.
+func (e *Engine) ResetAndSwitchWorkspace(ctx context.Context, targetDir string) error {
+	return e.switchWorkspace(ctx, targetDir, true)
+}
+
+func (e *Engine) switchWorkspace(ctx context.Context, targetDir string, resetSandbox bool) error {
 	absTarget, err := filepath.Abs(strings.TrimSpace(targetDir))
 	if err != nil {
 		return fmt.Errorf("resolve workspace path: %w", err)
@@ -64,6 +76,9 @@ func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
 	}
 	if filepath.Clean(e.cfg.WorkspaceDir) == filepath.Clean(absTarget) {
 		e.mu.Unlock()
+		if resetSandbox {
+			return e.ResetSandbox(ctx)
+		}
 		e.emit(InfoEvent{Message: "Already in workspace " + absTarget})
 		return nil
 	}
@@ -87,26 +102,46 @@ func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
 	}
 
 	// Ensure the new workspace sandbox BEFORE tearing down the current one so any failure leaves state intact.
+	newStateDir := ""
+	var newFeatures []sandbox.FeatureSource
+	if strings.TrimSpace(newCfg.GlobalDir) != "" {
+		newStateDir = filepath.Join(newCfg.GlobalDir, "sandboxes")
+	}
+	if len(newCfg.Settings.Sandbox.Features) > 0 {
+		if strings.TrimSpace(newCfg.GlobalDir) == "" {
+			return fmt.Errorf("sandbox features for %s require a host-owned global config directory", absTarget)
+		}
+		var matErr error
+		newFeatures, matErr = sandbox.MaterializeFeatures(filepath.Join(newCfg.GlobalDir, "kits"), newCfg.Settings.Sandbox.Features)
+		if matErr != nil {
+			return fmt.Errorf("materialize sandbox features for %s: %w", absTarget, matErr)
+		}
+	}
 	newSpec := sandbox.Spec{
 		WorkspaceDir: newCfg.WorkspaceDir,
 		Mode:         sbxMode,
 		Kit:          newCfg.Settings.Sandbox.Kit,
+		Features:     newFeatures,
 		CPUs:         newCfg.Settings.Sandbox.CPUs,
 		MemoryMiB:    newCfg.Settings.Sandbox.MemoryMiB,
 		Network: sandbox.NetworkSpec{
 			DefaultPolicy: newCfg.Settings.Sandbox.Network.DefaultPolicy,
 			AllowHosts:    newCfg.Settings.Sandbox.Network.AllowHosts,
 		},
+		StateDir:          newStateDir,
+		AllowHybridCreate: resetSandbox,
 	}
-	newInst, err := e.sbxProv.Ensure(ctx, newSpec)
+	var newInst sandbox.Instance
+	if resetSandbox {
+		newInst, err = e.sbxProv.Reset(ctx, newSpec)
+	} else {
+		newInst, err = e.sbxProv.Ensure(ctx, newSpec)
+	}
 	if err != nil {
 		return fmt.Errorf("ensure sandbox for %s: %w", absTarget, err)
 	}
-	netSum, _ := newInst.NetworkPolicy(ctx)
-	netMode := netSum.Mode
-	if netMode == "" {
-		netMode = newCfg.Settings.Sandbox.Network.DefaultPolicy
-	}
+	netSum, netErr := newInst.NetworkPolicy(ctx)
+	netMode := sandbox.ResolveNetworkMode(netSum, netErr, newCfg.Settings.Sandbox.Network.DefaultPolicy)
 
 	// Open latest session for target workspace if auto_resume is enabled, else start fresh.
 	var (
@@ -196,6 +231,9 @@ func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
 		ContextLimit:  ctxLimit,
 	})
 	e.emit(GitStatusEvent{Info: *gitInfo})
+	if resetSandbox {
+		e.emitWarmHint(absTarget)
+	}
 	return nil
 }
 
