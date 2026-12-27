@@ -23,9 +23,11 @@ type gitStatusLoadedMsg struct {
 }
 
 type gitActionResultMsg struct {
-	msg        string
-	closePanel bool
-	err        error
+	msg          string
+	closePanel   bool
+	err          error
+	targetDir    string
+	targetBranch string
 }
 
 type gitDiffLoadedMsg struct {
@@ -421,7 +423,7 @@ func (a *App) updateGitPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 					if errors.Is(err, sandbox.ErrProvisioningMismatch) || errors.Is(err, sandbox.ErrHybridCreateNotApproved) {
 						return gitWTResetPromptMsg{branch: targetBranch, path: targetPath, reason: err.Error()}
 					}
-					return gitActionResultMsg{err: err}
+					return gitActionResultMsg{err: err, targetDir: targetPath, targetBranch: targetBranch}
 				}
 				return gitActionResultMsg{msg: "✓ Switched to worktree " + targetBranch, closePanel: true}
 			}
@@ -850,7 +852,7 @@ func (a *App) updateGitWorktreesKey(key string) (tea.Model, tea.Cmd) {
 				if errors.Is(err, sandbox.ErrProvisioningMismatch) || errors.Is(err, sandbox.ErrHybridCreateNotApproved) {
 					return gitWTResetPromptMsg{branch: targetBranch, path: targetPath, reason: err.Error()}
 				}
-				return gitActionResultMsg{err: err}
+				return gitActionResultMsg{err: err, targetDir: targetPath, targetBranch: targetBranch}
 			}
 			return gitActionResultMsg{msg: "✓ Switched to " + targetBranch, closePanel: true}
 		}

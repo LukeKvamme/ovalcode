@@ -22,41 +22,49 @@ import (
 )
 
 type stubEngine struct {
-	cfg               *config.Resolved
-	events            chan core.Event
-	sent              []string
-	switched          string
-	selectedProfile   string
-	selectedModel     string
-	catalog           *core.ModelCatalog
-	sessions          []session.Summary
-	switchedSession   string
-	savedDefaultModel int
-	savedDefaultThink int
-	savedDefaultBoth  int
-	savedUITheme      string
-	thinking          string
-	reloadedPrompts   int
-	canceled          bool
-	compactStarted    chan context.Context
-	compactRelease    chan struct{}
-	compactErr        error
-	approvalID        string
-	approvalDecision  core.ApprovalDecision
-	gitStatus         *git.StatusReport
-	gitBranches       []git.Branch
-	gitWorktrees      []git.Worktree
-	gitDiffOut        string
-	gitCommitDraft    string
-	gitCommittedMsg   string
-	gitPushed         string
-	gitCreatedWT      string
-	gitSwitchedBranch string
-	gitCreatedBranch  string
-	gitDeletedBranch  string
-	gitDeletedForce   bool
-	gitMergedBranch   string
-	switchedWorkspace string
+	cfg                   *config.Resolved
+	events                chan core.Event
+	sent                  []string
+	switched              string
+	selectedProfile       string
+	selectedModel         string
+	catalog               *core.ModelCatalog
+	sessions              []session.Summary
+	switchedSession       string
+	savedDefaultModel     int
+	savedDefaultThink     int
+	savedDefaultBoth      int
+	savedUITheme          string
+	thinking              string
+	reloadedPrompts       int
+	canceled              bool
+	compactStarted        chan context.Context
+	compactRelease        chan struct{}
+	compactErr            error
+	approvalID            string
+	approvalDecision      core.ApprovalDecision
+	gitStatus             *git.StatusReport
+	gitBranches           []git.Branch
+	gitWorktrees          []git.Worktree
+	gitDiffOut            string
+	gitCommitDraft        string
+	gitCommittedMsg       string
+	gitPushed             string
+	gitCreatedWT          string
+	gitSwitchedBranch     string
+	gitCreatedBranch      string
+	gitDeletedBranch      string
+	gitDeletedForce       bool
+	gitMergedBranch       string
+	switchedWorkspace     string
+	switchWorkspaceErr    error
+	switchWorkspaceRecErr error
+	recoveryAction        core.SandboxRecoveryAction
+	restartDaemonCalls    int
+	restartDaemonErr      error
+	exitPlan              core.ExitPlan
+	exitPlanErr           error
+	approvedExit          *core.ExitPlan
 }
 
 func (s *stubEngine) Events() <-chan core.Event  { return s.events }
@@ -162,8 +170,19 @@ func (s *stubEngine) WarmSandbox(_ context.Context, _ string) (*sandbox.WarmResu
 	return &sandbox.WarmResult{Revoked: true}, nil
 }
 func (s *stubEngine) StopSandbox(context.Context) error { return nil }
+func (s *stubEngine) RestartSandboxDaemon(context.Context) error {
+	s.restartDaemonCalls++
+	return s.restartDaemonErr
+}
 func (s *stubEngine) SandboxStatus(context.Context) (core.SandboxStatusEvent, error) {
 	return core.SandboxStatusEvent{State: "running", DisplayName: "ovalcode-test", NetworkMode: "deny_all"}, nil
+}
+func (s *stubEngine) PlanExit(context.Context) (core.ExitPlan, error) {
+	return s.exitPlan, s.exitPlanErr
+}
+func (s *stubEngine) ApproveExit(plan core.ExitPlan) {
+	cp := plan
+	s.approvedExit = &cp
 }
 func (s *stubEngine) ClearHistory() error                { return nil }
 func (s *stubEngine) SessionInfo() (string, string, int) { return "sess-1", "/tmp/sess-1.jsonl", 2 }
@@ -286,7 +305,12 @@ func (s *stubEngine) GitBranchMergePreview(_ context.Context, br string) (*git.M
 }
 func (s *stubEngine) SwitchWorkspace(_ context.Context, targetDir string) error {
 	s.switchedWorkspace = targetDir
-	return nil
+	return s.switchWorkspaceErr
+}
+func (s *stubEngine) SwitchWorkspaceRecover(_ context.Context, targetDir string, action core.SandboxRecoveryAction) error {
+	s.switchedWorkspace = targetDir
+	s.recoveryAction = action
+	return s.switchWorkspaceRecErr
 }
 func (s *stubEngine) ResetAndSwitchWorkspace(_ context.Context, targetDir string) error {
 	s.switchedWorkspace = targetDir

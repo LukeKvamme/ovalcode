@@ -95,6 +95,8 @@ type Engine struct {
 	turnDone        chan struct{}
 	approvals       map[string]chan ApprovalDecision
 	sessionApproved map[string]bool
+	approvedExit    *ExitPlan
+	processCheck    func(context.Context, repoScope) (bool, error)
 }
 
 // NewEngine constructs an Engine from Options. Call Start(ctx) before sending messages.
@@ -1290,6 +1292,7 @@ func (e *Engine) ResetSandbox(ctx context.Context) error {
 		e.mu.Unlock()
 		return ErrTurnInProgress
 	}
+	previous := e.sbx
 	e.mu.Unlock()
 
 	e.emit(SandboxStatusEvent{State: "resetting", Message: "Recreating workspace sandbox..."})
@@ -1299,7 +1302,9 @@ func (e *Engine) ResetSandbox(ctx context.Context) error {
 	}
 	inst, err := e.sbxProv.Reset(ctx, spec)
 	if err != nil {
-		return fmt.Errorf("reset sandbox: %w", err)
+		resetErr := fmt.Errorf("reset sandbox: %w", err)
+		e.markResetFailed(ctx, previous, resetErr)
+		return resetErr
 	}
 	netSum, netErr := inst.NetworkPolicy(ctx)
 	netMode := sandbox.ResolveNetworkMode(netSum, netErr, e.cfg.Settings.Sandbox.Network.DefaultPolicy)
@@ -1328,6 +1333,45 @@ func (e *Engine) ResetSandbox(ctx context.Context) error {
 	})
 	e.emitWarmHint(e.cfg.WorkspaceDir)
 	return nil
+}
+
+// markResetFailed prevents a deleted VM's cached SDK handle from remaining
+// active after a failed reset. If inventory cannot be read, fail closed by
+// marking the handle unavailable rather than risking operations on a stale ID.
+func (e *Engine) markResetFailed(ctx context.Context, previous sandbox.Instance, resetErr error) {
+	present := false
+	if previous != nil {
+		listCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		descriptors, err := e.sbxProv.List(listCtx)
+		cancel()
+		if err == nil {
+			previousID := previous.ID()
+			previousName := previous.DisplayName()
+			for _, descriptor := range descriptors {
+				if previousID != "" && descriptor.ID != "" {
+					if descriptor.ID == previousID {
+						present = true
+						break
+					}
+					continue
+				}
+				if descriptor.DisplayName == previousName {
+					present = true
+					break
+				}
+			}
+		}
+	}
+
+	e.mu.Lock()
+	if !present {
+		e.sbx = nil
+		e.sbxErr = resetErr
+	}
+	e.mu.Unlock()
+	if !present {
+		e.emit(SandboxStatusEvent{State: "unavailable", Message: resetErr.Error()})
+	}
 }
 
 // emitWarmHint emits a passive 1-line hint after fresh sandbox recreation when
@@ -1380,6 +1424,69 @@ func (e *Engine) WarmSandbox(ctx context.Context, ecosystem string) (*sandbox.Wa
 		})
 	}
 	return res, nil
+}
+
+// RestartSandboxDaemon restarts the host's local sbx daemon and re-ensures the
+// active workspace sandbox. It is intentionally a human-only Engine method,
+// never an agent-callable tool. Daemon restart stops all local sandboxes.
+func (e *Engine) RestartSandboxDaemon(ctx context.Context) error {
+	e.mu.Lock()
+	if !e.started {
+		e.mu.Unlock()
+		return ErrNotStarted
+	}
+	if e.turnActive {
+		e.mu.Unlock()
+		return ErrTurnInProgress
+	}
+	e.mu.Unlock()
+
+	spec, err := e.sandboxSpec(false)
+	if err != nil {
+		return fmt.Errorf("prepare sandbox spec for daemon recovery: %w", err)
+	}
+	e.emit(SandboxStatusEvent{State: "restarting", Message: "Restarting sbx daemon (all local sandboxes will stop)..."})
+	if err := e.sbxProv.RestartDaemon(ctx); err != nil {
+		return fmt.Errorf("restart sbx daemon: %w", err)
+	}
+	if _, err := e.reensureActiveSandbox(ctx, spec); err != nil {
+		return fmt.Errorf("sbx daemon restarted, but the active workspace sandbox could not be restored: %w", err)
+	}
+	return nil
+}
+
+// reensureActiveSandbox replaces the active instance after a host daemon
+// restart and records the new identity in the existing JSONL session.
+func (e *Engine) reensureActiveSandbox(ctx context.Context, spec sandbox.Spec) (sandbox.Instance, error) {
+	inst, err := e.sbxProv.EnsureWithRetry(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	netSum, netErr := inst.NetworkPolicy(ctx)
+
+	e.mu.Lock()
+	e.sbx = inst
+	e.sbxErr = nil
+	store := e.store
+	configuredNet := e.cfg.Settings.Sandbox.Network.DefaultPolicy
+	e.mu.Unlock()
+	netMode := sandbox.ResolveNetworkMode(netSum, netErr, configuredNet)
+	if store != nil {
+		_ = store.Append(session.Record{
+			Type:        session.TypeSandboxEvent,
+			SandboxName: inst.DisplayName(),
+			State:       inst.Status(),
+			Detail:      "sbx daemon restart recovery",
+		})
+	}
+	e.emit(SandboxStatusEvent{
+		State:       inst.Status(),
+		SandboxID:   inst.ID(),
+		DisplayName: inst.DisplayName(),
+		NetworkMode: netMode,
+		Message:     "Workspace sandbox restored after sbx daemon restart.",
+	})
+	return inst, nil
 }
 
 // StopSandbox stops the running sandbox microVM without deleting it.
@@ -1575,50 +1682,16 @@ func (e *Engine) GlobalStats() (*session.StatsReport, error) {
 	return session.ComputeGlobalStats(e.cfg.GlobalDir)
 }
 
-// Shutdown cancels active work, stops or deletes the sandbox according to lifecycle mode,
-// closes the session store, and closes the event stream.
+// Shutdown cancels active work, cleans up approved repo sandboxes, closes the
+// session store, and closes the event stream.
 func (e *Engine) Shutdown(ctx context.Context) error {
-	e.mu.Lock()
-	if e.shuttingDown {
-		e.mu.Unlock()
-		return nil
-	}
-	e.shuttingDown = true
-	cancel := e.cancelTurn
-	done := e.turnDone
-	inst := e.sbx
-	store := e.store
-	ephemeral := e.ephemeral
-	e.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		select {
-		case <-done:
-		case <-ctx.Done():
-		}
-	}
-
+	// Repo cleanup lives in exit.go; event ownership remains here so the
+	// asynchronous UI pump is never closed underneath an active sender.
+	err := e.shutdown(ctx)
 	var errs []error
-	if inst != nil {
-		if ephemeral {
-			if err := inst.Delete(ctx); err != nil {
-				errs = append(errs, fmt.Errorf("delete ephemeral sandbox: %w", err))
-			}
-		} else {
-			if err := inst.Stop(ctx); err != nil {
-				errs = append(errs, fmt.Errorf("stop persistent sandbox: %w", err))
-			}
-		}
+	if err != nil {
+		errs = append(errs, err)
 	}
-	if store != nil {
-		if err := store.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-
 	e.closeEvt.Do(func() {
 		e.eventMu.Lock()
 		e.eventClosed = true
@@ -1648,7 +1721,6 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 			close(e.events)
 		}
 	})
-
 	return errors.Join(errs...)
 }
 
@@ -2374,11 +2446,18 @@ func (e *Engine) buildSystemPromptLocked() string {
 
 func (e *Engine) sandboxSpec(allowHybridCreate bool) (sandbox.Spec, error) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.sandboxSpecLocked(allowHybridCreate)
+}
+
+// sandboxSpecLocked builds the complete kit-aware spec while e.mu is held.
+// Recovery callers use the same path so feature identity and host-owned state
+// directories cannot be lost during workspace restoration.
+func (e *Engine) sandboxSpecLocked(allowHybridCreate bool) (sandbox.Spec, error) {
 	globalDir := strings.TrimSpace(e.cfg.GlobalDir)
 	workspaceDir := e.cfg.WorkspaceDir
 	mode := e.sbxMode
 	sbxCfg := e.cfg.Settings.Sandbox
-	e.mu.Unlock()
 
 	var (
 		stateDir string

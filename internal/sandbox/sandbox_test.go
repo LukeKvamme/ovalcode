@@ -3,6 +3,10 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -46,6 +50,126 @@ func TestStrategies(t *testing.T) {
 	}
 	if _, _, err := clone.CreateOptions(Spec{WorkspaceDir: ws, Mode: ModeClone}); err == nil {
 		t.Fatalf("expected Phase 2 placeholder error for CloneStrategy")
+	}
+}
+
+func TestStartTimeoutClassificationAndDaemonHint(t *testing.T) {
+	apiErr := &dockersbx.Error{StatusCode: http.StatusGatewayTimeout, Message: "gateway timeout"}
+	spec := Spec{DisplayName: "ovalcode-ui-tweaks-direct-test", WorkspaceDir: "/tmp/ui-tweaks"}
+	err := newStartTimeoutError(spec, fmt.Errorf("start existing sandbox: %w", apiErr))
+	var timeout *StartTimeoutError
+	if !errors.As(err, &timeout) {
+		t.Fatalf("expected StartTimeoutError, got %T: %v", err, err)
+	}
+	if timeout.StatusCode != http.StatusGatewayTimeout || timeout.SandboxName != spec.DisplayName {
+		t.Fatalf("unexpected timeout details: %+v", timeout)
+	}
+	if !errors.Is(err, apiErr) {
+		t.Fatal("expected StartTimeoutError to unwrap the SDK error")
+	}
+	if !IsStartTimeout(fmt.Errorf("wrapped: %w", context.DeadlineExceeded)) {
+		t.Fatal("expected context deadline to classify as a start timeout")
+	}
+	apiErr500 := &dockersbx.Error{StatusCode: http.StatusInternalServerError, Code: dockersbx.ErrorCodeInternal, Message: "request could not be completed"}
+	err500 := newStartTimeoutError(spec, fmt.Errorf("start existing sandbox: %w", apiErr500))
+	var timeout500 *StartTimeoutError
+	if !errors.As(err500, &timeout500) || timeout500.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 to classify as StartTimeoutError, got %T: %v", err500, err500)
+	}
+	if !strings.Contains(timeout500.Error(), "HTTP 500 Internal Server Error") {
+		t.Fatalf("unexpected 500 error string: %q", timeout500.Error())
+	}
+	plain := errors.New("permission denied")
+	if got := newStartTimeoutError(spec, plain); got != plain {
+		t.Fatalf("non-timeout error changed: %v", got)
+	}
+
+	logPath := filepath.Join(t.TempDir(), "daemon.log")
+	log := strings.Join([]string{
+		`{"name":"other-sandbox","cause":"ProxyCAInstallUnconfirmed"}`,
+		`{"name":"ovalcode-ui-tweaks-direct-test","cause":"CapabilityFatal"}`,
+		`{"name":"ovalcode-ui-tweaks-direct-test","cause":"ProxyCAInstallUnconfirmed","phase":"BeforeStart"}`,
+	}, "\n")
+	if err := os.WriteFile(logPath, []byte(log), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hint := daemonHintFromLog(logPath, spec.DisplayName)
+	if !strings.Contains(hint, "ProxyCAInstallUnconfirmed") {
+		t.Fatalf("expected actionable proxy CA hint, got %q", hint)
+	}
+	if hint := daemonHintFromLog(logPath, "missing-sandbox"); hint != "" {
+		t.Fatalf("expected no hint for unrelated sandbox, got %q", hint)
+	}
+	failed := failedStartError(spec)
+	if !errors.Is(failed, errSandboxStartFailed) || !IsStartTimeout(failed) {
+		t.Fatalf("failed start should remain a typed non-retryable recovery error: %v", failed)
+	}
+}
+
+func TestRestartDaemonRefusesCustomSocket(t *testing.T) {
+	p := &SDKProvider{socketPath: "/tmp/independent-sandboxd.sock"}
+	err := p.RestartDaemon(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Fatalf("expected custom socket restart refusal, got %v", err)
+	}
+}
+
+func TestParseSandboxInventory(t *testing.T) {
+	input := []byte(`[
+		{"id":"1","name":"ovalcode-main","status":"running","workspaces":["/repo"],"mounts":["/repo:/repo:ro","C:\\work:/workspace"]},
+		{"id":"2","name":"other","status":"stopped","effective_working_dir":"/home/agent/workspace"}
+	]`)
+	descriptors, err := parseSandboxInventory(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(descriptors) != 2 || descriptors[0].ID != "1" || descriptors[0].DisplayName != "ovalcode-main" {
+		t.Fatalf("unexpected descriptors: %+v", descriptors)
+	}
+	joined := strings.Join(descriptors[0].WorkspaceDirs, "|")
+	for _, want := range []string{"/repo", `C:\work`} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("workspace paths %q missing %q", joined, want)
+		}
+	}
+	if _, err := parseSandboxInventory([]byte(`not-json`)); err == nil {
+		t.Fatal("expected malformed inventory error")
+	}
+	p := &SDKProvider{socketPath: "/tmp/other.sock"}
+	if _, err := p.List(context.Background()); err == nil {
+		t.Fatal("expected custom socket inventory refusal")
+	}
+}
+
+func TestMockProviderRecoveryAndDaemonRestart(t *testing.T) {
+	ctx := context.Background()
+	p := NewMockProvider()
+	spec := Spec{WorkspaceDir: t.TempDir(), Mode: ModeDirect}
+	inst, err := p.Ensure(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p.EnsureErrors = []error{&StartTimeoutError{SandboxName: inst.DisplayName(), Err: context.DeadlineExceeded}}
+	retried, err := p.EnsureWithRetry(ctx, spec)
+	if err != nil {
+		t.Fatalf("EnsureWithRetry() error: %v", err)
+	}
+	if retried.ID() != inst.ID() || p.RetryCount != 1 {
+		t.Fatalf("unexpected retry result: id=%q retries=%d", retried.ID(), p.RetryCount)
+	}
+
+	if err := p.RestartDaemon(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if p.RestartCount != 1 || inst.Status() != "stopped" {
+		t.Fatalf("daemon restart did not stop mock VM: count=%d status=%q", p.RestartCount, inst.Status())
+	}
+	if _, err := p.Ensure(ctx, spec); err != nil {
+		t.Fatal(err)
+	}
+	if inst.Status() != "running" {
+		t.Fatalf("Ensure after daemon restart status = %q", inst.Status())
 	}
 }
 

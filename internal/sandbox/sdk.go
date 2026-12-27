@@ -322,17 +322,15 @@ func (p *SDKProvider) Preflight(ctx context.Context) (*PreflightReport, error) {
 }
 
 // Ensure finds and starts an existing persistent sandbox for spec, or creates a new one.
+// Failed persistent workloads are never deleted implicitly; explicit Reset is required.
 func (p *SDKProvider) Ensure(ctx context.Context, spec Spec) (Instance, error) {
-	absDir, err := filepath.Abs(spec.WorkspaceDir)
+	return p.ensure(ctx, spec)
+}
+
+func (p *SDKProvider) ensure(ctx context.Context, spec Spec) (Instance, error) {
+	spec, err := normalizeSpec(spec)
 	if err != nil {
-		return nil, fmt.Errorf("resolve workspace path: %w", err)
-	}
-	spec.WorkspaceDir = absDir
-	if spec.Mode == "" {
-		spec.Mode = ModeDirect
-	}
-	if spec.DisplayName == "" {
-		spec.DisplayName = DisplayName(absDir, spec.Mode)
+		return nil, err
 	}
 
 	strategy, err := StrategyFor(spec.Mode)
@@ -369,20 +367,14 @@ func (p *SDKProvider) Ensure(ctx context.Context, spec Spec) (Instance, error) {
 			existingManifest = manifest
 		}
 		if existing.Status() == dockersbx.SandboxStatusFailed {
-			if existingManifest != nil && len(existingManifest.ScopedRuleIDs) > 0 {
-				_ = RevokeScopedNetworkRules(ctx, p.cliRunner(), p.sbxBinPath(), spec.DisplayName, existingManifest.ScopedRuleIDs)
-			}
-			_ = existing.Delete(ctx)
-			if store != nil {
-				_ = store.Delete(spec.DisplayName)
-			}
+			return nil, failedStartError(spec)
 		} else {
 			if existing.Status() != dockersbx.SandboxStatusRunning {
 				if err := existing.Start(ctx); err != nil {
-					return nil, fmt.Errorf("start existing sandbox %q: %w", spec.DisplayName, err)
+					return nil, newStartTimeoutError(spec, fmt.Errorf("start existing sandbox %q: %w", spec.DisplayName, err))
 				}
 			}
-			workDir := absDir
+			workDir := spec.WorkspaceDir
 			if spec.Mode == ModeClone {
 				workDir = "/workspace"
 			}
@@ -499,16 +491,9 @@ func detectWorkspaceDir(ctx context.Context, inst *SDKInstance, expected string)
 // All spec/feature/approval checks run BEFORE deleting the existing sandbox so
 // validation failures never destroy a working workspace sandbox.
 func (p *SDKProvider) Reset(ctx context.Context, spec Spec) (Instance, error) {
-	absDir, err := filepath.Abs(spec.WorkspaceDir)
+	spec, err := normalizeSpec(spec)
 	if err != nil {
-		return nil, fmt.Errorf("resolve workspace path: %w", err)
-	}
-	spec.WorkspaceDir = absDir
-	if spec.Mode == "" {
-		spec.Mode = ModeDirect
-	}
-	if spec.DisplayName == "" {
-		spec.DisplayName = DisplayName(absDir, spec.Mode)
+		return nil, err
 	}
 
 	// Pre-validate everything before touching the existing sandbox.

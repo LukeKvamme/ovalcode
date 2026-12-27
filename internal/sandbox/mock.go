@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 )
@@ -17,10 +18,17 @@ type MockProvider struct {
 	instances        map[string]*MockInstance
 	manifests        map[string]*ProvisioningManifest
 	PreflightErr     error
+	RestartErr       error
+	ListErr          error
+	StopByIDErr      error
+	EnsureErrors     []error
 	NetworkMode      string
 	NetworkPolicyErr error
 	CreateCount      int
 	ResetCount       int
+	EnsureCalls      int
+	RetryCount       int
+	RestartCount     int
 }
 
 func NewMockProvider() *MockProvider {
@@ -68,6 +76,15 @@ func (p *MockProvider) Preflight(context.Context) (*PreflightReport, error) {
 func (p *MockProvider) Ensure(_ context.Context, spec Spec) (Instance, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	p.EnsureCalls++
+	if len(p.EnsureErrors) > 0 {
+		err := p.EnsureErrors[0]
+		p.EnsureErrors = p.EnsureErrors[1:]
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	absDir, err := filepath.Abs(spec.WorkspaceDir)
 	if err != nil {
@@ -125,6 +142,77 @@ func (p *MockProvider) Ensure(_ context.Context, spec Spec) (Instance, error) {
 		CreatedAt:   time.Now().UTC(),
 	}
 	return inst, nil
+}
+
+// EnsureWithRetry deterministically retries typed start timeouts without
+// sleeping, allowing core recovery tests to exercise the same provider contract.
+func (p *MockProvider) EnsureWithRetry(ctx context.Context, spec Spec) (Instance, error) {
+	p.mu.Lock()
+	p.RetryCount++
+	p.mu.Unlock()
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		inst, err := p.Ensure(ctx, spec)
+		if err == nil || !IsStartTimeout(err) {
+			return inst, err
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+// RestartDaemon models the host-wide effect of restarting sandboxd: every
+// known mock microVM is stopped before the engine re-ensures its workspace.
+func (p *MockProvider) RestartDaemon(context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.RestartCount++
+	if p.RestartErr != nil {
+		return p.RestartErr
+	}
+	for _, inst := range p.instances {
+		inst.mu.Lock()
+		inst.status = "stopped"
+		inst.mu.Unlock()
+	}
+	return nil
+}
+
+// List returns a stable snapshot of all mock sandboxes for repo-cleanup tests.
+func (p *MockProvider) List(context.Context) ([]SandboxDescriptor, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ListErr != nil {
+		return nil, p.ListErr
+	}
+	result := make([]SandboxDescriptor, 0, len(p.instances))
+	for _, inst := range p.instances {
+		inst.mu.Lock()
+		result = append(result, SandboxDescriptor{
+			ID:            inst.id,
+			DisplayName:   inst.displayName,
+			Status:        inst.status,
+			WorkspaceDirs: []string{inst.workDir},
+		})
+		inst.mu.Unlock()
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].DisplayName < result[j].DisplayName })
+	return result, nil
+}
+
+// StopByID stops exactly one mock instance.
+func (p *MockProvider) StopByID(ctx context.Context, id string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.StopByIDErr != nil {
+		return p.StopByIDErr
+	}
+	for _, inst := range p.instances {
+		if inst.id == id {
+			return inst.Stop(ctx)
+		}
+	}
+	return errors.New("mock sandbox not found: " + id)
 }
 
 func (p *MockProvider) Reset(ctx context.Context, spec Spec) (Instance, error) {

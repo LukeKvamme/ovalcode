@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -177,7 +178,7 @@ func run(args []string) error {
 	cancelStart()
 
 	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		if err := engine.Shutdown(shutdownCtx); err != nil {
 			fmt.Fprintf(os.Stderr, "oval: shutdown warning: %v\n", err)
@@ -734,6 +735,9 @@ func reportStartupFailure(ctx context.Context, prov sandbox.Provider, startErr e
 		return
 	}
 	fmt.Fprintf(os.Stderr, "oval: failed to start workspace sandbox\n  %v\n", startErr)
+	if writeStartTimeoutRecovery(os.Stderr, startErr) {
+		return
+	}
 	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if report, err := prov.Preflight(checkCtx); err != nil && report != nil && len(report.Remediation) > 0 {
@@ -742,6 +746,22 @@ func reportStartupFailure(ctx context.Context, prov sandbox.Provider, startErr e
 			fmt.Fprintf(os.Stderr, "  %s\n", step)
 		}
 	}
+}
+
+func writeStartTimeoutRecovery(w io.Writer, startErr error) bool {
+	var timeout *sandbox.StartTimeoutError
+	if !errors.As(startErr, &timeout) {
+		return false
+	}
+	fmt.Fprintf(w, "\nSandbox start recovery for %s:\n", timeout.SandboxName)
+	if timeout.DaemonHint != "" {
+		fmt.Fprintf(w, "  %s\n", timeout.DaemonHint)
+	}
+	fmt.Fprintln(w, "Next steps:")
+	fmt.Fprintln(w, "  1. Retry `oval`; the daemon may still finish the original start.")
+	fmt.Fprintln(w, "  2. Run `sbx daemon restart` (stops ALL local sandboxes), then retry `oval`.")
+	fmt.Fprintln(w, "  3. Run `oval --reset-sandbox` to recreate only this workspace sandbox; host files are not deleted.")
+	return true
 }
 
 func printUsage() {

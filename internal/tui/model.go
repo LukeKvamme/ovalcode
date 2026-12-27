@@ -55,7 +55,10 @@ type EngineClient interface {
 	ResetSandbox(ctx context.Context) error
 	WarmSandbox(ctx context.Context, ecosystem string) (*sandbox.WarmResult, error)
 	StopSandbox(ctx context.Context) error
+	RestartSandboxDaemon(ctx context.Context) error
 	SandboxStatus(ctx context.Context) (core.SandboxStatusEvent, error)
+	PlanExit(ctx context.Context) (core.ExitPlan, error)
+	ApproveExit(plan core.ExitPlan)
 	ClearHistory() error
 	SessionInfo() (id, path string, messageCount int)
 	ListSessions() ([]session.Summary, error)
@@ -91,6 +94,7 @@ type EngineClient interface {
 	GitBranchMergePreview(ctx context.Context, branch string) (*git.MergePreview, error)
 	SwitchWorkspace(ctx context.Context, targetDir string) error
 	ResetAndSwitchWorkspace(ctx context.Context, targetDir string) error
+	SwitchWorkspaceRecover(ctx context.Context, targetDir string, action core.SandboxRecoveryAction) error
 }
 
 type coreEventMsg struct {
@@ -279,7 +283,12 @@ type App struct {
 	gitResetWTPath    string
 	gitResetWTReason  string
 
-	pendingApproval *core.ApprovalRequestedEvent
+	pendingApproval   *core.ApprovalRequestedEvent
+	sandboxRecovery   *sandboxRecoveryPrompt
+	sbxRestartConfirm bool
+	exitPlanning      bool
+	exitSeq           uint64
+	pendingExit       *core.ExitPlan
 
 	suggestions      []suggestion
 	suggestIdx       int
@@ -468,6 +477,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.applyRenderFrame(m)
 		return a, nil
 
+	case exitPlanMsg:
+		return a.updateExitPlan(m)
+
 	case coreEventMsg:
 		if !m.ok {
 			return a, nil
@@ -522,6 +534,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case gitActionResultMsg:
 		a.gitLoading = false
 		if m.err != nil {
+			if a.maybeOpenSandboxRecovery(m.err, m.targetDir, m.targetBranch) {
+				return a, nil
+			}
 			a.gitMsg = "✖ " + m.err.Error()
 			return a, nil
 		}
@@ -647,6 +662,24 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Highest priority: interactive tool/action approval prompt.
 		if a.pendingApproval != nil {
 			return a.updateApprovalKey(m)
+		}
+		if a.exitPlanning {
+			if key == "esc" || key == "ctrl+c" {
+				a.exitSeq++
+				a.exitPlanning = false
+				a.appendLocalEntry(viewEntry{kind: entryInfo, text: "Exit planning cancelled."})
+				a.refreshViewport()
+			}
+			return a, nil
+		}
+		if a.pendingExit != nil {
+			return a.updateExitPromptKey(m)
+		}
+		if a.sandboxRecovery != nil {
+			return a.updateSandboxRecoveryKey(m)
+		}
+		if a.sbxRestartConfirm {
+			return a.updateSBXRestartConfirmKey(m)
 		}
 
 		// When the right-side Git panel is open, route keys directly to it.
@@ -804,7 +837,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			now := time.Now()
 			if now.Sub(a.lastCtrlC) < 2*time.Second {
-				return a, tea.Quit
+				return a, a.requestExit()
 			}
 			a.lastCtrlC = now
 			a.appendLocalEntry(viewEntry{kind: entryInfo, text: "Press Ctrl+C again (or /quit) to exit."})
@@ -920,7 +953,7 @@ func (a *App) View() tea.View {
 			body = lipgloss.JoinHorizontal(lipgloss.Top, body, rail)
 		}
 		composerStyle := a.theme.composerFocus
-		if a.focusedTile != "" || a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen || a.gitOpen || a.pendingApproval != nil {
+		if a.focusedTile != "" || a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen || a.gitOpen || a.pendingApproval != nil || a.sandboxRecovery != nil || a.sbxRestartConfirm || a.pendingExit != nil || a.exitPlanning {
 			composerStyle = a.theme.composerBox
 		}
 		composer := composerStyle.Width(a.width).Render(a.composer.View())
@@ -928,6 +961,12 @@ func (a *App) View() tea.View {
 		parts := []string{header, body}
 		if a.pendingApproval != nil {
 			parts = append(parts, a.renderApprovalBanner())
+		} else if a.pendingExit != nil {
+			parts = append(parts, a.renderExitPrompt())
+		} else if a.sandboxRecovery != nil {
+			parts = append(parts, a.renderSandboxRecoveryBanner())
+		} else if a.sbxRestartConfirm {
+			parts = append(parts, a.renderSBXRestartBanner())
 		} else if len(a.suggestions) > 0 {
 			parts = append(parts, a.renderSuggestionsPopup())
 		}
@@ -979,12 +1018,13 @@ var slashCommands = []slashCmdMeta{
 	{name: "/settings", desc: "toggle tiles, auto-resume, defaults & sandbox lifecycle", insertText: "/settings", primary: true},
 	{name: "/stats", desc: "cumulative session, project, sandbox & global cost/tokens", insertText: "/stats", primary: true},
 	{name: "/git", desc: "stage, diff, commit, sync, branches & worktrees", insertText: "/git", primary: true},
-	{name: "/sandbox", desc: "manage workspace microVM (status, warm, reset, stop)", insertText: "/sandbox ", primary: true},
+	{name: "/sbx", desc: "manage workspace microVM (status, warm, reset, stop, restart-daemon)", insertText: "/sbx ", primary: true},
+	{name: "/sandbox", desc: "alias for /sbx", insertText: "/sandbox ", primary: false},
 	{name: "/copy", desc: "copy last agent turn output (/copy, /copy code, /copy all)", insertText: "/copy", primary: true},
 	{name: "/compact", desc: "compact now, or set auto-compact limit (e.g. /compact 70%)", insertText: "/compact", primary: true},
 	{name: "/new", desc: "start a fresh session (keeps sandbox)", insertText: "/new", primary: true},
 	{name: "/help", desc: "toggle right-side help guide", insertText: "/help", primary: true},
-	{name: "/quit", desc: "stop sandbox & exit ovalcode", insertText: "/quit", primary: true},
+	{name: "/quit", desc: "stop repo SBXs & exit ovalcode", insertText: "/quit", primary: true},
 	{name: "/show-thinking", desc: "toggle right-side live Thinking tile", insertText: "/show-thinking ", primary: false},
 	{name: "/show-tools", desc: "toggle right-side live Tools tile", insertText: "/show-tools ", primary: false},
 	{name: "/default", desc: "save active model and/or effort as default", insertText: "/default ", primary: false},
@@ -1007,6 +1047,15 @@ func (a *App) layout() {
 	}
 	headerH := 1
 	popupH := a.approvalBannerHeight()
+	if popupH == 0 {
+		popupH = a.exitPromptHeight()
+	}
+	if popupH == 0 {
+		popupH = a.sandboxRecoveryBannerHeight()
+	}
+	if popupH == 0 {
+		popupH = a.sbxRestartBannerHeight()
+	}
 	if popupH == 0 {
 		popupH = a.popupHeight()
 	}
@@ -1206,26 +1255,29 @@ func (a *App) computeSuggestions() []suggestion {
 		return out
 	}
 
-	// /sandbox -> show subcommands
-	if lower == "/sandbox" || strings.HasPrefix(lower, "/sandbox ") {
-		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/sandbox"))
-		subs := []struct{ name, desc string }{
-			{"status", "inspect running workspace microVM"},
-			{"warm", "temporarily warm dependency caches & restore deny-all"},
-			{"reset", "delete & recreate clean sandbox"},
-			{"stop", "stop microVM (keeps files & caches)"},
-		}
-		var out []suggestion
-		for _, s := range subs {
-			if argPrefix == "" || strings.HasPrefix(s.name, argPrefix) {
-				out = append(out, suggestion{
-					label:       s.name,
-					description: s.desc,
-					insertText:  "/sandbox " + s.name,
-				})
+	// /sbx and /sandbox -> show identical subcommands.
+	for _, prefix := range []string{"/sbx", "/sandbox"} {
+		if lower == prefix || strings.HasPrefix(lower, prefix+" ") {
+			argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, prefix))
+			subs := []struct{ name, desc string }{
+				{"status", "inspect running workspace microVM"},
+				{"warm", "temporarily warm dependency caches & restore deny-all"},
+				{"reset", "delete & recreate clean sandbox"},
+				{"stop", "stop microVM (keeps files & caches)"},
+				{"restart-daemon", "restart host sbx daemon (stops all local sandboxes)"},
 			}
+			var out []suggestion
+			for _, s := range subs {
+				if argPrefix == "" || strings.HasPrefix(s.name, argPrefix) {
+					out = append(out, suggestion{
+						label:       s.name,
+						description: s.desc,
+						insertText:  prefix + " " + s.name,
+					})
+				}
+			}
+			return out
 		}
-		return out
 	}
 
 	// /model -> show configured model profiles
@@ -1526,7 +1578,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 
 	switch cmd {
 	case "/quit", "/exit":
-		return tea.Quit
+		return a.requestExit()
 
 	case "/help":
 		if a.helpOpen && a.helpTab == 0 {
@@ -1710,76 +1762,8 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		}
 		return nil
 
-	case "/sandbox":
-		parts := strings.Fields(strings.ToLower(strings.TrimSpace(arg)))
-		sub := ""
-		subArg := ""
-		if len(parts) > 0 {
-			sub = parts[0]
-		}
-		if len(parts) > 1 {
-			subArg = parts[1]
-		}
-		switch sub {
-		case "", "status":
-			return func() tea.Msg {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				st, err := a.eng.SandboxStatus(ctx)
-				if err != nil {
-					return slashResultMsg{err: err}
-				}
-				return slashResultMsg{
-					output: fmt.Sprintf("Sandbox: %s (id=%s, state=%s, mode=%s, network=%s)",
-						st.DisplayName, st.SandboxID, st.State, a.mode, st.NetworkMode),
-				}
-			}
-		case "warm":
-			eco := subArg
-			if eco == "" {
-				eco = "auto"
-			}
-			a.appendLocalEntry(viewEntry{kind: entryInfo, text: fmt.Sprintf("Warming sandbox dependency cache (%s)...", eco)})
-			return func() tea.Msg {
-				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
-				defer cancel()
-				res, err := a.eng.WarmSandbox(ctx, eco)
-				if err != nil {
-					return slashResultMsg{err: err}
-				}
-				names := make([]string, 0, len(res.Plans))
-				for _, p := range res.Plans {
-					names = append(names, p.Ecosystem)
-				}
-				msg := fmt.Sprintf("✓ Warmed %s cache inside sandbox (deny-all restored).", strings.Join(names, ", "))
-				if len(res.TemporaryHosts) > 0 {
-					msg += fmt.Sprintf("\n  Temporary rules opened & revoked: %s", strings.Join(res.TemporaryHosts, ", "))
-				}
-				return slashResultMsg{output: msg}
-			}
-		case "reset":
-			a.appendLocalEntry(viewEntry{kind: entryInfo, text: "Resetting workspace sandbox..."})
-			return func() tea.Msg {
-				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
-				defer cancel()
-				if err := a.eng.ResetSandbox(ctx); err != nil {
-					return slashResultMsg{err: err}
-				}
-				return slashResultMsg{}
-			}
-		case "stop":
-			return func() tea.Msg {
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				defer cancel()
-				if err := a.eng.StopSandbox(ctx); err != nil {
-					return slashResultMsg{err: err}
-				}
-				return slashResultMsg{}
-			}
-		default:
-			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /sandbox [status|warm [auto|go|node|rust|python]|reset|stop]"})
-			return nil
-		}
+	case "/sbx", "/sandbox":
+		return a.handleSandboxSlashCommand(cmd, arg)
 
 	case "/compact":
 		if arg == "" {
@@ -2027,13 +2011,13 @@ func (a *App) refreshHelpContent() {
 			row("/sessions [query]  (or /resume)", "Search & switch between past sessions for this project"),
 			row("/settings", "Toggle Thinking/Tools tiles, auto-resume, defaults & sandbox lifecycle"),
 			row("/git [changes|sync|branches|worktrees]", "Stage, diff, commit, fetch/pull/push, branches & worktrees"),
-			row("/sandbox [status|reset|stop]", "Inspect, recreate, or stop workspace microVM"),
+			row("/sbx [status|reset|stop|restart-daemon]", "Manage microVM or restart host sbx daemon (alias: /sandbox)"),
 			row("/copy [code|all]", "Copy all assistant output since your last prompt (or last code block / transcript)"),
 			row("/stats", "Cumulative Session / Project / Sandbox / Global cost & tokens"),
 			row("/compact [N%|off]", "Compact now, or set auto-compact threshold checked at turn/tool boundaries (e.g. /compact 70%)"),
 			row("/new  (or /clear)", "Start a fresh session (keeps sandbox)"),
 			row("/help", "Toggle this side guide"),
-			row("/quit", "Stop sandbox & exit ovalcode"),
+			row("/quit", "Stop repo SBXs & exit ovalcode (shared repo SBXs prompt)"),
 		}, "\n")
 	case 1: // Keys
 		body = strings.Join([]string{
@@ -2048,7 +2032,7 @@ func (a *App) refreshHelpContent() {
 			row("Up / Down", "Input history, option picker, or focused tile scroll"),
 			row("Tab / Shift+Tab", "Switch Help tabs or fill option"),
 			row("Esc", "Close Help/Picker, exit tile scroll, or close popup"),
-			row("Ctrl+C", "Cancel active turn or compaction (twice when idle quits)"),
+			row("Ctrl+C", "Cancel turn/compaction; twice when idle runs repo exit cleanup"),
 		}, "\n")
 	case 2: // Status
 		sessID, sessPath, msgCount := a.eng.SessionInfo()

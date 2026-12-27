@@ -54,7 +54,7 @@ Do **not** violate these invariants when adding features or refactoring:
 3. **Sandbox-by-Default Tooling (Host Allowlist)**:
    - Every agent-callable tool in `internal/tools` defaults to `TargetSandbox`.
    - `Registry.Register` MUST reject any `TargetHost` tool whose name is not explicitly present in the trusted global `tools.host_allowlist` (empty in MVP).
-   - High-impact host lifecycle operations (such as `git_branch_merge`, protected-branch `git_push`, and future Phase 2B Clone Mode merges) MUST NEVER be blanket auto-approved via `[a] Allow for session` or `approved_tools`: they enforce `PerCallOnly` (`PerCallApprovalTool`) or stay strictly human-initiated in the TUI (e.g. force-delete `git branch -D`).
+   - High-impact host lifecycle operations (such as `git_branch_merge`, protected-branch `git_push`, `sbx daemon restart`, repo-wide exit cleanup, and future Phase 2B Clone Mode merges) MUST NEVER be blanket auto-approved via `[a] Allow for session` or `approved_tools`: they enforce `PerCallOnly` (`PerCallApprovalTool`) or stay strictly human-initiated in the TUI (e.g. force-delete `git branch -D`, confirmed `/sbx restart-daemon`, explicit 504/500 recovery choices, and `/quit` / `/exit` / confirmed double-`Ctrl+C`). Repo cleanup must be scoped to the current repo and prompt when another ovalcode process may share it. Daemon restart, sandbox reset, inventory, and targeted-stop methods on `core.Engine` / `sandbox.Provider` must never be registered as agent tools. `Ensure` must never implicitly delete a failed persistent workload; only explicit human-initiated `Reset` may recreate it.
 4. **Global vs. Repo `.oval/` Trust Boundary**:
    - `<repo>/.oval/settings.json` is treated as **untrusted input**.
    - `internal/config.mergeRepoSettings` MUST ignore repo-defined `models`, `sandbox.kit`, `sandbox.features`, `sandbox.network`, `sandbox.socket_path`, `tools.host_allowlist`, and MUST NEVER allow a repo to weaken `approval_policy` or exceed global `cpus`/`memory_mib` caps. Kit selection and any associated source build require explicit trusted global configuration and user initiation.
@@ -78,13 +78,13 @@ Do **not** violate these invariants when adding features or refactoring:
 | `internal/selfdocs` | Syncs embedded `README.md` / `AGENTS.md` / `docs/*.md` into `~/.oval/documentation/` and provides jailed list/read/search | `selfdocs.go` |
 | `internal/session` | Append-only JSONL store, crash-tolerant replay, full-text search summaries, cumulative project/sandbox/model stats | `session.go`, `stats.go` |
 | `internal/llm` | Unified streaming `Provider` & `ModelDiscoverer` across OpenAI-compat/OpenRouter, Anthropic Messages, Ollama Native | `types.go`, `http.go`, `openai_compat.go`, `anthropic.go`, `ollama.go` |
-| `internal/sandbox` | `Provider`, `Instance`, `WorkspaceStrategy` (`DirectStrategy`, Phase 2 `CloneStrategy` seam), Go SDK wrapper, host KVM/policy diagnostics, `MockProvider` | `sandbox.go`, `sdk.go`, `mock.go` |
+| `internal/sandbox` | `Provider`, `Instance`, `WorkspaceStrategy` (`DirectStrategy`, Phase 2 `CloneStrategy` seam), Go SDK wrapper, trusted kit/hybrid provisioning, bounded start recovery, JSON inventory, host KVM/policy diagnostics, `MockProvider` | `sandbox.go`, `sdk.go`, `hybrid.go`, `kits.go`, `manifest.go`, `warm.go`, `recovery.go`, `inventory.go`, `mock.go` |
 | `internal/tools` | Sandbox-default `Registry`, host allowlist guard, output truncation, workspace escape check, 6 built-in tools | `registry.go`, `builtins.go` |
 | `internal/git` | Host Git inspection, diff/stage/commit/sync, local branches (`branch.go`), worktrees & `git merge-tree` conflict checks | `git.go`, `ops.go`, `branch.go`, `worktree.go` |
-| `internal/core` | Frontend-agnostic `Engine`, agent tool loop, lossless coalescing event bus, multi-provider model discovery, compaction, live session switching, settings persistence | `engine.go`, `events.go` |
+| `internal/core` | Frontend-agnostic `Engine`, agent tool loop, lossless coalescing event bus, multi-provider model discovery, compaction, live session/worktree switching, repo-aware exit cleanup, settings persistence | `engine.go`, `events.go`, `git.go`, `exit.go`, `exit_process.go` |
 | `internal/setup` | Bubble Tea v2 interactive `oval setup` wizard + OS-aware `sbx`/KVM/policy provisioning via `tea.ExecProcess` | `setup.go`, `provision.go` |
 | `internal/version` | Build metadata (`-ldflags` + `runtime/debug.ReadBuildInfo`), compiled Go deps, and host `git`/`sbx` version checks | `version.go` |
-| `internal/tui` | Bubble Tea v2 tiled UI plus decoupled lossless ingestion, single-flight background rendering, revision-based entry cache, and thin frame application | `model.go`, `renderer.go`, `selection.go`, `styles.go` |
+| `internal/tui` | Bubble Tea v2 tiled UI plus decoupled lossless ingestion, single-flight background rendering, revision-based entry cache, SBX recovery and repo-exit prompts | `model.go`, `renderer.go`, `selection.go`, `sandbox_recovery.go`, `exit.go`, `styles.go` |
 
 ---
 

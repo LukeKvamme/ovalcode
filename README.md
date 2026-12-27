@@ -122,12 +122,32 @@ Typing **`/`** opens a live predictive command popup directly above the composer
 | `/git [changes\|sync\|branches\|worktrees]` | Open the right-side tabbed **Git** panel: **Changes** (stage/unstage, colored diff, discard, commit + `Ctrl+G` AI commit message draft, or `i` to `git init`), **Sync** (host `fetch --prune`, `pull --ff-only`, confirmed `push` using host SSH), **Branches** (in-place switch preserving session/sandbox, worktree jump prompt, create, branch diff `d`, dry-run merge `m`, safe/force delete `D`), and **Worktrees** (create/switch/merge-check/remove under `~/.oval/worktrees/`). |
 | `/settings` (or `/set`) | Open the flat right-side **Settings** panel to toggle auto-resume, auto-compact threshold, Thinking/Tools side tiles, default effort, sandbox lifecycle, default model, agent persona, and edit global/repo `SYSTEM_PROMPT.md` in `$EDITOR` (persisted & hot-reloaded immediately). |
 | `/stats` | View cumulative **This Session**, **This Project / Sandbox**, **All Projects (Global)**, and **By Model** token, cache %, and `$` cost totals. |
-| `/sandbox [status\|reset\|stop]` | Inspect, recreate, or stop the workspace microVM. |
+| `/sbx [status\|warm\|reset\|stop\|restart-daemon]` (alias `/sandbox`) | Inspect, warm dependency caches, recreate, or stop the workspace microVM; restart the host `sbx` daemon with explicit confirmation. |
 | `/copy [code\|all]` | Copy all assistant output since your last prompt (`code` = last fenced code block, `all` = full session transcript). Dragging with the mouse inside Chat, Thinking, Tools, or Help also auto-copies on release. |
 | `/compact [N%\|off]` | Summarize older turns now, or set an automatic compaction threshold checked at turn and tool-batch boundaries (e.g. `/compact 70%`, `/compact off`). |
 | `/new` (or `/clear`) | Start a fresh JSONL session while keeping the sandbox running. |
 | `/help` | Toggle the right-side tabbed guide (**Commands**, **Keys**, **Status**, **Stats**). |
-| `/quit` | Stop (or delete if ephemeral) the sandbox and exit. |
+| `/quit` (or `/exit`) | Clean up running SBXs associated with the current repo and exit; shared-process targets prompt first. |
+
+### SBX Start Recovery
+
+If a workspace switch times out with an HTTP 504 or fails with an HTTP 500, the TUI shows a recovery popup instead of discarding the current session:
+
+- **`r` — Poll & retry**: checks whether the original start finished in the background, then retries a stopped VM with a bounded backoff. Never deletes a failed persistent VM.
+- **`d` — Restart `sbx` daemon & retry**: restarts the host daemon and retries the switch. **This stops all local sandboxes.** If the target still fails, ovalcode attempts to restore the previous workspace.
+- **`x` — Recreate target sandbox**: deletes and recreates only the target workspace microVM. Direct Mode host files are not deleted; only in-VM state is reset.
+- **`Esc` — Cancel**: stay in the current workspace.
+
+`/sbx restart-daemon` (and `/sandbox restart-daemon`) provides the same daemon restart outside the popup, behind a `[y/N]` confirmation. Startup sandbox-start failures print equivalent recovery commands, including `oval --reset-sandbox`. Ordinary `Ensure` never deletes a failed persistent VM; if an explicit reset fails after removing the old VM, ovalcode revalidates inventory and marks the stale handle unavailable instead of reporting cached running state.
+
+### Repo-Wide Exit Cleanup
+
+`/quit`, `/exit`, and the confirmed double-`Ctrl+C` exit use `sbx ls --format json` to find **running `ovalcode-` SBXs whose host workspace belongs to the current Git repo** (main checkout, linked worktrees, and ovalcode-managed worktree paths). Unrelated SBXs and nested independent Git repos are excluded.
+
+- With no other ovalcode process detected, cleanup proceeds immediately. The current persistent SBX is stopped; the current ephemeral SBX is deleted. Other discovered SBXs are **stopped, not deleted**, because daemon inventory does not record their ovalcode lifecycle.
+- If another ovalcode process may share the repo, or process ownership cannot be verified, a prompt lists the affected SBXs. `Esc` cancels and leaves ovalcode running.
+- If inventory inspection fails, the prompt requires explicit approval for current-only cleanup; ovalcode never guesses at repo ownership.
+- Stop failures and skipped unapproved targets are reported. Custom socket configurations cannot use CLI inventory, so cleanup is limited to the known active SBX with a warning. Use `sbx ls` to verify remaining workloads.
 
 ### Keybindings
 
@@ -137,7 +157,7 @@ Typing **`/`** opens a live predictive command popup directly above the composer
 - **`F2`** (or click a side tile) — cycle keyboard scroll focus (`Chat ↔ Thinking ↔ Tools`); **`Alt+↑`/`↓`/`PgUp`/`PgDn`** scrolls the active side tile without leaving the composer
 - **`Tab` / `Shift+Tab`** — autocomplete slash commands or switch tabs in `/help`
 - **`Esc`** — close active right-side drawer, exit tile scroll focus, or dismiss autocomplete popup
-- **`Ctrl+C`** — cancel active turn/tool execution or manual compaction (press twice while idle to quit)
+- **`Ctrl+C`** — cancel active turn/tool execution or manual compaction; with an idle, empty composer, press twice within two seconds to run repo-wide exit cleanup
 
 ---
 

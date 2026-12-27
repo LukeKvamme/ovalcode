@@ -95,7 +95,18 @@ type ModelDiscoverer interface {
 type Provider interface {
     Preflight(ctx context.Context) (*PreflightReport, error)
     Ensure(ctx context.Context, spec Spec) (Instance, error)
+    EnsureWithRetry(ctx context.Context, spec Spec) (Instance, error)
     Reset(ctx context.Context, spec Spec) (Instance, error)
+    RestartDaemon(ctx context.Context) error
+    List(ctx context.Context) ([]SandboxDescriptor, error)
+    StopByID(ctx context.Context, id string) error
+}
+
+type SandboxDescriptor struct {
+    ID            string
+    DisplayName   string
+    Status        string
+    WorkspaceDirs []string
 }
 
 type Instance interface {
@@ -126,6 +137,13 @@ type WorkspaceStrategy interface {
 - `BuiltinFeatures()` / `LookupFeature(name)` / `MaterializeFeatures(kitsRoot, names)` (`internal/sandbox/kits.go`) — host-owned pinned opt-in kit catalog materialized under `~/.oval/kits/<name>/` (each with SHA-256 verification, build-time smoke tests, and `/usr/local/share/oval-kits/<name>.marker`): `go` (`1.27.0`), `c-toolchain` (Debian 13 trixie `gcc`/`g++`/`cc`/`c++`/`libc6-dev`/`binutils`), `java` (Temurin OpenJDK 21 LTS `21.0.13.1+2`), `node` (`22.24.0` LTS), `rust` (`1.101.0`), `python-uv` (`0.14.0`), `godot` (`4.8-stable` headless), and `agent-tools` (`jq`, `yq`, `fd`, `ast-grep`/`sg`, `shellcheck`). Configured via global-only `sandbox.features` in `~/.oval/settings.json` or toggled in `/settings` (requiring explicit `/sandbox reset` or `oval --reset-sandbox`).
 - `InspectHostEnv() HostEnvStatus` — probes `sbx` on `PATH`, `sbx policy ls`, Linux `/dev/kvm` existence & RW access, `/etc/group` `kvm` membership (`getent group kvm`), and live `sandboxd` process `Groups:` via `/proc/<pid>/status`.
 - `DisplayName(absWorkspace string, mode Mode) string` — deterministic `ovalcode-<slug>-<mode>-<8hex>` (≤ 63 ASCII chars).
+- `List(ctx)` reads `sbx --no-input ls --format json` with a bounded timeout and returns ID/name/status/host workspace metadata for repo-scoped cleanup. It refuses custom socket paths rather than querying a different daemon. `StopByID(ctx, id)` stops one explicitly identified workload; neither API is exposed as an agent tool.
+
+**Start Recovery**:
+- `StartTimeoutError` classifies HTTP 504, HTTP 500 internal start failures, and deadline-exceeded starts and carries `SandboxName`, `WorkspaceDir`, `StatusCode`, `DaemonHint`, and the wrapped error. `IsStartTimeout(err)` supports classified errors through wrapping.
+- `Ensure` and `EnsureWithRetry` never implicitly delete a failed persistent workload; explicit `Reset` is required. `EnsureWithRetry` observes live state before starting again, returns if the original start finished, and uses at most three attempts inside a two-minute child window bounded by the caller's context. Failed resets revalidate inventory and clear stale active handles when the old VM is gone.
+- `RestartDaemon` runs host `sbx daemon restart` and waits for preflight readiness. It refuses custom socket paths because they may identify an independently managed daemon. This interface is for human frontends only, never agent tools.
+- Daemon hints are limited to known `ProxyCAInstallUnconfirmed` / `CapabilityFatal` markers in the bounded tail of `sandboxd`'s `daemon.log`; raw log contents are not exposed.
 
 **Note on `Exec` Error Semantics**:
 - Non-zero command exit codes (`*dockersbx.ExitError` / `*exec.ExitError`) return `(*ExecResult{ExitCode: N}, nil)` — **not** a Go transport error.
@@ -177,14 +195,16 @@ type Tool interface {
 ### 1.7 `internal/core`
 
 **Frontend-Agnostic Engine API (`*core.Engine`)**:
-- Lifecycle: `NewEngine(Options) (*Engine, error)`, `Start(ctx) error`, `Shutdown(ctx) error`
+- Lifecycle: `NewEngine(Options) (*Engine, error)`, `Start(ctx) error`, `PlanExit(ctx) (ExitPlan, error)`, `ApproveExit(ExitPlan)`, `Shutdown(ctx) error`
 - Event Stream: `Events() <-chan Event`, `Config() *config.Resolved`
 - Conversation: `SendMessage(text string) error`, `CancelTurn()`, `CompactHistory(ctx) error`, `ClearHistory() error`, `RespondApproval(id string, decision ApprovalDecision)`
 - Models & Effort: `SwitchModel(nameOrModelID string) error`, `SelectModel(profileName, modelID string) error`, `DiscoverAllModels(ctx) (*ModelCatalog, error)`, `ListModels(ctx)`, `SetThinking(level string) error`, `Thinking() string`
 - Agents: `SwitchAgent(agentName string) error`
 - Sessions & Stats: `SessionInfo() (id, path string, msgCount int)`, `ListSessions() ([]session.Summary, error)`, `SwitchSession(path string) error`, `WorkspaceStats() (*session.StatsReport, error)`, `GlobalStats() (*session.StatsReport, error)`
-- Sandbox: `ResetSandbox(ctx) error`, `StopSandbox(ctx) error`, `SandboxStatus(ctx) (SandboxStatusEvent, error)`
-- Git Operations (`internal/core/git.go`): `GitStatus`, `GitInit`, `GitDiff`, `GitStage`, `GitStageAll`, `GitUnstage`, `GitUnstageAll`, `GitDiscard`, `GitCommit`, `GitGenerateCommitMessage`, `GitFetch`, `GitPullFF`, `GitPushPreview`, `GitPush`, `GitBranches`, `GitBranchCreate`, `GitBranchSwitch`, `GitBranchDelete`, `GitBranchDiff`, `GitBranchMergePreview`, `GitWorktreeList`, `GitWorktreeAdd`, `GitWorktreeRemove`, `GitCheckMerge`, `GitMergeBranch`, `SwitchWorkspace`
+- Sandbox: `ResetSandbox(ctx) error`, `StopSandbox(ctx) error`, `RestartSandboxDaemon(ctx) error`, `SandboxStatus(ctx) (SandboxStatusEvent, error)`. Daemon restart is human-only, refuses active turns, and re-ensures the active workspace.
+- Git Operations (`internal/core/git.go`): `GitStatus`, `GitInit`, `GitDiff`, `GitStage`, `GitStageAll`, `GitUnstage`, `GitUnstageAll`, `GitDiscard`, `GitCommit`, `GitGenerateCommitMessage`, `GitFetch`, `GitPullFF`, `GitPushPreview`, `GitPush`, `GitBranches`, `GitBranchCreate`, `GitBranchSwitch`, `GitBranchDelete`, `GitBranchDiff`, `GitBranchMergePreview`, `GitWorktreeList`, `GitWorktreeAdd`, `GitWorktreeRemove`, `GitCheckMerge`, `GitMergeBranch`, `SwitchWorkspace`, `SwitchWorkspaceRecover`
+- Workspace recovery: `SandboxRecoveryAction` supports `RecoveryPollRetry`, `RecoveryRestartDaemon`, and `RecoveryResetTarget`. Actions are explicit frontend choices; daemon-restart switch failures make a best-effort attempt to restore the previous workspace without deleting it.
+- Repo exit: `ExitPlan` contains the current and additional running repo targets plus shared-process confirmation metadata. `PlanExit` uses canonical main/worktree/managed paths and excludes unrelated or nested independent repos. `ApproveExit` records human-approved targets; `Shutdown` revalidates inventory, skips new unapproved targets, reports stop failures, and falls back to current-only cleanup when inventory is unavailable. Current ephemeral targets are deleted; discovered additional targets are stopped because their lifecycle is not present in daemon inventory.
 - Settings Persistence: `SaveDefaultModel() (string, error)`, `SaveDefaultThinking() (string, error)`, `SaveDefaults() (string, error)`, `SetAutoResume(enabled bool) error`, `SetAutoCompactPercent(pct int) error`, `SetUIPrefs(showThinking, showTools bool) error`, `SetUITheme(themeName string) error`, `SetSandboxLifecycle(lifecycle string) error`, `ReloadPrompts() (string, error)`
 
 **Complete Outbound `core.Event` Catalog**:
@@ -200,6 +220,8 @@ type Tool interface {
   - `BuildExecCommand(steps []ProvisionStep) *exec.Cmd` — builds interactive shell/PowerShell script run via `tea.ExecProcess`.
 - `internal/tui`:
   - `EngineClient` interface — narrow frontend boundary satisfied by `*core.Engine` and unit-tested with `stubEngine`.
+  - `/sbx [status|warm|reset|stop|restart-daemon]` is the primary sandbox command; `/sandbox` is an equivalent alias. Daemon restart requires `[y/N]` confirmation. Workspace-switch `StartTimeoutError`s open a popup with poll/retry (`r`), daemon restart (`d`), target-only recreate (`x`), or cancel (`Esc`).
+  - `/quit`, `/exit`, and confirmed double-`Ctrl+C` request a repo `ExitPlan`. Cleanup is immediate when no shared process is detected; possible shared processes or inventory failures open a target confirmation prompt. Exit planning is cancellable and stale results are ignored.
   - `Run(eng EngineClient) error` / `NewApp(eng EngineClient) *App` — Bubble Tea v2 AltScreen + `MouseModeCellMotion` tiled workspace.
 
 ---
