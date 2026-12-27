@@ -1703,4 +1703,18 @@ func TestEngineSetSandboxFeaturesPersistsGlobalAndRequiresExplicitReset(t *testi
 	if prov.ResetCount != 1 || prov.CreateCount != 2 {
 		t.Fatalf("expected explicit ResetSandbox to recreate: reset=%d create=%d", prov.ResetCount, prov.CreateCount)
 	}
+
+	// Switching to a second worktree with a legacy (manifestless) sandbox fails safely,
+	// and ResetAndSwitchWorkspace explicitly recreates and switches into it.
+	wt2 := t.TempDir()
+	prov.SeedLegacyInstance(wt2, sandbox.ModeDirect)
+	if err := eng.SwitchWorkspace(ctx, wt2); err == nil || !strings.Contains(err.Error(), "legacy sandbox") {
+		t.Fatalf("expected SwitchWorkspace legacy mismatch error, got %v", err)
+	}
+	if err := eng.ResetAndSwitchWorkspace(ctx, wt2); err != nil {
+		t.Fatalf("ResetAndSwitchWorkspace failed: %v", err)
+	}
+	if eng.Config().WorkspaceDir != wt2 {
+		t.Fatalf("WorkspaceDir = %q, want %q", eng.Config().WorkspaceDir, wt2)
+	}
 }

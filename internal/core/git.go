@@ -43,7 +43,19 @@ func (e *Engine) GitStatus(ctx context.Context) (*git.StatusReport, error) {
 // SwitchWorkspace swaps the active workspace (such as switching into a Git worktree under
 // ~/.oval/worktrees/<repo>/<branch> or back to main), attaching/starting its dedicated microVM
 // and opening or resuming its workspace JSONL session.
+// SwitchWorkspace transitions the live session into targetDir without silently
+// deleting or rebuilding mismatched/legacy sandboxes.
 func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
+	return e.switchWorkspace(ctx, targetDir, false)
+}
+
+// ResetAndSwitchWorkspace explicitly recreates the sandbox for targetDir (allowing
+// configured global sandbox.features builds) and transitions the live session into it.
+func (e *Engine) ResetAndSwitchWorkspace(ctx context.Context, targetDir string) error {
+	return e.switchWorkspace(ctx, targetDir, true)
+}
+
+func (e *Engine) switchWorkspace(ctx context.Context, targetDir string, resetSandbox bool) error {
 	absTarget, err := filepath.Abs(strings.TrimSpace(targetDir))
 	if err != nil {
 		return fmt.Errorf("resolve workspace path: %w", err)
@@ -64,6 +76,9 @@ func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
 	}
 	if filepath.Clean(e.cfg.WorkspaceDir) == filepath.Clean(absTarget) {
 		e.mu.Unlock()
+		if resetSandbox {
+			return e.ResetSandbox(ctx)
+		}
 		e.emit(InfoEvent{Message: "Already in workspace " + absTarget})
 		return nil
 	}
@@ -114,9 +129,14 @@ func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
 			AllowHosts:    newCfg.Settings.Sandbox.Network.AllowHosts,
 		},
 		StateDir:          newStateDir,
-		AllowHybridCreate: false,
+		AllowHybridCreate: resetSandbox,
 	}
-	newInst, err := e.sbxProv.Ensure(ctx, newSpec)
+	var newInst sandbox.Instance
+	if resetSandbox {
+		newInst, err = e.sbxProv.Reset(ctx, newSpec)
+	} else {
+		newInst, err = e.sbxProv.Ensure(ctx, newSpec)
+	}
 	if err != nil {
 		return fmt.Errorf("ensure sandbox for %s: %w", absTarget, err)
 	}

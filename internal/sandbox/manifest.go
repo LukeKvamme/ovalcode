@@ -93,7 +93,11 @@ func (e *ProvisioningMismatchError) Error() string {
 	for _, diff := range e.Differences {
 		fmt.Fprintf(&b, "\n  - %s", diff)
 	}
-	b.WriteString("\nexisting sandbox was left untouched; run `oval --reset-sandbox` or `/sandbox reset` to recreate it")
+	if ws := strings.TrimSpace(e.Desired.WorkspaceDir); ws != "" {
+		fmt.Fprintf(&b, "\nexisting sandbox was left untouched; run `oval --reset-sandbox -w %q`, press `R` on this worktree in `/git`, or run `/sandbox reset` when active", ws)
+	} else {
+		b.WriteString("\nexisting sandbox was left untouched; run `oval --reset-sandbox` or `/sandbox reset` to recreate it")
+	}
 	return b.String()
 }
 

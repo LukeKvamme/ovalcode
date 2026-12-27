@@ -89,6 +89,7 @@ type EngineClient interface {
 	GitBranchDiff(ctx context.Context, branch string) (string, error)
 	GitBranchMergePreview(ctx context.Context, branch string) (*git.MergePreview, error)
 	SwitchWorkspace(ctx context.Context, targetDir string) error
+	ResetAndSwitchWorkspace(ctx context.Context, targetDir string) error
 }
 
 type coreEventMsg struct {
@@ -271,6 +272,9 @@ type App struct {
 	gitBranchDel      *git.Branch
 	gitBranchJumpName string
 	gitBranchJumpWT   string
+	gitResetWTBranch  string
+	gitResetWTPath    string
+	gitResetWTReason  string
 
 	pendingApproval *core.ApprovalRequestedEvent
 
@@ -543,6 +547,16 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.gitBranchJumpName = m.branch
 		a.gitBranchJumpWT = m.worktreePath
 		a.gitMode = "confirm_branch_jump_wt"
+		a.gitMsg = ""
+		return a, nil
+
+	case gitWTResetPromptMsg:
+		a.gitLoading = false
+		a.gitTab = 3
+		a.gitResetWTBranch = m.branch
+		a.gitResetWTPath = m.path
+		a.gitResetWTReason = m.reason
+		a.gitMode = "confirm_wt_reset_switch"
 		a.gitMsg = ""
 		return a, nil
 

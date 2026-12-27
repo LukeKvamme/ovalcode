@@ -12,6 +12,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/LukeKvamme/ovalcode/internal/git"
+	"github.com/LukeKvamme/ovalcode/internal/sandbox"
 )
 
 type gitStatusLoadedMsg struct {
@@ -54,6 +55,12 @@ type gitBranchMergePreviewMsg struct {
 type gitBranchJumpWTPromptMsg struct {
 	branch       string
 	worktreePath string
+}
+
+type gitWTResetPromptMsg struct {
+	branch string
+	path   string
+	reason string
 }
 
 type gitCommitDraftMsg struct {
@@ -411,6 +418,9 @@ func (a *App) updateGitPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 				defer cancel()
 				if err := a.eng.SwitchWorkspace(ctx, targetPath); err != nil {
+					if errors.Is(err, sandbox.ErrProvisioningMismatch) || errors.Is(err, sandbox.ErrHybridCreateNotApproved) {
+						return gitWTResetPromptMsg{branch: targetBranch, path: targetPath, reason: err.Error()}
+					}
 					return gitActionResultMsg{err: err}
 				}
 				return gitActionResultMsg{msg: "✓ Switched to worktree " + targetBranch, closePanel: true}
@@ -420,6 +430,38 @@ func (a *App) updateGitPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			a.gitBranchJumpWT = ""
 			a.gitBranchJumpName = ""
 			a.gitMsg = "Branch switch cancelled."
+			return a, nil
+		}
+		return a, nil
+
+	case "confirm_wt_reset_switch":
+		switch key {
+		case "y", "Y", "enter":
+			targetPath := a.gitResetWTPath
+			targetBranch := a.gitResetWTBranch
+			a.gitMode = ""
+			a.gitResetWTPath = ""
+			a.gitResetWTBranch = ""
+			a.gitResetWTReason = ""
+			if targetPath == "" {
+				return a, nil
+			}
+			a.gitLoading = true
+			a.gitMsg = fmt.Sprintf("Recreating sandbox for worktree %s (this may take a moment)...", targetBranch)
+			return a, func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+				defer cancel()
+				if err := a.eng.ResetAndSwitchWorkspace(ctx, targetPath); err != nil {
+					return gitActionResultMsg{err: err}
+				}
+				return gitActionResultMsg{msg: "✓ Recreated sandbox & switched to " + targetBranch, closePanel: true}
+			}
+		case "n", "N", "esc":
+			a.gitMode = ""
+			a.gitResetWTPath = ""
+			a.gitResetWTBranch = ""
+			a.gitResetWTReason = ""
+			a.gitMsg = "Worktree sandbox recreation cancelled."
 			return a, nil
 		}
 		return a, nil
@@ -805,10 +847,27 @@ func (a *App) updateGitWorktreesKey(key string) (tea.Model, tea.Cmd) {
 			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 			defer cancel()
 			if err := a.eng.SwitchWorkspace(ctx, targetPath); err != nil {
+				if errors.Is(err, sandbox.ErrProvisioningMismatch) || errors.Is(err, sandbox.ErrHybridCreateNotApproved) {
+					return gitWTResetPromptMsg{branch: targetBranch, path: targetPath, reason: err.Error()}
+				}
 				return gitActionResultMsg{err: err}
 			}
 			return gitActionResultMsg{msg: "✓ Switched to " + targetBranch, closePanel: true}
 		}
+	case "R":
+		if len(a.gitWorktrees) == 0 {
+			return a, nil
+		}
+		wt := a.gitWorktrees[a.gitWTIdx]
+		targetBranch := wt.Branch
+		if targetBranch == "" {
+			targetBranch = filepath.Base(wt.Path)
+		}
+		a.gitResetWTBranch = targetBranch
+		a.gitResetWTPath = wt.Path
+		a.gitResetWTReason = fmt.Sprintf("Recreate sandbox for worktree %q with current global config/features.", targetBranch)
+		a.gitMode = "confirm_wt_reset_switch"
+		a.gitMsg = ""
 	case "n":
 		a.gitMode = "wt_add"
 		a.gitInput.Placeholder = "new branch name (e.g. feat/enemy-ai)"
@@ -1191,12 +1250,19 @@ func (a *App) renderGitWorktreesTab(innerW, availH int) string {
 			lines = append(lines, a.theme.errBanner.Width(innerW).Render("✖ Merge conflicts detected:\n"+truncatePlain(a.gitMergeSummary, innerW*3)))
 			lines = append(lines, a.theme.metaMuted.Render("[Esc] Dismiss"))
 		}
+	case "confirm_wt_reset_switch":
+		lines = append(lines,
+			"",
+			a.theme.warnBanner.Width(innerW).Render(fmt.Sprintf("Worktree %q sandbox requires recreation:", a.gitResetWTBranch)),
+			a.theme.metaMuted.Width(innerW).Render(truncatePlain(a.gitResetWTReason, innerW*4)),
+			a.theme.statusRunning.Render("[y] Recreate VM & switch")+"  •  "+a.theme.metaMuted.Render("[n] Cancel"),
+		)
 	case "confirm_wt_remove":
 		if a.gitRemoveWT != nil {
 			lines = append(lines, "", a.theme.errBanner.Width(innerW).Render(fmt.Sprintf("Remove worktree %s? [y] Yes / [n] Cancel", a.gitRemoveWT.Branch)))
 		}
 	default:
-		lines = append(lines, "", a.theme.metaMuted.Width(innerW).Render("Enter switch • n new • m check & merge • D remove"))
+		lines = append(lines, "", a.theme.metaMuted.Width(innerW).Render("Enter switch • R reset VM • n new • m merge • D remove"))
 	}
 	return strings.Join(lines, "\n")
 }

@@ -285,6 +285,10 @@ func (s *stubEngine) SwitchWorkspace(_ context.Context, targetDir string) error 
 	s.switchedWorkspace = targetDir
 	return nil
 }
+func (s *stubEngine) ResetAndSwitchWorkspace(_ context.Context, targetDir string) error {
+	s.switchedWorkspace = targetDir
+	return nil
+}
 
 func TestTUIRenderingEventsAndCommands(t *testing.T) {
 	cfg, err := config.Load(t.TempDir(), t.TempDir())

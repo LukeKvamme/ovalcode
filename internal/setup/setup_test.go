@@ -62,10 +62,19 @@ func TestSetupWizardOllamaFlowAndSave(t *testing.T) {
 			m.probeOK, m.fieldValue(fieldDefaultModel), m.probeMsg)
 	}
 
-	// Step 1 -> Step 2 (Sandbox) -> Step 3 (Review) -> Save.
+	// Step 1 -> Step 2 (Sandbox) -> Step 3 (Toolchains: toggle go) -> Step 4 (Review) -> Save.
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(*Model)
 	m.allowHostsIn.SetValue("proxy.golang.org, registry.npmjs.org")
+
+	// Enter -> stepKitFeatures, Space toggles first feature ("go"), Enter -> stepReview.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(*Model)
+	if m.step != stepKitFeatures {
+		t.Fatalf("expected stepKitFeatures, got %v", m.step)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeySpace})
+	m = next.(*Model)
 
 	next, checkCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(*Model)
@@ -86,6 +95,9 @@ func TestSetupWizardOllamaFlowAndSave(t *testing.T) {
 	prof, ok := loaded.Model("local-ollama")
 	if !ok || prof.Model != "qwen2.5-coder:32b" || prof.BaseURL != srv.URL {
 		t.Errorf("unexpected saved profile: %+v (ok=%v)", prof, ok)
+	}
+	if len(loaded.Settings.Sandbox.Features) != 1 || loaded.Settings.Sandbox.Features[0] != "go" {
+		t.Errorf("saved Sandbox.Features = %v, want [go]", loaded.Settings.Sandbox.Features)
 	}
 }
 
@@ -150,7 +162,9 @@ func TestSetupWizardOpenRouterEnvDetectedAndLiteralOverride(t *testing.T) {
 		t.Fatalf("expected dropdown selection meta/muse-ember-1.1, got %q", m.fieldValue(fieldDefaultModel))
 	}
 
-	// Save with env var reference first.
+	// Save with env var reference first (stepModel -> stepSandbox -> stepKitFeatures -> stepReview -> Save).
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(*Model)
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(*Model)
 	next, checkCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -184,6 +198,8 @@ func TestSetupWizardOpenRouterEnvDetectedAndLiteralOverride(t *testing.T) {
 	next, _ = m2.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m2 = next.(*Model)
 	m2.fields[m2.fieldIndex(fieldAPIKey)].input.SetValue("sk-or-v1-manual-override")
+	next, _ = m2.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m2 = next.(*Model)
 	next, _ = m2.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m2 = next.(*Model)
 	next, checkCmd = m2.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
