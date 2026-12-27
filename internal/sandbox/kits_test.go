@@ -69,3 +69,36 @@ func TestMaterializeBuiltinGoFeature(t *testing.T) {
 		t.Fatalf("expected error for unknown feature")
 	}
 }
+
+func TestMaterializeAllBuiltinFeatures(t *testing.T) {
+	kitsRoot := filepath.Join(t.TempDir(), "kits")
+	ws := t.TempDir()
+
+	builtins := BuiltinFeatures()
+	if len(builtins) < 3 {
+		t.Fatalf("expected at least 3 built-in features (go, c-toolchain, java), got %d", len(builtins))
+	}
+	names := make([]string, 0, len(builtins))
+	for _, f := range builtins {
+		names = append(names, f.Name)
+	}
+
+	sources, err := MaterializeFeatures(kitsRoot, names)
+	if err != nil {
+		t.Fatalf("MaterializeFeatures(%v): %v", names, err)
+	}
+	if len(sources) != len(builtins) {
+		t.Fatalf("len(sources) = %d, want %d", len(sources), len(builtins))
+	}
+	if err := ValidateFeatureSources(sources, ws, kitsRoot); err != nil {
+		t.Fatalf("ValidateFeatureSources: %v", err)
+	}
+	for i, src := range sources {
+		if src.Name != builtins[i].Name {
+			t.Errorf("source[%d].Name = %q, want %q (order preserved)", i, src.Name, builtins[i].Name)
+		}
+		if len(src.ContentHash) != 64 {
+			t.Errorf("source[%d] (%s) invalid ContentHash %q", i, src.Name, src.ContentHash)
+		}
+	}
+}

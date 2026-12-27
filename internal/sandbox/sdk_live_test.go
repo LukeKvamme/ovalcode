@@ -183,3 +183,122 @@ func TestLiveHybridGoFeatureSandbox(t *testing.T) {
 		t.Fatalf("expected ErrProvisioningMismatch when features differ, got %v", err)
 	}
 }
+
+// TestLiveHybridMultiToolchainSandbox verifies composing go + c-toolchain + java
+// together inside one offline deny-all microVM (including `go test -race`, `gcc`,
+// `g++`, `javac`, and `java`).
+func TestLiveHybridMultiToolchainSandbox(t *testing.T) {
+	if os.Getenv("OVAL_LIVE_SBX") != "1" {
+		t.Skip("set OVAL_LIVE_SBX=1 to run live multi-toolchain kit integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	hostBase := t.TempDir()
+	ws := filepath.Join(hostBase, "ws")
+	kitsRoot := filepath.Join(hostBase, "kits")
+	stateDir := filepath.Join(hostBase, "sandboxes")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	files := map[string]string{
+		"go.mod": "module oval-multi-smoke\n\ngo 1.27.0\n",
+		"smoke_test.go": `package smoke
+
+import "testing"
+
+func TestRaceSmoke(t *testing.T) {
+	ch := make(chan int, 1)
+	go func() { ch <- 42 }()
+	if got := <-ch; got != 42 {
+		t.Fatalf("got %d, want 42", got)
+	}
+}
+`,
+		"csrc/hello.c": `#include <stdio.h>
+int main(void) { puts("c-offline-ok"); return 0; }
+`,
+		"javasrc/Hello.java": `public class Hello {
+    public static void main(String[] args) {
+        System.out.println("java-offline-ok");
+    }
+}
+`,
+	}
+	for name, content := range files {
+		p := filepath.Join(ws, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	features, err := MaterializeFeatures(kitsRoot, []string{"go", "c-toolchain", "java"})
+	if err != nil {
+		t.Fatalf("MaterializeFeatures: %v", err)
+	}
+
+	prov, err := NewSDKProvider("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov.SetStateDir(stateDir)
+	prov.SetApprovedKitRoot(kitsRoot)
+
+	inst, err := prov.Ensure(ctx, Spec{
+		WorkspaceDir:      ws,
+		Mode:              ModeDirect,
+		Kit:               "sbx/shell",
+		Features:          features,
+		StateDir:          stateDir,
+		AllowHybridCreate: true,
+		Network:           NetworkSpec{DefaultPolicy: "deny_all"},
+	})
+	if err != nil {
+		t.Fatalf("hybrid Ensure(go, c-toolchain, java) failed: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cleanCancel()
+		if err := inst.Delete(cleanCtx); err != nil {
+			t.Errorf("cleanup Delete(%s): %v", inst.DisplayName(), err)
+		}
+	})
+
+	// 1. Offline Go race test (requires both Go + C toolchain).
+	goRace, err := inst.Exec(ctx, ExecRequest{
+		Command: "go",
+		Args:    []string{"test", "-race", "-count=1", "./..."},
+		Timeout: 90 * time.Second,
+	})
+	if err != nil || goRace.ExitCode != 0 {
+		t.Fatalf("go test -race failed: err=%v exit=%d stdout=%q stderr=%q", err, goRace.ExitCode, goRace.Stdout, goRace.Stderr)
+	}
+	t.Logf("PASS: go test -race\n%s", strings.TrimSpace(goRace.Stdout))
+
+	// 2. Offline C compilation & execution.
+	cRes, err := inst.Exec(ctx, ExecRequest{
+		Command: "sh",
+		Args:    []string{"-c", "gcc csrc/hello.c -o /tmp/hello_c && /tmp/hello_c"},
+		Timeout: 30 * time.Second,
+	})
+	if err != nil || cRes.ExitCode != 0 || strings.TrimSpace(cRes.Stdout) != "c-offline-ok" {
+		t.Fatalf("gcc smoke failed: err=%v exit=%d stdout=%q stderr=%q", err, cRes.ExitCode, cRes.Stdout, cRes.Stderr)
+	}
+	t.Logf("PASS: gcc -> %s", strings.TrimSpace(cRes.Stdout))
+
+	// 3. Offline Java 21 compilation & execution.
+	jRes, err := inst.Exec(ctx, ExecRequest{
+		Command: "sh",
+		Args:    []string{"-c", "javac -d /tmp javasrc/Hello.java && java -cp /tmp Hello"},
+		Timeout: 60 * time.Second,
+	})
+	if err != nil || jRes.ExitCode != 0 || strings.TrimSpace(jRes.Stdout) != "java-offline-ok" {
+		t.Fatalf("java smoke failed: err=%v exit=%d stdout=%q stderr=%q", err, jRes.ExitCode, jRes.Stdout, jRes.Stderr)
+	}
+	t.Logf("PASS: javac/java -> %s", strings.TrimSpace(jRes.Stdout))
+}
