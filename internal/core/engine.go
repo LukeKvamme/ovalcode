@@ -334,6 +334,8 @@ func (e *Engine) Start(ctx context.Context) error {
 				sbxErr,
 			),
 		})
+	} else if e.opts.ResetSandbox {
+		e.emitWarmHint(e.cfg.WorkspaceDir)
 	}
 
 	if resumedTotals.InputTokens > 0 || resumedTotals.OutputTokens > 0 || resumedTotals.CostUSD > 0 {
@@ -1312,7 +1314,24 @@ func (e *Engine) ResetSandbox(ctx context.Context) error {
 		NetworkMode: netMode,
 		Message:     "Sandbox recreated cleanly.",
 	})
+	e.emitWarmHint(e.cfg.WorkspaceDir)
 	return nil
+}
+
+// emitWarmHint emits a passive 1-line hint after fresh sandbox recreation when
+// supported dependency manifests exist in workspaceDir (never opens network access).
+func (e *Engine) emitWarmHint(workspaceDir string) {
+	plans, err := sandbox.DetectWarmPlans(workspaceDir, "auto")
+	if err != nil || len(plans) == 0 {
+		return
+	}
+	manifests := make([]string, 0, len(plans))
+	for _, p := range plans {
+		manifests = append(manifests, p.Manifest)
+	}
+	e.emit(InfoEvent{
+		Message: fmt.Sprintf("Detected %s — run `/sandbox warm` to cache dependencies for offline builds.", strings.Join(manifests, ", ")),
+	})
 }
 
 // WarmSandbox temporarily allows curated official package registries for the

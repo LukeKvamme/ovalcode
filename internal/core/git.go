@@ -231,6 +231,9 @@ func (e *Engine) switchWorkspace(ctx context.Context, targetDir string, resetSan
 		ContextLimit:  ctxLimit,
 	})
 	e.emit(GitStatusEvent{Info: *gitInfo})
+	if resetSandbox {
+		e.emitWarmHint(absTarget)
+	}
 	return nil
 }
 
