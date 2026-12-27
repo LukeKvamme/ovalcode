@@ -88,20 +88,33 @@ func (e *Engine) SwitchWorkspace(ctx context.Context, targetDir string) error {
 
 	// Ensure the new workspace sandbox BEFORE tearing down the current one so any failure leaves state intact.
 	newStateDir := ""
+	var newFeatures []sandbox.FeatureSource
 	if strings.TrimSpace(newCfg.GlobalDir) != "" {
 		newStateDir = filepath.Join(newCfg.GlobalDir, "sandboxes")
+	}
+	if len(newCfg.Settings.Sandbox.Features) > 0 {
+		if strings.TrimSpace(newCfg.GlobalDir) == "" {
+			return fmt.Errorf("sandbox features for %s require a host-owned global config directory", absTarget)
+		}
+		var matErr error
+		newFeatures, matErr = sandbox.MaterializeFeatures(filepath.Join(newCfg.GlobalDir, "kits"), newCfg.Settings.Sandbox.Features)
+		if matErr != nil {
+			return fmt.Errorf("materialize sandbox features for %s: %w", absTarget, matErr)
+		}
 	}
 	newSpec := sandbox.Spec{
 		WorkspaceDir: newCfg.WorkspaceDir,
 		Mode:         sbxMode,
 		Kit:          newCfg.Settings.Sandbox.Kit,
+		Features:     newFeatures,
 		CPUs:         newCfg.Settings.Sandbox.CPUs,
 		MemoryMiB:    newCfg.Settings.Sandbox.MemoryMiB,
 		Network: sandbox.NetworkSpec{
 			DefaultPolicy: newCfg.Settings.Sandbox.Network.DefaultPolicy,
 			AllowHosts:    newCfg.Settings.Sandbox.Network.AllowHosts,
 		},
-		StateDir: newStateDir,
+		StateDir:          newStateDir,
+		AllowHybridCreate: false,
 	}
 	newInst, err := e.sbxProv.Ensure(ctx, newSpec)
 	if err != nil {

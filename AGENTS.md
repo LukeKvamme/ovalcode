@@ -57,7 +57,7 @@ Do **not** violate these invariants when adding features or refactoring:
    - High-impact host lifecycle operations (such as `git_branch_merge`, protected-branch `git_push`, and future Phase 2B Clone Mode merges) MUST NEVER be blanket auto-approved via `[a] Allow for session` or `approved_tools`: they enforce `PerCallOnly` (`PerCallApprovalTool`) or stay strictly human-initiated in the TUI (e.g. force-delete `git branch -D`).
 4. **Global vs. Repo `.oval/` Trust Boundary**:
    - `<repo>/.oval/settings.json` is treated as **untrusted input**.
-   - `internal/config.mergeRepoSettings` MUST ignore repo-defined `models`, `sandbox.kit`, `sandbox.network`, `sandbox.socket_path`, `tools.host_allowlist`, and MUST NEVER allow a repo to weaken `approval_policy` or exceed global `cpus`/`memory_mib` caps. Kit selection and any associated source build require explicit trusted global configuration and user initiation.
+   - `internal/config.mergeRepoSettings` MUST ignore repo-defined `models`, `sandbox.kit`, `sandbox.features`, `sandbox.network`, `sandbox.socket_path`, `tools.host_allowlist`, and MUST NEVER allow a repo to weaken `approval_policy` or exceed global `cpus`/`memory_mib` caps. Kit selection and any associated source build require explicit trusted global configuration and user initiation.
 5. **Local-LLM Resilience**:
    - Never attach a short total `http.Client.Timeout` to streaming LLM requests (local prompt prefill can take 60–180s before first token). Use `DialContext` timeout + `ResponseHeaderTimeout` + per-chunk `scanLinesWithIdleTimeout`.
    - Unknown tool names or malformed tool JSON arguments must return `tools.Result{IsError: true}` back to the model so local models can self-correct rather than aborting the turn.

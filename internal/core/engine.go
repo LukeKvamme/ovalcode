@@ -208,11 +208,11 @@ func (e *Engine) Start(ctx context.Context) error {
 		return fmt.Errorf("sandbox preflight failed: %w", err)
 	}
 
-	spec := e.sandboxSpec()
-	var (
-		inst sandbox.Instance
-		err  error
-	)
+	spec, err := e.sandboxSpec(e.opts.ResetSandbox)
+	if err != nil {
+		return fmt.Errorf("prepare sandbox spec: %w", err)
+	}
+	var inst sandbox.Instance
 	if e.opts.ResetSandbox {
 		inst, err = e.sbxProv.Reset(ctx, spec)
 	} else {
@@ -593,6 +593,40 @@ func (e *Engine) SetUIPrefs(showThinking, showTools bool) error {
 	e.mu.Lock()
 	e.cfg.Settings.UI.ShowThinking = showThinking
 	e.cfg.Settings.UI.ShowTools = showTools
+	e.mu.Unlock()
+	return nil
+}
+
+// SetSandboxFeatures validates and persists the trusted global opt-in kit feature list
+// in ~/.oval/settings.json. It never automatically deletes or recreates the running sandbox;
+// users explicitly recreate via `/sandbox reset` or `oval --reset-sandbox`.
+func (e *Engine) SetSandboxFeatures(features []string) error {
+	seen := make(map[string]struct{}, len(features))
+	normalized := make([]string, 0, len(features))
+	for _, raw := range features {
+		name := strings.ToLower(strings.TrimSpace(raw))
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		if _, ok := sandbox.LookupFeature(name); !ok {
+			return fmt.Errorf("unknown sandbox feature %q", name)
+		}
+		seen[name] = struct{}{}
+		normalized = append(normalized, name)
+	}
+	settings, err := config.LoadGlobalSettings(e.cfg.GlobalDir)
+	if err != nil {
+		return err
+	}
+	settings.Sandbox.Features = normalized
+	if _, err := config.SaveGlobalSettings(e.cfg.GlobalDir, settings); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.cfg.Settings.Sandbox.Features = normalized
 	e.mu.Unlock()
 	return nil
 }
@@ -1214,7 +1248,11 @@ func (e *Engine) ResetSandbox(ctx context.Context) error {
 	e.mu.Unlock()
 
 	e.emit(SandboxStatusEvent{State: "resetting", Message: "Recreating workspace sandbox..."})
-	inst, err := e.sbxProv.Reset(ctx, e.sandboxSpec())
+	spec, err := e.sandboxSpec(true)
+	if err != nil {
+		return fmt.Errorf("prepare sandbox spec for reset: %w", err)
+	}
+	inst, err := e.sbxProv.Reset(ctx, spec)
 	if err != nil {
 		return fmt.Errorf("reset sandbox: %w", err)
 	}
@@ -2166,23 +2204,45 @@ func (e *Engine) buildSystemPromptLocked() string {
 	return strings.Join(parts, "\n\n")
 }
 
-func (e *Engine) sandboxSpec() sandbox.Spec {
-	stateDir := ""
-	if strings.TrimSpace(e.cfg.GlobalDir) != "" {
-		stateDir = filepath.Join(e.cfg.GlobalDir, "sandboxes")
+func (e *Engine) sandboxSpec(allowHybridCreate bool) (sandbox.Spec, error) {
+	e.mu.Lock()
+	globalDir := strings.TrimSpace(e.cfg.GlobalDir)
+	workspaceDir := e.cfg.WorkspaceDir
+	mode := e.sbxMode
+	sbxCfg := e.cfg.Settings.Sandbox
+	e.mu.Unlock()
+
+	var (
+		stateDir string
+		features []sandbox.FeatureSource
+	)
+	if globalDir != "" {
+		stateDir = filepath.Join(globalDir, "sandboxes")
+	}
+	if len(sbxCfg.Features) > 0 {
+		if globalDir == "" {
+			return sandbox.Spec{}, errors.New("sandbox features require a host-owned global config directory")
+		}
+		var err error
+		features, err = sandbox.MaterializeFeatures(filepath.Join(globalDir, "kits"), sbxCfg.Features)
+		if err != nil {
+			return sandbox.Spec{}, err
+		}
 	}
 	return sandbox.Spec{
-		WorkspaceDir: e.cfg.WorkspaceDir,
-		Mode:         e.sbxMode,
-		Kit:          e.cfg.Settings.Sandbox.Kit,
-		CPUs:         e.cfg.Settings.Sandbox.CPUs,
-		MemoryMiB:    e.cfg.Settings.Sandbox.MemoryMiB,
+		WorkspaceDir: workspaceDir,
+		Mode:         mode,
+		Kit:          sbxCfg.Kit,
+		Features:     features,
+		CPUs:         sbxCfg.CPUs,
+		MemoryMiB:    sbxCfg.MemoryMiB,
 		Network: sandbox.NetworkSpec{
-			DefaultPolicy: e.cfg.Settings.Sandbox.Network.DefaultPolicy,
-			AllowHosts:    e.cfg.Settings.Sandbox.Network.AllowHosts,
+			DefaultPolicy: sbxCfg.Network.DefaultPolicy,
+			AllowHosts:    sbxCfg.Network.AllowHosts,
 		},
-		StateDir: stateDir,
-	}
+		StateDir:          stateDir,
+		AllowHybridCreate: allowHybridCreate,
+	}, nil
 }
 
 func (e *Engine) cleanupSandboxOnError(ctx context.Context, inst sandbox.Instance) error {

@@ -296,6 +296,7 @@ type SandboxConfig struct {
 	Mode       string        `json:"mode,omitempty"`
 	Lifecycle  string        `json:"lifecycle,omitempty"`
 	Kit        string        `json:"kit,omitempty"`
+	Features   []string      `json:"features,omitempty"`
 	SocketPath string        `json:"socket_path,omitempty"`
 	CPUs       int           `json:"cpus,omitempty"`
 	MemoryMiB  int           `json:"memory_mib,omitempty"`
@@ -985,6 +986,22 @@ func mergeGlobalSettings(dst *Settings, src Settings) {
 	if src.Sandbox.Kit != "" {
 		dst.Sandbox.Kit = src.Sandbox.Kit
 	}
+	if len(src.Sandbox.Features) > 0 {
+		seen := make(map[string]struct{}, len(src.Sandbox.Features))
+		out := make([]string, 0, len(src.Sandbox.Features))
+		for _, f := range src.Sandbox.Features {
+			f = strings.ToLower(strings.TrimSpace(f))
+			if f == "" {
+				continue
+			}
+			if _, ok := seen[f]; ok {
+				continue
+			}
+			seen[f] = struct{}{}
+			out = append(out, f)
+		}
+		dst.Sandbox.Features = out
+	}
 	if src.Sandbox.SocketPath != "" {
 		dst.Sandbox.SocketPath = src.Sandbox.SocketPath
 	}
@@ -1040,6 +1057,9 @@ func mergeRepoSettings(dst *Settings, repo Settings) (warnings []string) {
 	}
 	if repo.Sandbox.Kit != "" {
 		warnings = append(warnings, "ignored repo .oval/settings.json \"sandbox.kit\" (security: kit selection and any associated build must be explicitly configured in global ~/.oval/settings.json)")
+	}
+	if len(repo.Sandbox.Features) > 0 {
+		warnings = append(warnings, "ignored repo .oval/settings.json \"sandbox.features\" (security: opt-in kit features and any associated build must be explicitly configured in global ~/.oval/settings.json)")
 	}
 	if repo.Sandbox.Network.DefaultPolicy != "" || len(repo.Sandbox.Network.AllowHosts) > 0 {
 		warnings = append(warnings, "ignored repo .oval/settings.json \"sandbox.network\" (security: network egress policy is global-only)")

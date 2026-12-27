@@ -179,6 +179,37 @@ func TestSandboxKitGlobalOnlyTrustBoundary(t *testing.T) {
 	}
 }
 
+func TestSandboxFeaturesGlobalOnlyTrustBoundary(t *testing.T) {
+	globalDir := t.TempDir()
+	workspaceDir := t.TempDir()
+	s := StarterSettings()
+	s.Sandbox.Features = []string{"go"}
+	if _, err := SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+
+	repoOval := filepath.Join(workspaceDir, ".oval")
+	if err := os.MkdirAll(repoOval, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoSettings := `{"sandbox":{"features":["go","evil-repo-feature"]}}`
+	if err := os.WriteFile(filepath.Join(repoOval, "settings.json"), []byte(repoSettings), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(globalDir, workspaceDir)
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	if len(cfg.Settings.Sandbox.Features) != 1 || cfg.Settings.Sandbox.Features[0] != "go" {
+		t.Errorf("Sandbox.Features = %v, want [go]", cfg.Settings.Sandbox.Features)
+	}
+	warnings := strings.Join(cfg.Warnings, "\n")
+	if !strings.Contains(warnings, `"sandbox.features"`) || !strings.Contains(warnings, "security: opt-in kit features") {
+		t.Errorf("expected global-only sandbox.features warning, got %v", cfg.Warnings)
+	}
+}
+
 func TestInitGlobal(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("OPENROUTER_API_KEY", "")

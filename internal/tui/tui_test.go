@@ -115,6 +115,10 @@ func (s *stubEngine) SetSandboxLifecycle(lifecycle string) error {
 	s.cfg.Settings.Sandbox.Lifecycle = lifecycle
 	return nil
 }
+func (s *stubEngine) SetSandboxFeatures(features []string) error {
+	s.cfg.Settings.Sandbox.Features = append([]string(nil), features...)
+	return nil
+}
 func (s *stubEngine) ReloadPrompts() (string, error) {
 	s.reloadedPrompts++
 	gp, rp, am, pi, err := config.LoadPromptFiles(s.cfg.GlobalDir, s.cfg.WorkspaceDir)

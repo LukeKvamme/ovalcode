@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -44,6 +45,7 @@ type EngineClient interface {
 	SetUIPrefs(showThinking, showTools bool) error
 	SetUITheme(themeName string) error
 	SetSandboxLifecycle(lifecycle string) error
+	SetSandboxFeatures(features []string) error
 	ReloadPrompts() (string, error)
 	SetThinking(level string) error
 	Thinking() string
@@ -3099,7 +3101,11 @@ func (a *App) scrollSideTile(target, action string) {
 	*follow = vp.AtBottom()
 }
 
-const settingsRowCount = 11
+const settingsBaseRowCount = 11
+
+func settingsTotalRows() int {
+	return settingsBaseRowCount + len(sandbox.BuiltinFeatures())
+}
 
 func (a *App) openSettings() {
 	a.helpOpen = false
@@ -3130,10 +3136,12 @@ func (a *App) updateSettingsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.refreshViewport()
 		return a, nil
 	case "up", "k":
-		a.settingsIdx = (a.settingsIdx - 1 + settingsRowCount) % settingsRowCount
+		total := settingsTotalRows()
+		a.settingsIdx = (a.settingsIdx - 1 + total) % total
 		return a, nil
 	case "down", "j":
-		a.settingsIdx = (a.settingsIdx + 1) % settingsRowCount
+		total := settingsTotalRows()
+		a.settingsIdx = (a.settingsIdx + 1) % total
 		return a, nil
 	case "left", "h":
 		cmd := a.applySettingRow(a.settingsIdx, -1, false)
@@ -3297,6 +3305,35 @@ func (a *App) applySettingRow(row, dir int, activate bool) tea.Cmd {
 			return nil
 		}
 		a.settingsMsg = fmt.Sprintf("✓ Theme set to %s (saved)", next.Name)
+
+	default:
+		features := sandbox.BuiltinFeatures()
+		featIdx := row - settingsBaseRowCount
+		if featIdx < 0 || featIdx >= len(features) {
+			return nil
+		}
+		feat := features[featIdx]
+		var current []string
+		if cfg != nil {
+			current = cfg.Settings.Sandbox.Features
+		}
+		enabled := slices.Contains(current, feat.Name)
+		updated := make([]string, 0, len(current)+1)
+		for _, f := range current {
+			if f != feat.Name {
+				updated = append(updated, f)
+			}
+		}
+		action := "disabled"
+		if !enabled {
+			updated = append(updated, feat.Name)
+			action = "enabled"
+		}
+		if err := a.eng.SetSandboxFeatures(updated); err != nil {
+			a.settingsMsg = "✖ " + err.Error()
+			return nil
+		}
+		a.settingsMsg = fmt.Sprintf("✓ Kit feature %s %s (saved; run /sandbox reset to recreate VM)", feat.DisplayName, action)
 	}
 	return nil
 }
@@ -3598,6 +3635,18 @@ func (a *App) renderSettingsPanel(width, height int) string {
 			value: badgeVal(a.themeName),
 			desc:  "Live UI/Markdown/diagram theme (←/→ or ~/.oval/themes/*.json)",
 		},
+	}
+
+	var enabledFeatures []string
+	if cfg != nil {
+		enabledFeatures = cfg.Settings.Sandbox.Features
+	}
+	for _, feat := range sandbox.BuiltinFeatures() {
+		rows = append(rows, settingRow{
+			label: "Kit: " + feat.DisplayName,
+			value: badgeBool(slices.Contains(enabledFeatures, feat.Name)),
+			desc:  feat.Description + " (requires /sandbox reset)",
+		})
 	}
 
 	// Window visible rows so small terminals never clip selected rows or the status footer.

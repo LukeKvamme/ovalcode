@@ -2,7 +2,7 @@
 
 This document specifies how `ovalcode` will provide opt-in language toolchains inside offline-by-default Docker Sandboxes (`sbx`) microVMs without weakening the runtime network boundary or allowing an untrusted repository to select executable provisioning content.
 
-> **Status**: Trust boundary implemented and host-validated; hybrid creation feasibility proven with disposable host probes. Production feature profiles, selection UI, creation adapter, and lifecycle reconciliation are **not implemented**. See [`docs/ROADMAP.md`](ROADMAP.md).
+> **Status**: Trust boundary, provisioning manifests, hybrid CLI creation adapter, scoped policy reconciliation, and the first pinned opt-in toolchain vertical slice (**Go 1.27.0**, live-verified on `sbx v0.57.0`) are implemented. Additional opt-in features (C/C++, Java, Node, Rust, Godot) and dependency cache warming follow the same catalog pattern. See [`docs/ROADMAP.md`](ROADMAP.md).
 
 ---
 

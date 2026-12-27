@@ -1635,3 +1635,72 @@ checked:
 		t.Fatalf("ResetSandbox SandboxStatusEvent = %+v, want NetworkMode %q", resetStatus, wantMode)
 	}
 }
+
+func TestEngineSetSandboxFeaturesPersistsGlobalAndRequiresExplicitReset(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	globalDir := t.TempDir()
+	ws := t.TempDir()
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {
+			Dialect:       config.DialectOpenAICompat,
+			BaseURL:       "http://localhost:9999/v1",
+			Model:         "test-llm",
+			ContextWindow: 32000,
+		},
+	}
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(globalDir, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prov := sandbox.NewMockProvider()
+	eng, err := NewEngine(Options{
+		Config:          cfg,
+		SandboxProvider: prov,
+		LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
+			return &scriptedProvider{profile: cfg.Settings.Models["test-model"]}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Shutdown(ctx) }()
+
+	// Unknown feature is rejected.
+	if err := eng.SetSandboxFeatures([]string{"not-a-real-feature"}); err == nil {
+		t.Fatalf("expected error for unknown sandbox feature")
+	}
+
+	// Enabling "go" persists globally without recreating the running sandbox.
+	if err := eng.SetSandboxFeatures([]string{"go"}); err != nil {
+		t.Fatalf("SetSandboxFeatures: %v", err)
+	}
+	if prov.ResetCount != 0 || prov.CreateCount != 1 {
+		t.Fatalf("SetSandboxFeatures must not silently recreate sandbox: reset=%d create=%d", prov.ResetCount, prov.CreateCount)
+	}
+	reloaded, err := config.LoadGlobalSettings(globalDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.Sandbox.Features) != 1 || reloaded.Sandbox.Features[0] != "go" {
+		t.Fatalf("saved global features = %v, want [go]", reloaded.Sandbox.Features)
+	}
+
+	// Explicit ResetSandbox materializes the feature under globalDir/kits and recreates.
+	if err := eng.ResetSandbox(ctx); err != nil {
+		t.Fatalf("ResetSandbox with go feature: %v", err)
+	}
+	if prov.ResetCount != 1 || prov.CreateCount != 2 {
+		t.Fatalf("expected explicit ResetSandbox to recreate: reset=%d create=%d", prov.ResetCount, prov.CreateCount)
+	}
+}
