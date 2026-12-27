@@ -117,6 +117,9 @@ func NewEngine(opts Options) (*Engine, error) {
 	if err := tools.RegisterBuiltinDocsTool(reg); err != nil {
 		return nil, fmt.Errorf("register built-in self-documentation tool: %w", err)
 	}
+	if err := tools.RegisterBuiltinWarmTool(reg); err != nil {
+		return nil, fmt.Errorf("register built-in sandbox_warm tool: %w", err)
+	}
 
 	mode := sandbox.Mode(opts.Config.Settings.Sandbox.Mode)
 	if opts.ModeOverride != "" {
@@ -1312,6 +1315,42 @@ func (e *Engine) ResetSandbox(ctx context.Context) error {
 	return nil
 }
 
+// WarmSandbox temporarily allows curated official package registries for the
+// detected workspace manifests, downloads dependencies into the persistent VM,
+// and unconditionally revokes the temporary rules back to deny-all.
+func (e *Engine) WarmSandbox(ctx context.Context, ecosystem string) (*sandbox.WarmResult, error) {
+	e.mu.Lock()
+	if !e.started {
+		e.mu.Unlock()
+		return nil, ErrNotStarted
+	}
+	if e.turnActive {
+		e.mu.Unlock()
+		return nil, ErrTurnInProgress
+	}
+	inst := e.sbx
+	wsDir := e.cfg.WorkspaceDir
+	store := e.store
+	e.mu.Unlock()
+
+	if inst == nil {
+		return nil, errors.New("sandbox is unavailable; run `/sandbox reset` first")
+	}
+	res, err := sandbox.WarmDependencies(ctx, inst, wsDir, ecosystem)
+	if err != nil {
+		return nil, err
+	}
+	if store != nil {
+		_ = store.Append(session.Record{
+			Type:        session.TypeSandboxEvent,
+			SandboxName: inst.DisplayName(),
+			State:       inst.Status(),
+			Detail:      fmt.Sprintf("warm hosts=[%s] revoked=%v", strings.Join(res.TemporaryHosts, ","), res.Revoked),
+		})
+	}
+	return res, nil
+}
+
 // StopSandbox stops the running sandbox microVM without deleting it.
 func (e *Engine) StopSandbox(ctx context.Context) error {
 	e.mu.Lock()
@@ -2243,7 +2282,10 @@ func (e *Engine) buildSystemPromptLocked() string {
 		fmt.Sprintf("- Workspace mode: %s", e.sbxMode),
 	}
 	if e.sbx != nil {
-		envLines = append(envLines, "- All file/shell tools execute inside the isolated microVM.")
+		envLines = append(envLines,
+			"- All file/shell tools execute inside the isolated microVM (deny-all network by default).",
+			"- Offline dependency cache: If a build/test fails with 403/network blocked while downloading packages (e.g. go.mod, package.json, Cargo.toml, pyproject.toml), call `sandbox_warm` to ask the user for one-shot approval to temporarily warm the sandbox cache and restore deny-all.",
+		)
 	} else {
 		reason := "not initialized"
 		if e.sbxErr != nil {

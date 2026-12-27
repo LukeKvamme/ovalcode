@@ -158,7 +158,10 @@ func (s *stubEngine) CompactHistory(ctx context.Context) error {
 	return s.compactErr
 }
 func (s *stubEngine) ResetSandbox(context.Context) error { return nil }
-func (s *stubEngine) StopSandbox(context.Context) error  { return nil }
+func (s *stubEngine) WarmSandbox(_ context.Context, _ string) (*sandbox.WarmResult, error) {
+	return &sandbox.WarmResult{Revoked: true}, nil
+}
+func (s *stubEngine) StopSandbox(context.Context) error { return nil }
 func (s *stubEngine) SandboxStatus(context.Context) (core.SandboxStatusEvent, error) {
 	return core.SandboxStatusEvent{State: "running", DisplayName: "ovalcode-test", NetworkMode: "deny_all"}, nil
 }

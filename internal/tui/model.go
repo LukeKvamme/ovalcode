@@ -53,6 +53,7 @@ type EngineClient interface {
 	ListModels(ctx context.Context) ([]string, []llm.ModelInfo, error)
 	CompactHistory(ctx context.Context) error
 	ResetSandbox(ctx context.Context) error
+	WarmSandbox(ctx context.Context, ecosystem string) (*sandbox.WarmResult, error)
 	StopSandbox(ctx context.Context) error
 	SandboxStatus(ctx context.Context) (core.SandboxStatusEvent, error)
 	ClearHistory() error
@@ -934,7 +935,7 @@ var slashCommands = []slashCmdMeta{
 	{name: "/settings", desc: "toggle tiles, auto-resume, defaults & sandbox lifecycle", insertText: "/settings", primary: true},
 	{name: "/stats", desc: "cumulative session, project, sandbox & global cost/tokens", insertText: "/stats", primary: true},
 	{name: "/git", desc: "stage, diff, commit, sync, branches & worktrees", insertText: "/git", primary: true},
-	{name: "/sandbox", desc: "manage workspace microVM (status, reset, stop)", insertText: "/sandbox ", primary: true},
+	{name: "/sandbox", desc: "manage workspace microVM (status, warm, reset, stop)", insertText: "/sandbox ", primary: true},
 	{name: "/copy", desc: "copy last agent turn output (/copy, /copy code, /copy all)", insertText: "/copy", primary: true},
 	{name: "/compact", desc: "compact now, or set auto-compact limit (e.g. /compact 70%)", insertText: "/compact", primary: true},
 	{name: "/new", desc: "start a fresh session (keeps sandbox)", insertText: "/new", primary: true},
@@ -1156,6 +1157,7 @@ func (a *App) computeSuggestions() []suggestion {
 		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/sandbox"))
 		subs := []struct{ name, desc string }{
 			{"status", "inspect running workspace microVM"},
+			{"warm", "temporarily warm dependency caches & restore deny-all"},
 			{"reset", "delete & recreate clean sandbox"},
 			{"stop", "stop microVM (keeps files & caches)"},
 		}
@@ -1804,7 +1806,15 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		return nil
 
 	case "/sandbox":
-		sub := strings.ToLower(strings.TrimSpace(arg))
+		parts := strings.Fields(strings.ToLower(strings.TrimSpace(arg)))
+		sub := ""
+		subArg := ""
+		if len(parts) > 0 {
+			sub = parts[0]
+		}
+		if len(parts) > 1 {
+			subArg = parts[1]
+		}
 		switch sub {
 		case "", "status":
 			return func() tea.Msg {
@@ -1819,10 +1829,33 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 						st.DisplayName, st.SandboxID, st.State, a.mode, st.NetworkMode),
 				}
 			}
+		case "warm":
+			eco := subArg
+			if eco == "" {
+				eco = "auto"
+			}
+			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: fmt.Sprintf("Warming sandbox dependency cache (%s)...", eco)})
+			return func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+				defer cancel()
+				res, err := a.eng.WarmSandbox(ctx, eco)
+				if err != nil {
+					return slashResultMsg{err: err}
+				}
+				names := make([]string, 0, len(res.Plans))
+				for _, p := range res.Plans {
+					names = append(names, p.Ecosystem)
+				}
+				msg := fmt.Sprintf("✓ Warmed %s cache inside sandbox (deny-all restored).", strings.Join(names, ", "))
+				if len(res.TemporaryHosts) > 0 {
+					msg += fmt.Sprintf("\n  Temporary rules opened & revoked: %s", strings.Join(res.TemporaryHosts, ", "))
+				}
+				return slashResultMsg{output: msg}
+			}
 		case "reset":
 			a.entries = append(a.entries, viewEntry{kind: entryInfo, text: "Resetting workspace sandbox..."})
 			return func() tea.Msg {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 				defer cancel()
 				if err := a.eng.ResetSandbox(ctx); err != nil {
 					return slashResultMsg{err: err}
@@ -1839,7 +1872,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 				return slashResultMsg{}
 			}
 		default:
-			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Usage: /sandbox [status|reset|stop]"})
+			a.entries = append(a.entries, viewEntry{kind: entryError, text: "Usage: /sandbox [status|warm [auto|go|node|rust|python]|reset|stop]"})
 			return nil
 		}
 

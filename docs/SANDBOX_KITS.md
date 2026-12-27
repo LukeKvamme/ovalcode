@@ -2,7 +2,7 @@
 
 This document specifies how `ovalcode` will provide opt-in language toolchains inside offline-by-default Docker Sandboxes (`sbx`) microVMs without weakening the runtime network boundary or allowing an untrusted repository to select executable provisioning content.
 
-> **Status**: Trust boundary, provisioning manifests, hybrid CLI creation adapter, scoped policy reconciliation, `/settings` feature toggles, and 8 pinned opt-in mixins (**Go 1.27.0**, **C/C++ GCC**, **Java 21 LTS**, **Node.js 22 LTS**, **Rust 1.101.0**, **Python + uv 0.14.0**, **Godot 4.8-stable headless**, and **Agent CLI Tools** `jq`/`yq`/`fd`/`ast-grep`/`shellcheck` — all live-verified on `sbx v0.57.0`) are implemented. Dependency cache warming remains future work. See [`docs/ROADMAP.md`](ROADMAP.md).
+> **Status**: Trust boundary, provisioning manifests, hybrid CLI creation adapter, scoped policy reconciliation, `/settings` + `oval setup` feature toggles, `/sandbox warm` + per-call `sandbox_warm` tool, and 8 pinned opt-in mixins (**Go 1.27.0**, **C/C++ GCC**, **Java 21 LTS**, **Node.js 22 LTS**, **Rust 1.101.0**, **Python + uv 0.14.0**, **Godot 4.8-stable headless**, and **Agent CLI Tools** `jq`/`yq`/`fd`/`ast-grep`/`shellcheck` — all live-verified on `sbx v0.57.0`) are implemented. See [`docs/ROADMAP.md`](ROADMAP.md).
 
 ---
 

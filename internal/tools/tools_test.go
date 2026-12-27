@@ -300,6 +300,21 @@ func TestOvalDocsToolAndDocDriftGuard(t *testing.T) {
 	if err := RegisterBuiltinDocsTool(reg); err != nil {
 		t.Fatal(err)
 	}
+	if err := RegisterBuiltinWarmTool(reg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify sandbox_warm enforces PerCallApprovalTool (never auto-approvable).
+	wt, ok := reg.Get("sandbox_warm")
+	if !ok || wt.Target() != TargetSandbox || wt.ReadOnly() {
+		t.Fatalf("expected sandbox_warm registered as non-readonly TargetSandbox tool")
+	}
+	if aa, ok := wt.(ApprovalAwareTool); !ok || !aa.NeedsApproval() {
+		t.Fatalf("expected sandbox_warm NeedsApproval()==true")
+	}
+	if pc, ok := wt.(PerCallApprovalTool); !ok || !pc.AlwaysPrompt() {
+		t.Fatalf("expected sandbox_warm AlwaysPrompt()==true")
+	}
 
 	// Verify oval_docs metadata: read-only, no approval needed.
 	dt, ok := reg.Get("oval_docs")
