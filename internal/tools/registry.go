@@ -28,12 +28,14 @@ var (
 
 // ExecEnv provides execution capabilities and limits for a tool invocation.
 type ExecEnv struct {
-	Sandbox        sandbox.Instance
-	WorkspaceDir   string // Host workspace directory (used only by audited host-mediated tools such as git_*)
-	GlobalDir      string // Host ~/.oval directory (used only by audited read-only tools such as oval_docs)
-	MaxOutputBytes int
-	DefaultTimeout time.Duration
-	OnOutput       func(stream string, chunk []byte)
+	Sandbox            sandbox.Instance
+	WorkspaceDir       string   // Host workspace directory (used only by audited host-mediated tools such as git_*)
+	GlobalDir          string   // Host ~/.oval directory (used only by audited read-only tools such as oval_docs)
+	HostMakeWorkspaces []string // Trusted global allowlist of workspaces allowed to execute host_make
+	SecretEnvNames     []string // Host env var names to strip before invoking audited host commands (e.g. host_make)
+	MaxOutputBytes     int
+	DefaultTimeout     time.Duration
+	OnOutput           func(stream string, chunk []byte)
 }
 
 func (e ExecEnv) maxBytes() int {

@@ -30,6 +30,7 @@ Complete reference for:
 - `LooksLikeEnvVar(s string) bool` — matches `^[A-Z][A-Z0-9_]*$` (len 2..64).
 - `NormalizeThinkingLevel(raw string) (string, error)` — normalizes aliases (`""`/`"default"` → `"auto"`, `"none"`/`"disabled"`/`"0"` → `"off"`, `"minimal"` → `"low"`, `"med"` → `"medium"`, `"xhigh"` → `"max"`).
 - `ParseAutoCompactPercent(raw string) (int, error)` / `FormatAutoCompactPercent(pct int) string` — parses `"off"`/`"0"` or `"10%".."95%"` (`MinAutoCompactPercent..MaxAutoCompactPercent`) into `sessions.auto_compact_percent`.
+- `ToolsConfig.HostMakeWorkspaces` (`tools.host_make_workspaces`) — global-only allowlist of canonical workspace paths (exact match after `~/` expansion, `Clean`, and `EvalSymlinks`; default `[]`) permitted to expose and run the unsandboxed `host_make` tool. Strictly ignored in repo `.oval/settings.json`.
 - `ToolsConfig.MaxStepsPerTurn` (`tools.max_steps_per_turn`) — global-only LLM/tool-step cap per turn. `0` (default) is unlimited; a positive integer stops the turn with `max_steps`. Negative values are rejected, and repo settings cannot override it.
 - `MaskSecret(s string) string` — safe masked display (`abcd…wxyz` or `••••`).
 
@@ -149,6 +150,7 @@ type Tool interface {
 - `RegisterBuiltins(reg *Registry) error` — registers 6 sandbox tools (`bash`, `read_file`, `write_file`, `edit_file`, `list_files`, `grep`).
 - `RegisterBuiltinGitTools(reg *Registry) error` — registers 12 audited host-mediated Git tools (`git_status`, `git_diff`, `git_branches` read-only; `git_stage`, `git_commit`, `git_fetch`, `git_pull`, `git_push`, `git_branch_create`, `git_branch_switch`, `git_branch_delete` implementing `ApprovalAwareTool` so they prompt unless listed in global `~/.oval/agents.json` `approved_tools`; and `git_branch_merge` implementing `PerCallApprovalTool` with `AlwaysPrompt() == true` so it ALWAYS prompts per call).
 - `RegisterBuiltinDocsTool(reg *Registry) error` — registers the strictly read-only `oval_docs` tool (`ReadOnly: true`, `NeedsApproval: false`), jailed exclusively to `~/.oval/documentation/*.md` (actions: `list`, `read`, `search`).
+- `RegisterBuiltinHostMakeTool(reg *Registry) error` — registers the audited host `host_make` tool (only registered by `core.NewEngine` and allowed at execution time when the workspace exactly matches a canonical path in global `~/.oval/settings.json` `tools.host_make_workspaces`). It validates target names against `^[A-Za-z0-9][A-Za-z0-9_.-]*$` (blocking flags, variable assignments, paths, and shell syntax), verifies a Makefile exists, strips known and configured API-key env vars, bounds buffered output, kills the entire process group on timeout, streams output, always implements `PerCallApprovalTool`, warns clearly that it runs unsandboxed on the host, and never restarts `oval` itself.
 
 ### 1.5b `internal/selfdocs` & `docsembed.go`
 
@@ -173,7 +175,7 @@ type Tool interface {
 ### 1.7 `internal/core`
 
 **Frontend-Agnostic Engine API (`*core.Engine`)**:
-- Lifecycle: `NewEngine(Options) (*Engine, error)`, `Start(ctx) error`, `Shutdown(ctx) error`
+- Lifecycle: `NewEngine(Options) (*Engine, error)`, `Start(ctx) error`, `Shutdown(ctx) error`, `RuntimeState() RuntimeState` (active workspace, exact session path, model ID/profile, agent, thinking, network, and sandbox backend for `/refresh`)
 - Event Stream: `Events() <-chan Event`, `Config() *config.Resolved`
 - Conversation: `SendMessage(text string) error`, `CancelTurn()`, `CompactHistory(ctx) error`, `ClearHistory() error`, `RespondApproval(id string, decision ApprovalDecision)`
 - Models & Effort: `SwitchModel(nameOrModelID string) error`, `SelectModel(profileName, modelID string) error`, `DiscoverAllModels(ctx) (*ModelCatalog, error)`, `ListModels(ctx)`, `SetThinking(level string) error`, `Thinking() string`
@@ -197,8 +199,9 @@ type Tool interface {
 - `internal/tui`:
   - `EngineClient` interface — narrow frontend boundary satisfied by `*core.Engine` and unit-tested with `stubEngine`.
   - `/sandbox [status|net offline|net online]` inspects sandbox status or instantaneously toggles offline/online network egress.
+  - `/refresh` (alias `/reload`) builds a `RestartRequest` from `Engine.RuntimeState()` (cancelling and requiring confirmation if a turn is active; blocked while an approval is pending) and quits so `cmd/oval` can replace the process in-place (`syscall.Exec` on Unix, `Start`/`Release` on non-Unix, stripping Linux `" (deleted)"` executable suffixes after atomic `make install`).
   - `/quit`, `/exit`, and confirmed double-`Ctrl+C` exit immediately via `tea.Quit`, letting `Engine.Shutdown` wipe the ephemeral sandbox temp dir.
-  - `Run(eng EngineClient) error` / `NewApp(eng EngineClient) *App` — Bubble Tea v2 AltScreen + `MouseModeCellMotion` tiled workspace.
+  - `Run(eng EngineClient) error` / `RunWithRestart(eng EngineClient, requestRestart func(RestartRequest) tea.Cmd) error` / `NewApp(eng EngineClient) *App` — Bubble Tea v2 AltScreen + `MouseModeCellMotion` tiled workspace.
 
 ---
 
@@ -262,6 +265,7 @@ type Tool interface {
   },
   "tools": {
     "host_allowlist": [],
+    "host_make_workspaces": [],
     "max_output_bytes": 32768,
     "default_command_timeout_seconds": 120,
     "max_steps_per_turn": 0
@@ -296,7 +300,7 @@ All 6 built-ins have `Target() == TargetSandbox`. File tools validate paths via 
 | `list_files` | `true` | `path`, `max_depth` (default 3), `limit` (default 200) | `find` pruning `.git` & `node_modules` (GNU `-printf` with POSIX fallback) |
 | `grep` | `true` | **`pattern`**, `path`, `glob`, `ignore_case`, `limit` (default 100) | Prefers `rg`, automatic fallback to `grep -rnE --exclude-dir=.git` |
 
-### 4.2 Audited Host-Mediated Tools (`git_tools.go`, `docs_tool.go`)
+### 4.2 Audited Host-Mediated Tools (`git_tools.go`, `host_make.go`, `docs_tool.go`)
 
 | Tool | ReadOnly | NeedsApproval | Parameters (required in **bold**) | Scope / Safety |
 |---|---|---|---|---|
@@ -312,4 +316,5 @@ All 6 built-ins have `Target() == TargetSandbox`. File tools validate paths via 
 | `git_branch_switch` | `false` | `true` | **`name`** | In-place `git switch` preserving workspace/session/sandbox; refuses dirty tracked tree or branch checked out in another worktree |
 | `git_branch_delete` | `false` | `true` | **`name`** | Safe delete (`git branch -d` only — never `-D`); refuses current branch, unmerged branches, or branches checked out in another worktree |
 | `git_branch_merge` | `false` | **`per-call`** | **`branch`** | Runs non-destructive `git merge-tree` preflight; implements `PerCallApprovalTool` (`AlwaysPrompt() == true` — ignores `[a]` session allow and global `approved_tools`) |
+| `host_make` | `false` | **`per-call`** | **`target`**, `timeout_seconds` (1–900) | Runs one plain Makefile target (`^[A-Za-z0-9][A-Za-z0-9_.-]*$`) **unsandboxed on the host**; only registered & allowed in workspaces listed in global `tools.host_make_workspaces`, strips secret API-key env vars, caps output buffering, kills process group on timeout; implements `PerCallApprovalTool` |
 | `oval_docs` | `true` | `false` | **`action`** (`list`/`read`/`search`), `doc`, `query`, `offset`, `limit` | Strictly jailed to `~/.oval/documentation/*.md` (blocks traversal & escaping symlinks) |

@@ -53,6 +53,7 @@ type EngineClient interface {
 	SandboxStatus(ctx context.Context) (core.SandboxStatusEvent, error)
 	ClearHistory() error
 	SessionInfo() (id, path string, messageCount int)
+	RuntimeState() core.RuntimeState
 	ListSessions() ([]session.Summary, error)
 	SwitchSession(path string) error
 	WorkspaceStats() (*session.StatsReport, error)
@@ -165,6 +166,20 @@ var thinkingOptionDescs = map[string]string{
 }
 
 var helpTabNames = []string{"Commands", "Keys", "Status", "Stats"}
+
+// RestartRequest describes the user-approved process restart requested by /refresh or /reload.
+// cmd/oval owns process replacement and engine shutdown.
+type RestartRequest struct {
+	WorkspaceDir      string
+	GlobalDir         string
+	ResumeSessionPath string
+	ModelProfile      string
+	ModelID           string
+	AgentName         string
+	ThinkingLevel     string
+	NetworkMode       string
+	SandboxBackend    sandbox.Backend
+}
 
 // App is the Bubble Tea v2 model for oval.
 type App struct {
@@ -301,6 +316,10 @@ type App struct {
 	toastMsg    string
 	toastSeq    int
 	clipboardFn func(string) error // optional test hook to intercept clipboard writes
+
+	requestRestart func(RestartRequest) tea.Cmd
+	refreshConfirm bool
+	refreshPending bool
 }
 
 // NewApp creates a new Bubble Tea model bound to eng.
@@ -410,7 +429,14 @@ func NewApp(eng EngineClient) *App {
 // Run starts the Bubble Tea program alongside the lossless ingestion goroutine and
 // single-flight background render worker, and blocks until the user exits.
 func Run(eng EngineClient) error {
+	return RunWithRestart(eng, nil)
+}
+
+// RunWithRestart runs the TUI with an optional process-restart callback. A nil callback
+// leaves /refresh and /reload as explicit errors rather than silently starting a new engine.
+func RunWithRestart(eng EngineClient, requestRestart func(RestartRequest) tea.Cmd) error {
 	app := NewApp(eng)
+	app.requestRestart = requestRestart
 	prog := tea.NewProgram(app)
 	// Init runs after Bubble Tea initializes its event loop. Starting the workers here
 	// avoids prog.Send blocking on the unbuffered message channel before Run begins.
@@ -968,6 +994,7 @@ var slashCommands = []slashCmdMeta{
 	{name: "/compact", desc: "compact now, or set auto-compact limit (e.g. /compact 70%)", insertText: "/compact", primary: true},
 	{name: "/new", desc: "start a fresh session", insertText: "/new", primary: true},
 	{name: "/help", desc: "toggle right-side help guide", insertText: "/help", primary: true},
+	{name: "/refresh", desc: "restart the oval process and resume this session (alias: /reload)", insertText: "/refresh", primary: true},
 	{name: "/quit", desc: "exit ovalcode cleanly", insertText: "/quit", primary: true},
 	{name: "/show-thinking", desc: "toggle right-side live Thinking tile", insertText: "/show-thinking ", primary: false},
 	{name: "/show-tools", desc: "toggle right-side live Tools tile", insertText: "/show-tools ", primary: false},
@@ -1190,6 +1217,20 @@ func (a *App) computeSuggestions() []suggestion {
 		return out
 	}
 
+	// /refresh and /reload restart the process and resume the current session.
+	for _, prefix := range []string{"/refresh", "/reload"} {
+		if lower == prefix || strings.HasPrefix(lower, prefix+" ") {
+			argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, prefix))
+			var out []suggestion
+			for _, name := range []string{"/refresh", "/reload"} {
+				if argPrefix == "" || strings.Contains(name, argPrefix) {
+					out = append(out, suggestion{label: name, description: "restart ovalcode and resume this session", insertText: name})
+				}
+			}
+			return out
+		}
+	}
+
 	// /sandbox -> show subcommands.
 	if lower == "/sandbox" || strings.HasPrefix(lower, "/sandbox ") {
 		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/sandbox"))
@@ -1381,6 +1422,7 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 
 	case core.TurnStartedEvent:
 		a.turnActive = true
+		a.refreshConfirm = false
 
 	case core.UsageUpdatedEvent:
 		a.contextUsed = e.ContextUsed
@@ -1420,6 +1462,7 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 		a.agentName = e.AgentName
 
 	case core.SessionSwitchedEvent:
+		a.refreshConfirm = false
 		a.totalInput = e.Totals.InputTokens
 		a.totalOutput = e.Totals.OutputTokens
 		a.totalCacheRead = e.Totals.CacheReadTokens
@@ -1440,6 +1483,7 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 		a.applyGitRepoInfo(e.Info)
 
 	case core.WorkspaceSwitchedEvent:
+		a.refreshConfirm = false
 		a.workspace = e.Workspace
 		a.branch = e.Branch
 		a.upstream = e.Upstream
@@ -1477,6 +1521,7 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 
 	case core.TurnFinishedEvent:
 		a.turnActive = false
+		a.refreshConfirm = false
 	}
 
 	// Apply entry mutations into the lossless pipeline when not already pre-ingested by
@@ -1503,6 +1548,44 @@ func shouldRefreshHelpForEvent(ev core.Event) bool {
 	}
 }
 
+func (a *App) handleRefreshCommand() tea.Cmd {
+	if a.refreshPending {
+		return nil
+	}
+	if a.pendingApproval != nil {
+		a.appendLocalEntry(viewEntry{kind: entryWarning, text: "Resolve the pending tool approval before refreshing."})
+		return nil
+	}
+	if a.turnActive && !a.refreshConfirm {
+		a.eng.CancelTurn()
+		a.refreshConfirm = true
+		a.appendLocalEntry(viewEntry{
+			kind: entryWarning,
+			text: "Refresh requested during an active turn. Turn cancelled. Run /refresh again to confirm the restart, or /quit to exit normally.",
+		})
+		return nil
+	}
+	a.refreshConfirm = false
+	if a.requestRestart == nil {
+		a.appendLocalEntry(viewEntry{kind: entryError, text: "Refresh is unavailable in this frontend."})
+		return nil
+	}
+	state := a.eng.RuntimeState()
+	request := RestartRequest{
+		WorkspaceDir: state.WorkspaceDir, GlobalDir: state.GlobalDir,
+		ResumeSessionPath: state.ResumeSessionPath, ModelProfile: state.ModelProfile,
+		ModelID: state.ModelID, AgentName: state.AgentName, ThinkingLevel: state.ThinkingLevel,
+		NetworkMode: state.NetworkMode, SandboxBackend: state.SandboxBackend,
+	}
+	a.refreshPending = true
+	cmd := a.requestRestart(request)
+	if cmd == nil {
+		a.refreshPending = false
+		a.appendLocalEntry(viewEntry{kind: entryError, text: "Refresh could not be started."})
+	}
+	return cmd
+}
+
 func (a *App) handleSlashCommand(raw string) tea.Cmd {
 	fields := strings.Fields(raw)
 	if len(fields) == 0 {
@@ -1514,6 +1597,9 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 	switch cmd {
 	case "/quit", "/exit":
 		return tea.Quit
+
+	case "/refresh", "/reload":
+		return a.handleRefreshCommand()
 
 	case "/help":
 		if a.helpOpen && a.helpTab == 0 {
@@ -2006,13 +2092,14 @@ func (a *App) refreshHelpContent() {
 			row("/thinking [lvl] or /effort [lvl]", "Set thinking/effort level (auto, off, low, medium, high, max)"),
 			row("/sessions [query]  (or /resume)", "Search & switch between past sessions for this project"),
 			row("/settings", "Toggle Thinking/Tools tiles, auto-resume, defaults & sandbox network"),
-			row("/git [changes|sync|branches|worktrees]", "Stage, diff, commit, fetch/pull/push, branches & worktrees"),
+			row("/git [changes|sync|branches|worktrees|history]", "Stage, diff, commit, sync, branches, worktrees & history graph"),
 			row("/sandbox [status|net offline|net online]", "Inspect OS-native sandbox or toggle offline/online network"),
 			row("/copy [code|all]", "Copy all assistant output since your last prompt (or last code block / transcript)"),
 			row("/stats", "Cumulative Session / Project / Sandbox / Global cost & tokens"),
 			row("/compact [N%|off]", "Compact now, or set auto-compact threshold checked at turn/tool boundaries (e.g. /compact 70%)"),
 			row("/new  (or /clear)", "Start a fresh session"),
 			row("/help", "Toggle this side guide"),
+			row("/refresh (or /reload)", "Restart ovalcode and resume this session"),
 			row("/quit", "Exit ovalcode cleanly"),
 		}, "\n")
 	case 1: // Keys

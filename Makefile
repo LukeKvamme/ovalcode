@@ -27,8 +27,9 @@ test:
 
 install: build
 	mkdir -p "$(PREFIX)"
-	install -m 0755 $(BINARY) "$(PREFIX)/$(BINARY)"
-	ln -sf "$(BINARY)" "$(PREFIX)/$(ALIAS)"
+	install -m 0755 $(BINARY) "$(PREFIX)/.oval.new"
+	mv -f "$(PREFIX)/.oval.new" "$(PREFIX)/$(BINARY)"
+	ln -sfn "$(BINARY)" "$(PREFIX)/$(ALIAS)"
 	@echo "Installed $(PREFIX)/$(BINARY) and alias $(PREFIX)/$(ALIAS) ($(VERSION))"
 
 uninstall:

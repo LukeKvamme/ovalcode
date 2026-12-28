@@ -94,7 +94,11 @@ oval stats [--all] [--json]     Show cumulative token, cache, and cost stats
 | `-c`, `--continue` | Resume the most recent session in this workspace |
 | `-n`, `--new` | Start a fresh session (overrides `sessions.auto_resume`) |
 | `-r`, `--resume <id>` | Resume a specific session ID or unique prefix |
+| `--resume-file <path>` | Resume an exact JSONL session file (used internally by `/refresh`) |
+| `--global-dir <dir>` | Override the global `~/.oval` directory (used by `/refresh`) |
 | `-m`, `--model <profile>` | Override the default model profile for this run |
+| `--model-id <id>` | Override the model ID within the selected profile (used by `/refresh`) |
+| `--thinking <level>` | Set the thinking level for this process (used by `/refresh`) |
 | `-a`, `--agent <name>` | Override the agent persona from `.oval/agents.json` |
 | `-w`, `--workspace <dir>` | Target workspace directory (default `.`) |
 | `--no-sandbox` | Disable OS-native sandboxing and run commands directly on the host |
@@ -121,6 +125,7 @@ Typing **`/`** opens a live predictive command popup directly above the composer
 | `/compact [N%\|off]` | Summarize older turns now, or set an automatic compaction threshold checked at turn and tool-batch boundaries (e.g. `/compact 70%`, `/compact off`). |
 | `/new` (or `/clear`) | Start a fresh JSONL session. |
 | `/help` | Toggle the right-side tabbed guide (**Commands**, **Keys**, **Status**, **Stats**). |
+| `/refresh` (or `/reload`) | Cleanly stop the TUI and engine, then replace the process with the newly installed `oval` binary (`syscall.Exec` on Unix preserving PID/TTY, `Start`/`Release` on non-Unix; strips Linux `" (deleted)"` after atomic `make install`). Resumes the exact JSONL session, workspace, model ID/profile, agent, thinking level, sandbox backend, and network policy. During an active turn, the first invocation cancels the turn; invoke once more to confirm the restart. |
 | `/quit` (or `/exit`) | Clean up the ephemeral sandbox temp dir and exit `ovalcode`. |
 
 ### Keybindings
@@ -160,7 +165,23 @@ Typing **`/`** opens a live predictive command popup directly above the composer
 ```
 
 ### Security Trust Boundary
-Repo-local `<project>/.oval/settings.json` may come from an untrusted repository, so `internal/config` strictly ignores repo attempts to define `models` (endpoints/credentials), change `sandbox.backend` (e.g. to `"none"`), add `sandbox.ro_paths`, widen `sandbox.network`, populate `tools.host_allowlist`, override `tools.max_steps_per_turn`, or weaken `approval_policy`.
+Repo-local `<project>/.oval/settings.json` may come from an untrusted repository, so `internal/config` strictly ignores repo attempts to define `models` (endpoints/credentials), change `sandbox.backend` (e.g. to `"none"`), add `sandbox.ro_paths`, widen `sandbox.network`, populate `tools.host_allowlist`, populate `tools.host_make_workspaces`, override `tools.max_steps_per_turn`, or weaken `approval_policy`.
+
+### Opt-In Host `make` (`host_make`)
+For projects where you actively install binaries or run host-level `Makefile` targets (e.g. `ovalcode`, Rust, C++), add canonical workspace paths to **global** `~/.oval/settings.json`:
+
+```json
+{
+  "tools": {
+    "host_make_workspaces": [
+      "/home/you/code/ovalcode",
+      "~/code/my-rust-backend"
+    ]
+  }
+}
+```
+
+`host_make` stays hidden and disabled everywhere else (`[]` by default). In allowlisted workspaces, it validates plain target names (`^[A-Za-z0-9][A-Za-z0-9_.-]*$`), strips known and configured API-key env vars, caps output buffering, kills its process group on timeout, and **always** requires per-call `[y]` approval with an explicit `UNSANDBOXED` host warning. (Inside other repos, `make build` / `make test` / `make clean` still work inside the sandbox via `bash`.)
 
 ---
 

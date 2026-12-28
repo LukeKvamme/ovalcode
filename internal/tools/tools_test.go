@@ -289,6 +289,9 @@ func TestOvalDocsToolAndDocDriftGuard(t *testing.T) {
 	if err := RegisterBuiltinGitTools(reg); err != nil {
 		t.Fatal(err)
 	}
+	if err := RegisterBuiltinHostMakeTool(reg); err != nil {
+		t.Fatal(err)
+	}
 	if err := RegisterBuiltinDocsTool(reg); err != nil {
 		t.Fatal(err)
 	}

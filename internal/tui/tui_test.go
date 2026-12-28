@@ -160,6 +160,14 @@ func (s *stubEngine) SandboxStatus(context.Context) (core.SandboxStatusEvent, er
 }
 func (s *stubEngine) ClearHistory() error                { return nil }
 func (s *stubEngine) SessionInfo() (string, string, int) { return "sess-1", "/tmp/sess-1.jsonl", 2 }
+func (s *stubEngine) RuntimeState() core.RuntimeState {
+	return core.RuntimeState{
+		WorkspaceDir: s.cfg.WorkspaceDir, GlobalDir: s.cfg.GlobalDir,
+		ResumeSessionPath: "/tmp/sess-1.jsonl", ModelProfile: "test-profile", ModelID: "test-model",
+		AgentName: "default", ThinkingLevel: s.thinking, NetworkMode: config.NetworkPolicyDenyAll,
+		SandboxBackend: sandbox.BackendNone,
+	}
+}
 func (s *stubEngine) ListSessions() ([]session.Summary, error) {
 	return s.sessions, nil
 }

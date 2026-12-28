@@ -50,10 +50,10 @@ Do **not** violate these invariants when adding features or refactoring:
 3. **Sandbox-by-Default Tooling (Host Allowlist)**:
    - Every agent-callable tool in `internal/tools` defaults to `TargetSandbox`.
    - `Registry.Register` MUST reject any `TargetHost` tool whose name is not explicitly present in the trusted global `tools.host_allowlist` (empty by default).
-   - High-impact host operations (such as `git_branch_merge` and protected-branch `git_push`) MUST NEVER be blanket auto-approved via `[a] Allow for session` or `approved_tools`: they enforce `PerCallOnly` (`PerCallApprovalTool`) or stay strictly human-initiated in the TUI (e.g. force-delete `git branch -D`).
+   - High-impact host operations (such as `git_branch_merge`, `host_make`, and protected-branch `git_push`) MUST NEVER be blanket auto-approved via `[a] Allow for session` or `approved_tools`: they enforce `PerCallOnly` (`PerCallApprovalTool`) or stay strictly human-initiated in the TUI (e.g. force-delete `git branch -D`).
 4. **Global vs. Repo `.oval/` Trust Boundary**:
    - `<repo>/.oval/settings.json` is treated as **untrusted input**.
-   - `internal/config.mergeRepoSettings` MUST ignore repo-defined `models`, `sandbox.backend`, `sandbox.ro_paths`, `sandbox.network`, `tools.host_allowlist`, `tools.max_steps_per_turn`, and MUST NEVER allow a repo to weaken `approval_policy`.
+   - `internal/config.mergeRepoSettings` MUST ignore repo-defined `models`, `sandbox.backend`, `sandbox.ro_paths`, `sandbox.network`, `tools.host_allowlist`, `tools.host_make_workspaces`, `tools.max_steps_per_turn`, and MUST NEVER allow a repo to weaken `approval_policy`.
 5. **Local-LLM Resilience**:
    - Never attach a short total `http.Client.Timeout` to streaming LLM requests (local prompt prefill can take 60–180s before first token). Use `DialContext` timeout + `ResponseHeaderTimeout` + per-chunk `scanLinesWithIdleTimeout`.
    - Unknown tool names or malformed tool JSON arguments must return `tools.Result{IsError: true}` back to the model so local models can self-correct rather than aborting the turn.
@@ -64,13 +64,13 @@ Do **not** violate these invariants when adding features or refactoring:
 
 | Path | Responsibility | Key Files |
 |---|---|---|
-| `cmd/oval` | CLI flags (`--no-sandbox`, `--sandbox-net`), subcommands (`setup`, `doctor`, `version`, `init`, `sessions`, `stats`), auto-init, signal teardown | `main.go` |
+| `cmd/oval` | CLI flags (`--no-sandbox`, `--sandbox-net`, `--resume-file`, `--global-dir`, `--model-id`, `--thinking`), subcommands (`setup`, `doctor`, `version`, `init`, `sessions`, `stats`), auto-init, signal teardown, `/refresh` process replacement | `main.go`, `restart.go` |
 | `internal/config` | `~/.oval/` + `<repo>/.oval/` JSON config loading, trust-boundary merge, `api_key` resolution, thinking level normalization | `config.go` |
 | `internal/selfdocs` | Syncs embedded `README.md` / `AGENTS.md` / `docs/*.md` into `~/.oval/documentation/` and provides jailed list/read/search | `selfdocs.go` |
 | `internal/session` | Append-only JSONL store, crash-tolerant replay, full-text search summaries, cumulative project/sandbox/model stats | `session.go`, `stats.go` |
 | `internal/llm` | Unified streaming `Provider` & `ModelDiscoverer` across OpenAI-compat/OpenRouter, Anthropic Messages, Ollama Native | `types.go`, `http.go`, `openai_compat.go`, `anthropic.go`, `ollama.go` |
 | `internal/sandbox` | OS-native `Provider`/`Instance`: Linux/WSL2 `bwrap`, macOS Seatbelt `sandbox-exec`, opt-in `--no-sandbox` host backend, `MockProvider` | `sandbox.go`, `bwrap.go`, `seatbelt.go`, `host.go`, `mock.go` |
-| `internal/tools` | Sandbox-default `Registry`, host allowlist guard, output truncation, workspace escape check, 6 sandbox tools + 12 audited host Git tools + `oval_docs` | `registry.go`, `builtins.go`, `git_tools.go`, `docs_tool.go` |
+| `internal/tools` | Sandbox-default `Registry`, host allowlist guard, output truncation, workspace escape check, 6 sandbox tools + 12 audited host Git tools + `oval_docs` + per-call-approved `host_make` | `registry.go`, `builtins.go`, `git_tools.go`, `host_make.go`, `docs_tool.go` |
 | `internal/git` | Host Git inspection, diff/stage/commit/sync, local branches (`branch.go`), worktrees & `git merge-tree` conflict checks | `git.go`, `ops.go`, `branch.go`, `worktree.go` |
 | `internal/core` | Frontend-agnostic `Engine`, agent tool loop, lossless event bus, multi-provider model discovery, compaction, live session/worktree switching, settings persistence | `engine.go`, `events.go`, `git.go` |
 | `internal/setup` | Bubble Tea v2 interactive `oval setup` wizard + optional `bubblewrap` install via `tea.ExecProcess` | `setup.go`, `provision.go` |

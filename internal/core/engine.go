@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -38,6 +39,8 @@ type Options struct {
 	LLMFactory        LLMFactory
 	ResumeSessionPath string
 	ModelOverride     string
+	ModelIDOverride   string
+	ThinkingOverride  string
 	AgentOverride     string
 	NetworkOverride   string // optional override: "deny_all" or "allow_all"
 	MaxStepsPerTurn   int    // optional override; 0 uses tools.max_steps_per_turn (0 = unlimited)
@@ -119,6 +122,11 @@ func NewEngine(opts Options) (*Engine, error) {
 	if err := tools.RegisterBuiltinGitTools(reg); err != nil {
 		return nil, fmt.Errorf("register built-in host git tools: %w", err)
 	}
+	if tools.IsHostMakeAllowed(opts.Config.WorkspaceDir, opts.Config.Settings.Tools.HostMakeWorkspaces) {
+		if err := tools.RegisterBuiltinHostMakeTool(reg); err != nil {
+			return nil, fmt.Errorf("register built-in host make tool: %w", err)
+		}
+	}
 	if err := tools.RegisterBuiltinDocsTool(reg); err != nil {
 		return nil, fmt.Errorf("register built-in self-documentation tool: %w", err)
 	}
@@ -136,7 +144,7 @@ func NewEngine(opts Options) (*Engine, error) {
 	if opts.AgentOverride != "" {
 		agentName = opts.AgentOverride
 	}
-	if agentCfg, ok := opts.Config.Agent(agentName); ok && opts.ModelOverride == "" && agentCfg.Model != "" {
+	if agentCfg, ok := opts.Config.Agent(agentName); ok && opts.ModelOverride == "" && opts.ModelIDOverride == "" && agentCfg.Model != "" {
 		if _, exists := opts.Config.Model(agentCfg.Model); exists {
 			modelProfileName = agentCfg.Model
 		}
@@ -148,6 +156,16 @@ func NewEngine(opts Options) (*Engine, error) {
 	}
 	if _, ok := opts.Config.Agent(agentName); !ok {
 		return nil, fmt.Errorf("agent %q not found in agents.json", agentName)
+	}
+	if opts.ModelIDOverride != "" {
+		profile.Model = opts.ModelIDOverride
+	}
+	if opts.ThinkingOverride != "" {
+		norm, err := config.NormalizeThinkingLevel(opts.ThinkingOverride)
+		if err != nil {
+			return nil, err
+		}
+		profile.Thinking = norm
 	}
 
 	provider, err := factory(modelProfileName, profile)
@@ -1367,6 +1385,43 @@ func (e *Engine) ClearHistory() error {
 	return nil
 }
 
+// RuntimeState captures active runtime options needed to restart a frontend without reverting
+// to saved defaults or starting a new conversation.
+type RuntimeState struct {
+	WorkspaceDir      string
+	GlobalDir         string
+	ResumeSessionPath string
+	ModelProfile      string
+	ModelID           string
+	AgentName         string
+	ThinkingLevel     string
+	NetworkMode       string
+	SandboxBackend    sandbox.Backend
+}
+
+// RuntimeState returns a snapshot of the active runtime configuration.
+func (e *Engine) RuntimeState() RuntimeState {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	state := RuntimeState{
+		WorkspaceDir: e.cfg.WorkspaceDir, GlobalDir: e.cfg.GlobalDir,
+		ModelProfile: e.activeModel, AgentName: e.activeAgent,
+		ThinkingLevel: e.activeThinking, NetworkMode: e.effectiveNetworkPolicyLocked(),
+	}
+	if e.store != nil {
+		state.ResumeSessionPath = e.store.Path()
+	}
+	if e.provider != nil {
+		state.ModelID = e.provider.Profile().Model
+	}
+	if e.sandboxInst != nil {
+		state.SandboxBackend = e.sandboxInst.Backend()
+	} else {
+		state.SandboxBackend = sandbox.ResolveBackend(sandbox.Backend(e.cfg.Settings.Sandbox.Backend))
+	}
+	return state
+}
+
 // SessionInfo returns the current session ID, JSONL file path, and message count.
 func (e *Engine) SessionInfo() (id, path string, messageCount int) {
 	e.mu.Lock()
@@ -1791,10 +1846,12 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 			start := time.Now()
 			callID := tc.ID
 			res, actualTarget := e.registry.Execute(ctx, tools.ExecEnv{
-				Sandbox:        inst,
-				WorkspaceDir:   e.cfg.WorkspaceDir,
-				GlobalDir:      e.cfg.GlobalDir,
-				MaxOutputBytes: e.cfg.Settings.Tools.MaxOutputBytes,
+				Sandbox:            inst,
+				WorkspaceDir:       e.cfg.WorkspaceDir,
+				GlobalDir:          e.cfg.GlobalDir,
+				HostMakeWorkspaces: e.cfg.Settings.Tools.HostMakeWorkspaces,
+				SecretEnvNames:     e.secretEnvNames(),
+				MaxOutputBytes:     e.cfg.Settings.Tools.MaxOutputBytes,
 				DefaultTimeout: time.Duration(e.cfg.Settings.Tools.DefaultCommandTimeoutSeconds) * time.Second,
 				OnOutput: func(stream string, chunk []byte) {
 					e.emit(ToolOutputChunkEvent{
@@ -1986,6 +2043,16 @@ func (e *Engine) checkApproval(ctx context.Context, tc llm.ToolCall, target tool
 	}
 }
 
+func (e *Engine) secretEnvNames() []string {
+	var names []string
+	for _, prof := range e.cfg.Settings.Models {
+		if envName := prof.ConfiguredEnvVar(); envName != "" {
+			names = append(names, envName)
+		}
+	}
+	return names
+}
+
 func (e *Engine) buildApprovalEvent(ctx context.Context, tc llm.ToolCall, target tools.ExecutionTarget) ApprovalRequestedEvent {
 	ev := ApprovalRequestedEvent{
 		ID:       tc.ID,
@@ -1995,6 +2062,14 @@ func (e *Engine) buildApprovalEvent(ctx context.Context, tc llm.ToolCall, target
 		Summary:  fmt.Sprintf("Run %s (%s): %s", tc.Name, target, formatArgsPreview(tc.Arguments)),
 	}
 	switch tc.Name {
+	case "host_make":
+		var args struct {
+			Target string `json:"target"`
+		}
+		_ = json.Unmarshal(tc.Arguments, &args)
+		targetName := strings.TrimSpace(args.Target)
+		ev.Summary = fmt.Sprintf("Host make (UNSANDBOXED): make %s in %s", targetName, filepath.Base(e.cfg.WorkspaceDir))
+		ev.Warning = fmt.Sprintf("Runs UNSANDBOXED on the host executing %s/Makefile", e.cfg.WorkspaceDir)
 	case "git_push":
 		var args struct {
 			Remote string `json:"remote"`

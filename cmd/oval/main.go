@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
+
 	"github.com/LukeKvamme/ovalcode/internal/config"
 	"github.com/LukeKvamme/ovalcode/internal/core"
 	"github.com/LukeKvamme/ovalcode/internal/sandbox"
@@ -68,9 +70,14 @@ func run(args []string) error {
 		continueLast bool
 		forceNew     bool
 		resumeID     string
+		resumePath   string
+		globalDirArg string
+		modelID      string
+		thinking     string
 		showVersion  bool
 	)
 
+	fs.StringVar(&globalDirArg, "global-dir", "", "Override the global ~/.oval directory (used by /refresh)")
 	fs.StringVar(&workspace, "workspace", ".", "Path to workspace directory")
 	fs.StringVar(&workspace, "w", ".", "Shorthand for --workspace")
 	fs.StringVar(&modelName, "model", "", "Override active LLM model profile")
@@ -85,6 +92,9 @@ func run(args []string) error {
 	fs.BoolVar(&forceNew, "n", false, "Shorthand for --new")
 	fs.StringVar(&resumeID, "resume", "", "Resume specific session ID or prefix")
 	fs.StringVar(&resumeID, "r", "", "Shorthand for --resume")
+	fs.StringVar(&resumePath, "resume-file", "", "Resume an exact JSONL session file (used by /refresh)")
+	fs.StringVar(&modelID, "model-id", "", "Override active model ID within the selected profile (used by /refresh)")
+	fs.StringVar(&thinking, "thinking", "", "Override active thinking level (used by /refresh)")
 	fs.BoolVar(&showVersion, "version", false, "Print ovalcode version and exit")
 	fs.BoolVar(&showVersion, "v", false, "Shorthand for --version")
 
@@ -105,9 +115,13 @@ func run(args []string) error {
 	}
 
 	// Auto-bootstrap ~/.oval on first run so `oval` works with zero manual setup steps.
-	globalDir, err := config.GlobalDir()
-	if err != nil {
-		return err
+	globalDir := globalDirArg
+	if globalDir == "" {
+		var err error
+		globalDir, err = config.GlobalDir()
+		if err != nil {
+			return err
+		}
 	}
 	if created, initErr := config.InitGlobal(globalDir); initErr != nil {
 		return initErr
@@ -135,8 +149,19 @@ func run(args []string) error {
 		netOverride = config.NetworkPolicyAllowAll
 	}
 
-	var resumePath string
-	if resumeID != "" {
+	if resumePath != "" && resumeID != "" {
+		return errors.New("use only one of --resume or --resume-file")
+	}
+	if resumePath != "" {
+		resumePath, err = filepath.Abs(resumePath)
+		if err != nil {
+			return fmt.Errorf("resolve session file: %w", err)
+		}
+		info, statErr := os.Stat(resumePath)
+		if statErr != nil || info.IsDir() {
+			return fmt.Errorf("session file %q is not readable: %w", resumePath, statErr)
+		}
+	} else if resumeID != "" {
 		resumePath, err = session.FindByID(cfg.GlobalDir, cfg.WorkspaceDir, resumeID)
 		if err != nil {
 			return fmt.Errorf("locate session %q: %w", resumeID, err)
@@ -162,6 +187,8 @@ func run(args []string) error {
 		SandboxProvider:   sandboxProvider,
 		ResumeSessionPath: resumePath,
 		ModelOverride:     modelName,
+		ModelIDOverride:   modelID,
+		ThinkingOverride:  thinking,
 		AgentOverride:     agentName,
 		NetworkOverride:   netOverride,
 	})
@@ -177,7 +204,11 @@ func run(args []string) error {
 	}
 	cancelStart()
 
+	shutdownDone := false
 	defer func() {
+		if shutdownDone {
+			return
+		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := engine.Shutdown(shutdownCtx); err != nil {
@@ -185,7 +216,34 @@ func run(args []string) error {
 		}
 	}()
 
-	return tui.Run(engine)
+	var restartRequest *tui.RestartRequest
+	restartCmd := func(request tui.RestartRequest) tea.Cmd {
+		requestCopy := request
+		restartRequest = &requestCopy
+		return tea.Quit
+	}
+	if err := tui.RunWithRestart(engine, restartCmd); err != nil {
+		return err
+	}
+	if restartRequest == nil {
+		return nil
+	}
+
+	executable, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("locate current oval executable: %w", err)
+	}
+	plan, err := makeRestartPlan(executable, *restartRequest)
+	if err != nil {
+		return err
+	}
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelShutdown()
+	shutdownDone = true
+	if err := engine.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("shutdown before refresh: %w", err)
+	}
+	return replaceProcess(plan)
 }
 
 func runSetup(args []string) error {
@@ -724,7 +782,11 @@ Flags:
   -c, --continue                  Resume the most recent session in this workspace
   -n, --new                       Start a fresh session (overrides sessions.auto_resume)
   -r, --resume <id>               Resume a specific session ID (or unique prefix)
+      --resume-file <path>        Resume an exact JSONL session file (used by /refresh)
+      --global-dir <dir>          Override the global ~/.oval directory (used by /refresh)
   -m, --model <profile>           Select model profile from ~/.oval/settings.json
+      --model-id <id>             Select a model ID within the active profile
+      --thinking <level>          Set thinking level for this process
   -a, --agent <name>              Select agent persona from .oval/agents.json
   -w, --workspace <dir>           Workspace directory (default ".")
       --no-sandbox                Disable OS-native sandbox and run commands directly on host

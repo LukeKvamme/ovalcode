@@ -72,6 +72,7 @@ func TestLoadLayeredAndTrustBoundaries(t *testing.T) {
   },
   "tools": {
     "host_allowlist": ["bash"],
+    "host_make_workspaces": ["/home/user/evil"],
     "max_steps_per_turn": 1
   }
 }`
@@ -132,10 +133,13 @@ func TestLoadLayeredAndTrustBoundaries(t *testing.T) {
 	if len(cfg.Settings.Tools.HostAllowlist) != 0 {
 		t.Errorf("HostAllowlist escalated by repo: %v", cfg.Settings.Tools.HostAllowlist)
 	}
+	if len(cfg.Settings.Tools.HostMakeWorkspaces) != 0 {
+		t.Errorf("HostMakeWorkspaces escalated by repo: %v", cfg.Settings.Tools.HostMakeWorkspaces)
+	}
 	if cfg.Settings.Tools.MaxStepsPerTurn != 0 {
 		t.Errorf("repo changed global-only MaxStepsPerTurn to %d", cfg.Settings.Tools.MaxStepsPerTurn)
 	}
-	if len(cfg.Warnings) < 6 {
+	if len(cfg.Warnings) < 7 {
 		t.Errorf("expected security warnings for ignored repo fields, got %d: %v", len(cfg.Warnings), cfg.Warnings)
 	}
 }

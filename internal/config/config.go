@@ -304,6 +304,7 @@ type NetworkConfig struct {
 // ToolsConfig defines tool execution boundaries and limits.
 type ToolsConfig struct {
 	HostAllowlist                []string `json:"host_allowlist,omitempty"`
+	HostMakeWorkspaces           []string `json:"host_make_workspaces,omitempty"`
 	MaxOutputBytes               int      `json:"max_output_bytes,omitempty"`
 	DefaultCommandTimeoutSeconds int      `json:"default_command_timeout_seconds,omitempty"`
 	MaxStepsPerTurn              int      `json:"max_steps_per_turn"` // 0 = unlimited; positive = maximum LLM/tool steps per turn
@@ -875,6 +876,7 @@ func defaultSettings() Settings {
 		},
 		Tools: ToolsConfig{
 			HostAllowlist:                []string{},
+			HostMakeWorkspaces:           []string{},
 			MaxOutputBytes:               DefaultMaxOutputBytes,
 			DefaultCommandTimeoutSeconds: DefaultCmdTimeoutSec,
 			MaxStepsPerTurn:              DefaultMaxStepsPerTurn,
@@ -984,6 +986,9 @@ func mergeGlobalSettings(dst *Settings, src Settings) {
 	if len(src.Tools.HostAllowlist) > 0 {
 		dst.Tools.HostAllowlist = slices.Clone(src.Tools.HostAllowlist)
 	}
+	if len(src.Tools.HostMakeWorkspaces) > 0 {
+		dst.Tools.HostMakeWorkspaces = slices.Clone(src.Tools.HostMakeWorkspaces)
+	}
 	if src.Tools.MaxOutputBytes > 0 {
 		dst.Tools.MaxOutputBytes = src.Tools.MaxOutputBytes
 	}
@@ -1027,6 +1032,9 @@ func mergeRepoSettings(dst *Settings, repo Settings) (warnings []string) {
 	}
 	if len(repo.Tools.HostAllowlist) > 0 {
 		warnings = append(warnings, "ignored repo .oval/settings.json \"tools.host_allowlist\" (security: host tool allowlist is global-only)")
+	}
+	if len(repo.Tools.HostMakeWorkspaces) > 0 {
+		warnings = append(warnings, "ignored repo .oval/settings.json \"tools.host_make_workspaces\" (security: host make workspace allowlist is global-only)")
 	}
 	if repo.Tools.MaxStepsPerTurn != 0 {
 		warnings = append(warnings, "ignored repo .oval/settings.json \"tools.max_steps_per_turn\" (security: turn limits are global-only)")

@@ -18,6 +18,7 @@ import (
 	"github.com/LukeKvamme/ovalcode/internal/llm"
 	"github.com/LukeKvamme/ovalcode/internal/sandbox"
 	"github.com/LukeKvamme/ovalcode/internal/session"
+	"github.com/LukeKvamme/ovalcode/internal/tools"
 )
 
 type scriptedProvider struct {
@@ -1900,5 +1901,70 @@ turn1Done:
 	}
 	if !strings.Contains(scripted.seen[0].SystemPrompt, "Sandbox status: UNAVAILABLE") {
 		t.Fatalf("system prompt missing UNAVAILABLE notice")
+	}
+}
+
+func TestEngineHostMakeAllowlistSecretsAndApprovalWarning(t *testing.T) {
+	globalDir := t.TempDir()
+	otherWS := t.TempDir()
+	allowedWS := t.TempDir()
+
+	s := config.StarterSettings()
+	s.DefaultModel = "test-model"
+	s.Tools.HostMakeWorkspaces = []string{allowedWS}
+	s.Models = map[string]config.ModelProfile{
+		"test-model": {
+			Dialect:       config.DialectOpenAICompat,
+			BaseURL:       "http://localhost:9999/v1",
+			Model:         "test-llm",
+			APIKey:        "CUSTOM_OVAL_API_KEY",
+			ContextWindow: 32000,
+		},
+	}
+	if _, err := config.SaveGlobalSettings(globalDir, s); err != nil {
+		t.Fatal(err)
+	}
+
+	newEng := func(ws string) *Engine {
+		t.Helper()
+		cfg, err := config.Load(globalDir, ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng, err := NewEngine(Options{
+			Config:          cfg,
+			SandboxProvider: sandbox.NewMockProvider(),
+			LLMFactory: func(string, config.ModelProfile) (llm.Provider, error) {
+				return &scriptedProvider{profile: cfg.Settings.Models["test-model"]}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return eng
+	}
+
+	otherEng := newEng(otherWS)
+	if _, ok := otherEng.registry.Get("host_make"); ok {
+		t.Fatal("host_make must not be registered outside tools.host_make_workspaces")
+	}
+
+	allowedEng := newEng(allowedWS)
+	if _, ok := allowedEng.registry.Get("host_make"); !ok {
+		t.Fatal("host_make should be registered inside an allowlisted workspace")
+	}
+	if !strings.Contains(strings.Join(allowedEng.secretEnvNames(), ","), "CUSTOM_OVAL_API_KEY") {
+		t.Fatalf("expected CUSTOM_OVAL_API_KEY in secretEnvNames, got %v", allowedEng.secretEnvNames())
+	}
+	ev := allowedEng.buildApprovalEvent(context.Background(), llm.ToolCall{
+		ID:        "hm-1",
+		Name:      "host_make",
+		Arguments: json.RawMessage(`{"target":"install"}`),
+	}, tools.TargetHost)
+	if !strings.Contains(ev.Summary, "UNSANDBOXED") || !strings.Contains(ev.Summary, "make install") {
+		t.Fatalf("unexpected host_make approval summary: %q", ev.Summary)
+	}
+	if !strings.Contains(ev.Warning, "UNSANDBOXED on the host") || !strings.Contains(ev.Warning, "Makefile") {
+		t.Fatalf("unexpected host_make approval warning: %q", ev.Warning)
 	}
 }
