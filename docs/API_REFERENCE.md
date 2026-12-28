@@ -166,6 +166,7 @@ type Tool interface {
 - `InitRepo(ctx, dir)` / `Diff(ctx, dir, staged, path)` / `Stage` / `StageAll` / `Unstage` / `UnstageAll` / `Discard` / `Remove` / `Commit` — local host Git mutations strictly validated within repo root.
 - `Fetch(ctx, dir, remote)` / `PullFF(ctx, dir, remote)` / `PushPreview(ctx, dir, remote, branch)` / `Push(ctx, dir, remote, branch)` — host-side remote ops inheriting host `$SSH_AUTH_SOCK`/credential helpers with `GIT_TERMINAL_PROMPT=0` + `BatchMode=yes`, refusing arbitrary URLs and `--force`.
 - `WorktreePath(globalDir, repoRoot, branch)` / `WorktreeList` / `WorktreeAdd` / `WorktreeRemove` / `CheckMerge` (`git merge-tree --write-tree`) / `MergeBranch` — managed `~/.oval/worktrees/<repo>/<branch>` lifecycle.
+- `HistoryGraph(ctx, dir) ([]HistoryEntry, error)` — read-only, bounded all-refs `git log --graph` for the `/git` **History** tab; preserves forks/merges and exposes commit SHA, refs, author/time, subject, and graph rows for worktree annotations.
 
 ---
 
@@ -179,7 +180,7 @@ type Tool interface {
 - Agents: `SwitchAgent(agentName string) error`
 - Sessions & Stats: `SessionInfo() (id, path string, msgCount int)`, `ListSessions() ([]session.Summary, error)`, `SwitchSession(path string) error`, `WorkspaceStats() (*session.StatsReport, error)`, `GlobalStats() (*session.StatsReport, error)`
 - Sandbox: `SandboxStatus(ctx) (SandboxStatusEvent, error)`, `SetSandboxNetwork(policy string) error` (persists global `sandbox.network.default_policy` and immediately refreshes the OS-native sandbox instance)
-- Git Operations (`internal/core/git.go`): `GitStatus`, `GitInit`, `GitDiff`, `GitStage`, `GitStageAll`, `GitUnstage`, `GitUnstageAll`, `GitDiscard`, `GitCommit`, `GitGenerateCommitMessage`, `GitFetch`, `GitPullFF`, `GitPushPreview`, `GitPush`, `GitBranches`, `GitBranchCreate`, `GitBranchSwitch`, `GitBranchDelete`, `GitBranchDiff`, `GitBranchMergePreview`, `GitWorktreeList`, `GitWorktreeAdd`, `GitWorktreeRemove`, `GitCheckMerge`, `GitMergeBranch`, `SwitchWorkspace`
+- Git Operations (`internal/core/git.go`): `GitStatus`, `GitInit`, `GitDiff`, `GitStage`, `GitStageAll`, `GitUnstage`, `GitUnstageAll`, `GitDiscard`, `GitCommit`, `GitGenerateCommitMessage`, `GitFetch`, `GitPullFF`, `GitPushPreview`, `GitPush`, `GitBranches`, `GitHistory`, `GitBranchCreate`, `GitBranchSwitch`, `GitBranchDelete`, `GitBranchDiff`, `GitBranchMergePreview`, `GitWorktreeList`, `GitWorktreeAdd`, `GitWorktreeRemove`, `GitCheckMerge`, `GitMergeBranch`, `SwitchWorkspace`
 - Settings Persistence: `SaveDefaultModel() (string, error)`, `SaveDefaultThinking() (string, error)`, `SaveDefaults() (string, error)`, `SetAutoResume(enabled bool) error`, `SetAutoCompactPercent(pct int) error`, `SetUIPrefs(showThinking, showTools bool) error`, `SetUITheme(themeName string) error`, `SetSandboxNetwork(policy string) error`, `ReloadPrompts() (string, error)`
 
 **Complete Outbound `core.Event` Catalog**:

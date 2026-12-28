@@ -113,7 +113,7 @@ Typing **`/`** opens a live predictive command popup directly above the composer
 | `/model [name]` | Open the right-side multi-provider **Model Picker** (queries cloud APIs & local servers in parallel). `Enter` swaps for the current session; `Ctrl+D` swaps and saves as default. |
 | `/effort [lvl]` or `/thinking [lvl]` | Change thinking/effort level (`auto`, `off`, `low`, `medium`, `high`, `max`) with a live option popup. |
 | `/sessions [query]` or `/resume` | Open the right-side full-text searchable **Session Picker** and hot-switch sessions seamlessly. |
-| `/git [changes\|sync\|branches\|worktrees]` | Open the right-side tabbed **Git** panel: **Changes** (stage/unstage, colored diff, discard, commit + `Ctrl+G` AI commit message draft, or `i` to `git init`), **Sync** (host `fetch --prune`, `pull --ff-only`, confirmed `push` using host SSH), **Branches** (in-place switch, worktree jump prompt, create, branch diff `d`, dry-run merge `m`, safe/force delete `D`), and **Worktrees** (create/switch/merge-check/remove under `~/.oval/worktrees/`). |
+| `/git [changes\|sync\|branches\|worktrees\|history]` | Open the right-side tabbed **Git** panel: **Changes** (stage/unstage, colored diff, discard, commit + `Ctrl+G` AI commit message draft, or `i` to `git init`), **Sync** (host `fetch --prune`, `pull --ff-only`, confirmed `push` using host SSH), **Branches** (in-place switch, worktree jump prompt, create, branch diff `d`, dry-run merge `m`, safe/force delete `D`), **Worktrees** (create/switch/merge-check/remove under `~/.oval/worktrees/`), and read-only **History** (all-refs ASCII ancestry graph with branch, remote, tag, and worktree labels). `/git log`, `/git tree`, and `/git graph` open History directly. |
 | `/settings` (or `/set`) | Open the flat right-side **Settings** panel to toggle auto-resume, auto-compact threshold, Thinking/Tools side tiles, default effort, sandbox network (`deny_all`/`allow_all`), default model, agent persona, theme, and edit global/repo `SYSTEM_PROMPT.md` in `$EDITOR` (persisted & hot-reloaded immediately). |
 | `/stats` | View cumulative **This Session**, **This Project / Sandbox**, **All Projects (Global)**, and **By Model** token, cache %, and `$` cost totals. |
 | `/sandbox [status\|net offline\|net online]` | Inspect active OS-native sandbox status or instantaneously toggle offline (`deny_all`) vs online (`allow_all`) network egress. |
@@ -131,7 +131,7 @@ Typing **`/`** opens a live predictive command popup directly above the composer
 - **`F2`** (or click a side tile) — cycle keyboard scroll focus (`Chat ↔ Thinking ↔ Tools`); **`Alt+↑`/`↓`/`PgUp`/`PgDn`** scrolls the active side tile without leaving the composer
 - **`Tab` / `Shift+Tab`** — autocomplete slash commands or switch tabs in `/help` and `/git`
 - **`←` / `→`** — switch tabs in `/help` and `/git`; in `/settings`, adjust the selected value
-- **`↑` / `↓`** — move through lists, scroll panes, or recall composer history
+- **`↑` / `↓`** — move through lists and the read-only Git History graph, scroll panes, or recall composer history
 - **`Esc`** — close active right-side drawer, exit tile scroll focus, or dismiss autocomplete popup
 - **`Ctrl+C`** — cancel active turn/tool execution or manual compaction; with an idle, empty composer, press twice within two seconds to exit
 

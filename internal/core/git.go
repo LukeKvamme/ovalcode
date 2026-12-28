@@ -409,6 +409,11 @@ func (e *Engine) GitBranches(ctx context.Context) ([]git.Branch, error) {
 	return git.BranchList(ctx, e.cfg.WorkspaceDir)
 }
 
+// GitHistory returns the read-only all-refs commit graph for the active repository.
+func (e *Engine) GitHistory(ctx context.Context) ([]git.HistoryEntry, error) {
+	return git.HistoryGraph(ctx, e.cfg.WorkspaceDir)
+}
+
 // GitBranchCreate creates a new local branch from baseRef (or HEAD) and optionally switches to it.
 func (e *Engine) GitBranchCreate(ctx context.Context, name, baseRef string, switchNow bool) error {
 	if switchNow {

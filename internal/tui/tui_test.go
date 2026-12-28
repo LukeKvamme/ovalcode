@@ -22,40 +22,41 @@ import (
 )
 
 type stubEngine struct {
-	cfg                   *config.Resolved
-	events                chan core.Event
-	sent                  []string
-	switched              string
-	selectedProfile       string
-	selectedModel         string
-	catalog               *core.ModelCatalog
-	sessions              []session.Summary
-	switchedSession       string
-	savedDefaultModel     int
-	savedDefaultThink     int
-	savedDefaultBoth      int
-	savedUITheme          string
-	thinking              string
-	reloadedPrompts       int
-	canceled              bool
-	compactStarted        chan context.Context
-	compactRelease        chan struct{}
-	compactErr            error
-	approvalID            string
-	approvalDecision      core.ApprovalDecision
-	gitStatus             *git.StatusReport
-	gitBranches           []git.Branch
-	gitWorktrees          []git.Worktree
-	gitDiffOut            string
-	gitCommitDraft        string
-	gitCommittedMsg       string
-	gitPushed             string
-	gitCreatedWT          string
-	gitSwitchedBranch     string
-	gitCreatedBranch      string
-	gitDeletedBranch      string
-	gitDeletedForce       bool
-	gitMergedBranch       string
+	cfg                *config.Resolved
+	events             chan core.Event
+	sent               []string
+	switched           string
+	selectedProfile    string
+	selectedModel      string
+	catalog            *core.ModelCatalog
+	sessions           []session.Summary
+	switchedSession    string
+	savedDefaultModel  int
+	savedDefaultThink  int
+	savedDefaultBoth   int
+	savedUITheme       string
+	thinking           string
+	reloadedPrompts    int
+	canceled           bool
+	compactStarted     chan context.Context
+	compactRelease     chan struct{}
+	compactErr         error
+	approvalID         string
+	approvalDecision   core.ApprovalDecision
+	gitStatus          *git.StatusReport
+	gitBranches        []git.Branch
+	gitWorktrees       []git.Worktree
+	gitHistory         []git.HistoryEntry
+	gitDiffOut         string
+	gitCommitDraft     string
+	gitCommittedMsg    string
+	gitPushed          string
+	gitCreatedWT       string
+	gitSwitchedBranch  string
+	gitCreatedBranch   string
+	gitDeletedBranch   string
+	gitDeletedForce    bool
+	gitMergedBranch    string
 	switchedWorkspace  string
 	switchWorkspaceErr error
 }
@@ -246,6 +247,9 @@ func (s *stubEngine) GitMergeBranch(_ context.Context, br string) (string, error
 }
 func (s *stubEngine) GitBranches(context.Context) ([]git.Branch, error) {
 	return s.gitBranches, nil
+}
+func (s *stubEngine) GitHistory(context.Context) ([]git.HistoryEntry, error) {
+	return s.gitHistory, nil
 }
 func (s *stubEngine) GitBranchCreate(_ context.Context, name, _ string, _ bool) error {
 	s.gitCreatedBranch = name

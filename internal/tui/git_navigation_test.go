@@ -37,31 +37,31 @@ func TestGitPanelArrowKeysCycleTabs(t *testing.T) {
 		app = m.(*App)
 	}
 
-	for want := 1; want <= 3; want++ {
+	for want := 1; want < len(gitTabNames); want++ {
 		press(tea.KeyRight)
 		if app.gitTab != want {
 			t.Fatalf("Right arrow: got Git tab %d, want %d", app.gitTab, want)
 		}
 	}
-	if got := stripANSI(app.View().Content); !strings.Contains(got, "Worktrees") {
-		t.Fatalf("expected Worktrees tab to render after arrow navigation:\n%s", got)
+	if got := stripANSI(app.View().Content); !strings.Contains(got, "History") {
+		t.Fatalf("expected History tab to render after arrow navigation:\n%s", got)
 	}
 
-	// Right wraps to Changes; Left wraps back to Worktrees.
+	// Right wraps to Changes; Left wraps back to History.
 	press(tea.KeyRight)
 	if app.gitTab != 0 {
 		t.Fatalf("Right arrow should wrap to Changes, got tab %d", app.gitTab)
 	}
 	press(tea.KeyLeft)
-	if app.gitTab != 3 {
-		t.Fatalf("Left arrow should wrap to Worktrees, got tab %d", app.gitTab)
+	if app.gitTab != len(gitTabNames)-1 {
+		t.Fatalf("Left arrow should wrap to History, got tab %d", app.gitTab)
 	}
 
 	// Existing Tab navigation remains available.
 	m, _ := app.Update(tea.KeyPressMsg{Code: tea.KeyTab})
 	app = m.(*App)
 	if app.gitTab != 0 {
-		t.Fatalf("Tab should advance from Worktrees to Changes, got tab %d", app.gitTab)
+		t.Fatalf("Tab should advance from History to Changes, got tab %d", app.gitTab)
 	}
 }
 

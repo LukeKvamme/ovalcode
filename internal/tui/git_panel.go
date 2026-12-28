@@ -14,11 +14,15 @@ import (
 	"github.com/LukeKvamme/ovalcode/internal/git"
 )
 
+var gitTabNames = []string{"Changes", "Sync", "Branches", "Worktrees", "History"}
+
 type gitStatusLoadedMsg struct {
-	status    *git.StatusReport
-	branches  []git.Branch
-	worktrees []git.Worktree
-	err       error
+	status     *git.StatusReport
+	branches   []git.Branch
+	worktrees  []git.Worktree
+	history    []git.HistoryEntry
+	historyErr error
+	err        error
 }
 
 type gitActionResultMsg struct {
@@ -71,7 +75,7 @@ func (a *App) openGitPanel(tab int) tea.Cmd {
 	a.setTileFocus("")
 	a.composer.Blur()
 	a.gitOpen = true
-	if tab >= 0 && tab <= 3 {
+	if tab >= 0 && tab < len(gitTabNames) {
 		a.gitTab = tab
 	}
 	a.gitMode = ""
@@ -103,14 +107,17 @@ func (a *App) reloadGitCmd() tea.Cmd {
 			return gitStatusLoadedMsg{err: err}
 		}
 		var (
-			branches []git.Branch
-			wts      []git.Worktree
+			branches   []git.Branch
+			wts        []git.Worktree
+			history    []git.HistoryEntry
+			historyErr error
 		)
 		if st != nil && st.Repo.IsGitRepo {
 			branches, _ = a.eng.GitBranches(ctx)
 			wts, _ = a.eng.GitWorktreeList(ctx)
+			history, historyErr = a.eng.GitHistory(ctx)
 		}
-		return gitStatusLoadedMsg{status: st, branches: branches, worktrees: wts}
+		return gitStatusLoadedMsg{status: st, branches: branches, worktrees: wts, history: history, historyErr: historyErr}
 	}
 }
 
@@ -123,6 +130,12 @@ func (a *App) handleGitLoaded(m gitStatusLoadedMsg) {
 	a.gitStatus = m.status
 	a.gitBranches = m.branches
 	a.gitWorktrees = m.worktrees
+	a.gitHistory = m.history
+	a.gitHistoryIdx = firstGitHistoryCommit(a.gitHistory)
+	a.gitHistoryScroll = 0
+	if m.historyErr != nil {
+		a.gitMsg = "✖ History: " + m.historyErr.Error()
+	}
 	if a.gitStatus != nil {
 		a.applyGitRepoInfo(a.gitStatus.Repo)
 		if a.gitFileIdx >= len(a.gitStatus.Files) {
@@ -134,6 +147,9 @@ func (a *App) handleGitLoaded(m gitStatusLoadedMsg) {
 	}
 	if a.gitWTIdx >= len(a.gitWorktrees) {
 		a.gitWTIdx = max(0, len(a.gitWorktrees)-1)
+	}
+	if a.gitHistoryIdx >= len(a.gitHistory) {
+		a.gitHistoryIdx = max(0, len(a.gitHistory)-1)
 	}
 }
 
@@ -482,11 +498,11 @@ func (a *App) updateGitPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.refreshViewport()
 		return a, nil
 	case "tab", "right":
-		a.gitTab = (a.gitTab + 1) % 4
+		a.gitTab = (a.gitTab + 1) % len(gitTabNames)
 		a.gitMsg = ""
 		return a, nil
 	case "shift+tab", "left":
-		a.gitTab = (a.gitTab + 3) % 4
+		a.gitTab = (a.gitTab - 1 + len(gitTabNames)) % len(gitTabNames)
 		a.gitMsg = ""
 		return a, nil
 	case "r":
@@ -521,6 +537,8 @@ func (a *App) updateGitPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a.updateGitBranchesKey(key)
 	case 3: // Worktrees tab
 		return a.updateGitWorktreesKey(key)
+	case 4: // History tab (read-only)
+		return a.updateGitHistoryKey(key)
 	}
 	return a, nil
 }
@@ -856,9 +874,8 @@ func (a *App) updateGitWorktreesKey(key string) (tea.Model, tea.Cmd) {
 
 func (a *App) renderGitPanel(width, height int) string {
 	innerW := max(22, width-4)
-	tabNames := []string{"Changes", "Sync", "Branches", "Worktrees"}
 	var tabs []string
-	for i, name := range tabNames {
+	for i, name := range gitTabNames {
 		if i == a.gitTab {
 			tabs = append(tabs, a.theme.helpTabActive.Render(name))
 		} else {
@@ -905,6 +922,8 @@ func (a *App) renderGitPanel(width, height int) string {
 		body = a.renderGitBranchesTab(innerW, height-8)
 	case a.gitTab == 3:
 		body = a.renderGitWorktreesTab(innerW, height-8)
+	case a.gitTab == 4:
+		body = a.renderGitHistoryTab(innerW, height-8)
 	}
 
 	statusLine := a.theme.metaMuted.Render("←/→/Tab switch • r refresh • Esc close")

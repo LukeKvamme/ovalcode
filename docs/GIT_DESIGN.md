@@ -140,7 +140,7 @@ To allow effortless opt-in auto-approval without per-command flags — and scale
 - Refreshed automatically on startup, after each turn finishes, and after any `/git` operation.
 
 ### 5.2 Unified Right-Side `/git` Drawer
-One top-level slash command (`/git`, with optional shortcuts `/git changes`, `/git sync`, `/git branches`, `/git worktrees`) opens a tabbed right-side drawer matching `/help` and `/sessions`. Use **Left/Right** (or **Tab/Shift+Tab**) to switch tabs; **Up/Down** moves through the current tab's items. Left/Right remain text-editing keys while entering a commit message or branch/worktree name.
+One top-level slash command (`/git`, with optional shortcuts `/git changes`, `/git sync`, `/git branches`, `/git worktrees`, `/git history`) opens a tabbed right-side drawer matching `/help` and `/sessions`. Use **Left/Right** (or **Tab/Shift+Tab**) to switch tabs; **Up/Down** moves through the current tab's items. Left/Right remain text-editing keys while entering a commit message or branch/worktree name.
 
 1. **`Changes` (Local Staging & Commit)**
    - Grouped list: Staged (`+`), Modified (`M`), Deleted (`D`), Untracked (`?`).
@@ -154,3 +154,7 @@ One top-level slash command (`/git`, with optional shortcuts `/git changes`, `/g
 4. **`Worktrees` (`~/.oval/worktrees/<repo>/<branch>`)**
    - Lists all worktrees (`git worktree list --porcelain`): branch, path, dirty badge, active workspace marker.
    - Keys: `n` create new worktree + branch • `Enter` switch workspace / sandbox live to that worktree • `m` dry-run `git merge-tree` check → diff review → merge into main • `D` remove clean/merged worktree.
+5. **`History` (Read-Only Organizational Graph)**
+   - Runs bounded host-side `git log --all --graph` over local branches, remote-tracking branches, and tags (up to 200 commits), preserving forks and merges rather than showing only a linear recent list.
+   - Shows commit SHA, subject, author/time, branch/remote/tag refs, and `wt:` labels for branches checked out in worktrees (including dirty markers).
+   - Keys: `↑`/`↓` select commits, `PgUp`/`PgDn` scroll, `r` refresh. This tab performs no Git mutations and does not switch branches or workspaces. `/git log`, `/git tree`, and `/git graph` are aliases.

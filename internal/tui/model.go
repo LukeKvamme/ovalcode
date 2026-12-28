@@ -79,6 +79,7 @@ type EngineClient interface {
 	GitCheckMerge(ctx context.Context, branch string) (clean bool, conflicts []string, diffStat string, err error)
 	GitMergeBranch(ctx context.Context, branch string) (string, error)
 	GitBranches(ctx context.Context) ([]git.Branch, error)
+	GitHistory(ctx context.Context) ([]git.HistoryEntry, error)
 	GitBranchCreate(ctx context.Context, name, baseRef string, switchNow bool) error
 	GitBranchSwitch(ctx context.Context, name string) error
 	GitBranchDelete(ctx context.Context, name string, force bool) error
@@ -243,11 +244,14 @@ type App struct {
 	sessionScrollTop  int
 
 	gitOpen           bool
-	gitTab            int // 0=Changes, 1=Sync, 2=Branches, 3=Worktrees
+	gitTab            int // 0=Changes, 1=Sync, 2=Branches, 3=Worktrees, 4=History
 	gitLoading        bool
 	gitStatus         *git.StatusReport
 	gitBranches       []git.Branch
 	gitWorktrees      []git.Worktree
+	gitHistory        []git.HistoryEntry
+	gitHistoryIdx     int
+	gitHistoryScroll  int
 	gitFileIdx        int
 	gitFileScroll     int
 	gitBranchIdx      int
@@ -958,7 +962,7 @@ var slashCommands = []slashCmdMeta{
 	{name: "/resume", desc: "alias for /sessions", insertText: "/resume", primary: false},
 	{name: "/settings", desc: "toggle tiles, auto-resume, defaults & sandbox network", insertText: "/settings", primary: true},
 	{name: "/stats", desc: "cumulative session, project, sandbox & global cost/tokens", insertText: "/stats", primary: true},
-	{name: "/git", desc: "stage, diff, commit, sync, branches & worktrees", insertText: "/git", primary: true},
+	{name: "/git", desc: "stage, diff, commit, sync, branches, worktrees & history graph", insertText: "/git", primary: true},
 	{name: "/sandbox", desc: "inspect sandbox status or toggle offline/online network", insertText: "/sandbox ", primary: true},
 	{name: "/copy", desc: "copy last agent turn output (/copy, /copy code, /copy all)", insertText: "/copy", primary: true},
 	{name: "/compact", desc: "compact now, or set auto-compact limit (e.g. /compact 70%)", insertText: "/compact", primary: true},
@@ -1546,8 +1550,10 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 			return a.openGitPanel(2)
 		case "worktrees", "worktree", "wt":
 			return a.openGitPanel(3)
+		case "history", "log", "tree", "graph":
+			return a.openGitPanel(4)
 		default:
-			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /git [changes|sync|branches|worktrees]"})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /git [changes|sync|branches|worktrees|history]"})
 			return nil
 		}
 
