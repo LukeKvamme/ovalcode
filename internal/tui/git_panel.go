@@ -481,11 +481,11 @@ func (a *App) updateGitPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.closeGitPanel()
 		a.refreshViewport()
 		return a, nil
-	case "tab":
+	case "tab", "right":
 		a.gitTab = (a.gitTab + 1) % 4
 		a.gitMsg = ""
 		return a, nil
-	case "shift+tab":
+	case "shift+tab", "left":
 		a.gitTab = (a.gitTab + 3) % 4
 		a.gitMsg = ""
 		return a, nil
@@ -907,7 +907,7 @@ func (a *App) renderGitPanel(width, height int) string {
 		body = a.renderGitWorktreesTab(innerW, height-8)
 	}
 
-	statusLine := a.theme.metaMuted.Render("Tab switch • r refresh • Esc close")
+	statusLine := a.theme.metaMuted.Render("←/→/Tab switch • r refresh • Esc close")
 	if a.gitMsg != "" {
 		if strings.HasPrefix(a.gitMsg, "✖") {
 			statusLine = a.theme.errBanner.Width(innerW).Render(a.gitMsg)

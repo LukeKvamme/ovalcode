@@ -140,7 +140,7 @@ To allow effortless opt-in auto-approval without per-command flags — and scale
 - Refreshed automatically on startup, after each turn finishes, and after any `/git` operation.
 
 ### 5.2 Unified Right-Side `/git` Drawer
-One top-level slash command (`/git`, with optional shortcuts `/git changes`, `/git sync`, `/git branches`, `/git worktrees`) opens a tabbed right-side drawer matching `/help` and `/sessions`:
+One top-level slash command (`/git`, with optional shortcuts `/git changes`, `/git sync`, `/git branches`, `/git worktrees`) opens a tabbed right-side drawer matching `/help` and `/sessions`. Use **Left/Right** (or **Tab/Shift+Tab**) to switch tabs; **Up/Down** moves through the current tab's items. Left/Right remain text-editing keys while entering a commit message or branch/worktree name.
 
 1. **`Changes` (Local Staging & Commit)**
    - Grouped list: Staged (`+`), Modified (`M`), Deleted (`D`), Untracked (`?`).

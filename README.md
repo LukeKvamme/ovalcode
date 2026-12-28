@@ -129,7 +129,9 @@ Typing **`/`** opens a live predictive command popup directly above the composer
 - **`Ctrl+O`** — toggle compact (1-line + `#ms`) ↔ expanded tool output (inside the **Tools** side tile when open, or inline in chat when closed)
 - **Mouse wheel** — scroll whichever pane your cursor hovers over (Chat, Thinking, Tools, Help, Models, Sessions)
 - **`F2`** (or click a side tile) — cycle keyboard scroll focus (`Chat ↔ Thinking ↔ Tools`); **`Alt+↑`/`↓`/`PgUp`/`PgDn`** scrolls the active side tile without leaving the composer
-- **`Tab` / `Shift+Tab`** — autocomplete slash commands or switch tabs in `/help`
+- **`Tab` / `Shift+Tab`** — autocomplete slash commands or switch tabs in `/help` and `/git`
+- **`←` / `→`** — switch tabs in `/help` and `/git`; in `/settings`, adjust the selected value
+- **`↑` / `↓`** — move through lists, scroll panes, or recall composer history
 - **`Esc`** — close active right-side drawer, exit tile scroll focus, or dismiss autocomplete popup
 - **`Ctrl+C`** — cancel active turn/tool execution or manual compaction; with an idle, empty composer, press twice within two seconds to exit
 

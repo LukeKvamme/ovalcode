@@ -1973,7 +1973,7 @@ func (a *App) renderHelpDrawer(width, height int) string {
 
 	content := lipgloss.JoinVertical(
 		lipgloss.Left,
-		a.theme.helpTitle.Render("Help")+"  "+a.theme.metaMuted.Render(version.Short()+" • Tab switch • Esc close"),
+		a.theme.helpTitle.Render("Help")+"  "+a.theme.metaMuted.Render(version.Short()+" • Tab/←/→ switch • Esc close"),
 		strings.Join(tabs, " "),
 		"",
 		a.helpVP.View(),
@@ -2020,7 +2020,7 @@ func (a *App) refreshHelpContent() {
 			row("Alt+↑/↓ / Alt+PgUp/PgDn", "Scroll Thinking/Tools tile without leaving composer"),
 			row("PgUp / PgDn", "Scroll focused pane"),
 			row("Up / Down", "Input history, option picker, or focused tile scroll"),
-			row("Tab / Shift+Tab", "Switch Help tabs or fill option"),
+			row("Tab / ←/→", "Switch Help/Git tabs; fill option"),
 			row("Esc", "Close Help/Picker, exit tile scroll, or close popup"),
 			row("Ctrl+C", "Cancel turn/compaction; twice when idle exits ovalcode"),
 		}, "\n")
