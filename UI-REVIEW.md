@@ -79,19 +79,19 @@ Scope: `internal/tui/` (`model.go`, `renderer.go`, `git_panel.go`, `git_history.
   - On 80–100 col terminals, `MaxWidth(a.width)` clips strictly from the right — hiding the **effort pill** / **model name** in the header and **toast / key hints** in the footer.
   - Idea: shed or shorten lower-priority segments first (e.g. shorten `git:branch`, drop `cache %` or idle hints before clipping `model`, `effort`, or `toastMsg`).
 
-- [ ] **Git rail tab bar wraps at narrow rail widths** — `internal/tui/git_panel.go:884`
+- [x] **Git rail tab bar wraps at narrow rail widths** — `internal/tui/git_panel.go:884`
   - Five padded tab labels (`Changes`, `Sync`, `Branches`, `Worktrees`, `History`) take ~49 columns, while the minimum right rail is 40 columns (`innerW = 36`). Wrapping shifts the tab bar onto 2 lines and puts `height-8` off by 1 row.
   - Idea: use compact labels / tighter horizontal padding or render a horizontally fitted tab strip when `innerW < 50`, and derive body height from the actual rendered header line count.
 
-- [ ] **Auto-growing composer height** — `internal/tui/model.go:1026`
+- [x] **Auto-growing composer height** — `internal/tui/model.go:1026`
   - The composer is fixed at 3 inner rows (`composerH := 5`).
   - Idea: dynamically grow from 3 up to ~6–8 rows when typing/pasting multi-line prompts (capped by terminal height, triggering `relayout()` only when height changes).
 
-- [ ] **Re-render open Git diff on terminal resize** — `internal/tui/git_panel.go`
+- [x] **Re-render open Git diff on terminal resize** — `internal/tui/git_panel.go`
   - When `gitDiffOpen` is true and the terminal resizes, `a.gitDiffVP` updates dimensions but `colorizeUnifiedDiff` is not re-run at the new width.
   - Idea: cache the raw diff string (`gitDiffRaw`) and re-colorize on width change in `relayout()` / `WindowSizeMsg`.
 
-- [ ] **Bonus polish items noticed during review**
+- [x] **Bonus polish items noticed during review**
   - `renderSettingsPanel` (`internal/tui/model.go:3497`): truncate or cap height of `a.settingsMsg` so long errors/summaries don't push past the panel height.
   - `renderModelPicker` (`internal/tui/model.go:2785`): compute `availModelW` using `lipgloss.Width` instead of `len(tag) + len(ctxBadge)`.
   - `renderModelPicker` / `renderSettingsPanel` reuse `a.theme.helpBox`; optional dedicated theme selectors could allow independent customization later.

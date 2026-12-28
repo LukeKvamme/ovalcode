@@ -888,17 +888,42 @@ func (a *App) updateGitWorktreesKey(key string) (tea.Model, tea.Cmd) {
 	return a, nil
 }
 
-func (a *App) renderGitPanel(width, height int) string {
-	innerW := max(22, width-4)
-	var tabs []string
-	for i, name := range gitTabNames {
-		if i == a.gitTab {
-			tabs = append(tabs, a.theme.helpTabActive.Render(name))
-		} else {
-			tabs = append(tabs, a.theme.helpTabIdle.Render(name))
+func (a *App) renderGitTabBar(innerW int) string {
+	build := func(labels []string, activeStyle, idleStyle lipgloss.Style, sep string) string {
+		tabs := make([]string, len(labels))
+		for i, name := range labels {
+			if i == a.gitTab {
+				tabs[i] = activeStyle.Render(name)
+			} else {
+				tabs[i] = idleStyle.Render(name)
+			}
 		}
+		return strings.Join(tabs, sep)
 	}
 
+	full := build(gitTabNames, a.theme.helpTabActive, a.theme.helpTabIdle, " ")
+	if lipgloss.Width(full) <= innerW {
+		return full
+	}
+
+	tightActive := a.theme.helpTabActive.Padding(0, 0)
+	tightIdle := a.theme.helpTabIdle.Padding(0, 0)
+	fullTight := build(gitTabNames, tightActive, tightIdle, " ")
+	if lipgloss.Width(fullTight) <= innerW {
+		return fullTight
+	}
+
+	compactNames := []string{"Chg", "Sync", "Br", "WT", "Hist"}
+	compact := build(compactNames, a.theme.helpTabActive, a.theme.helpTabIdle, " ")
+	if lipgloss.Width(compact) <= innerW {
+		return compact
+	}
+
+	return build(compactNames, tightActive, tightIdle, " ")
+}
+
+func (a *App) renderGitPanel(width, height int) string {
+	innerW := max(22, width-4)
 	title := a.theme.helpTitle.Render("Git")
 	if a.gitLoading {
 		title += "  " + a.theme.metaMuted.Render("loading…")
@@ -916,7 +941,21 @@ func (a *App) renderGitPanel(width, height int) string {
 		title += "  " + a.theme.effortPill.Render(truncatePlain(br, max(12, innerW-16)))
 	}
 
-	header := title + "\n" + strings.Join(tabs, " ")
+	header := title + "\n" + a.renderGitTabBar(innerW)
+
+	statusLine := a.theme.metaMuted.MaxHeight(1).Render(truncateDisplayWidth("←/→/Tab switch • r refresh • Esc close", innerW))
+	if a.gitMsg != "" {
+		if strings.HasPrefix(a.gitMsg, "✖") {
+			statusLine = a.theme.errBanner.Width(innerW).Render(a.gitMsg)
+		} else {
+			statusLine = a.theme.statusRunning.Width(innerW).Render(a.gitMsg)
+		}
+	}
+
+	headerLines := strings.Count(header, "\n") + 1
+	statusLines := strings.Count(statusLine, "\n") + 1
+	// border(2) + blank line after header(1) + blank line before status(1) = 4 overhead rows.
+	bodyAvailH := max(4, height-4-headerLines-statusLines)
 
 	var body string
 	switch {
@@ -931,24 +970,15 @@ func (a *App) renderGitPanel(width, height int) string {
 			a.theme.helpDesc.Width(innerW).Render("Press [i] to run `git init` in this workspace."),
 		}, "\n")
 	case a.gitTab == 0:
-		body = a.renderGitChangesTab(innerW, height-8)
+		body = a.renderGitChangesTab(innerW, bodyAvailH)
 	case a.gitTab == 1:
-		body = a.renderGitSyncTab(innerW, height-8)
+		body = a.renderGitSyncTab(innerW, bodyAvailH)
 	case a.gitTab == 2:
-		body = a.renderGitBranchesTab(innerW, height-8)
+		body = a.renderGitBranchesTab(innerW, bodyAvailH)
 	case a.gitTab == 3:
-		body = a.renderGitWorktreesTab(innerW, height-8)
+		body = a.renderGitWorktreesTab(innerW, bodyAvailH)
 	case a.gitTab == 4:
-		body = a.renderGitHistoryTab(innerW, height-8)
-	}
-
-	statusLine := a.theme.metaMuted.Render("←/→/Tab switch • r refresh • Esc close")
-	if a.gitMsg != "" {
-		if strings.HasPrefix(a.gitMsg, "✖") {
-			statusLine = a.theme.errBanner.Width(innerW).Render(a.gitMsg)
-		} else {
-			statusLine = a.theme.statusRunning.Width(innerW).Render(a.gitMsg)
-		}
+		body = a.renderGitHistoryTab(innerW, bodyAvailH)
 	}
 
 	content := lipgloss.JoinVertical(

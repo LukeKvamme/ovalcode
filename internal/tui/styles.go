@@ -27,6 +27,8 @@ type theme struct {
 
 	// Help / Drawers / Side Tiles / Suggestions
 	helpBox        lipgloss.Style
+	modelPickerBox lipgloss.Style
+	settingsBox    lipgloss.Style
 	helpTitle      lipgloss.Style
 	helpTabActive  lipgloss.Style
 	helpTabIdle    lipgloss.Style

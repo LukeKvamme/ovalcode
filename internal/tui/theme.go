@@ -517,6 +517,8 @@ func compileTheme(spec ThemeSpec) theme {
 
 		// Help / Tiles / Suggestions
 		helpBox:        ov("help.box", box("border_focus").Padding(0, 1)),
+		modelPickerBox: ov("models.box", box("border_focus").Padding(0, 1)),
+		settingsBox:    ov("settings.box", box("border_focus").Padding(0, 1)),
 		helpTitle:      ov("help.title", fg("accent").Bold(true)),
 		helpTabActive:  ov("help.tab.active", applyColorFG(applyColorBG(lipgloss.NewStyle(), tok("bg_surface")), tok("cyan")).Bold(true).Padding(0, 1)),
 		helpTabIdle:    ov("help.tab.idle", fg("fg_muted").Padding(0, 1)),

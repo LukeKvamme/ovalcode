@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -278,5 +280,140 @@ func TestFooterChatScrollIndicatorAndJumpToBottom(t *testing.T) {
 	app.Update(tea.KeyPressMsg{Code: tea.KeyEnd})
 	if !app.followBottom || !app.viewport.AtBottom() {
 		t.Fatalf("expected plain End on empty composer to jump to bottom")
+	}
+}
+
+func TestGitTabBarFitsSingleLineAtNarrowWidths(t *testing.T) {
+	cfg, err := config.Load(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &stubEngine{cfg: cfg, events: make(chan core.Event, 4)}
+	app := NewApp(eng)
+
+	for _, innerW := range []int{60, 44, 36, 26} {
+		bar := app.renderGitTabBar(innerW)
+		if h := lipgloss.Height(bar); h != 1 {
+			t.Errorf("innerW=%d: expected 1-line git tab bar, got height %d (%q)", innerW, h, stripANSI(bar))
+		}
+		if w := lipgloss.Width(bar); w > innerW {
+			t.Errorf("innerW=%d: expected git tab bar width <= %d, got %d (%q)", innerW, innerW, w, stripANSI(bar))
+		}
+	}
+
+	wide := stripANSI(app.renderGitTabBar(48))
+	if !strings.Contains(wide, "Worktrees") || !strings.Contains(wide, "History") {
+		t.Errorf("expected full tab labels at innerW=48, got %q", wide)
+	}
+	narrow := stripANSI(app.renderGitTabBar(36))
+	if !strings.Contains(narrow, "Chg") || !strings.Contains(narrow, "Hist") {
+		t.Errorf("expected compact tab labels at innerW=36, got %q", narrow)
+	}
+}
+
+func TestComposerAutoGrowsAndShrinks(t *testing.T) {
+	cfg, err := config.Load(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &stubEngine{cfg: cfg, events: make(chan core.Event, 4)}
+	app := NewApp(eng)
+	app.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+
+	baseVP := app.viewport.Height()
+	if app.lastComposerHeight != 3 {
+		t.Fatalf("expected initial composer height 3, got %d", app.lastComposerHeight)
+	}
+
+	// 6 lines grows composer to 6 rows and shrinks viewport by 3 rows.
+	app.composer.SetValue("l1\nl2\nl3\nl4\nl5\nl6")
+	app.syncComposerHeight()
+	if app.lastComposerHeight != 6 {
+		t.Fatalf("expected composer height 6 for 6 lines, got %d", app.lastComposerHeight)
+	}
+	if app.viewport.Height() != baseVP-3 {
+		t.Fatalf("expected viewport height %d after growing composer, got %d", baseVP-3, app.viewport.Height())
+	}
+
+	// 20 lines caps at min(8, 32/4) == 8.
+	app.composer.SetValue(strings.Repeat("line\n", 20))
+	app.syncComposerHeight()
+	if app.lastComposerHeight != 8 {
+		t.Fatalf("expected composer height capped at 8, got %d", app.lastComposerHeight)
+	}
+
+	// Resetting shrinks back to 3 rows and restores viewport height.
+	app.composer.Reset()
+	app.syncComposerHeight()
+	if app.lastComposerHeight != 3 || app.viewport.Height() != baseVP {
+		t.Fatalf("expected composer height 3 & vp %d after reset, got %d & %d", baseVP, app.lastComposerHeight, app.viewport.Height())
+	}
+}
+
+func TestGitDiffRerendersOnResize(t *testing.T) {
+	cfg, err := config.Load(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &stubEngine{cfg: cfg, events: make(chan core.Event, 4)}
+	app := NewApp(eng)
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	app.gitOpen = true
+	app.relayout()
+
+	longDiff := "diff --git a/a.go b/a.go\n+ " + strings.Repeat("word ", 25) + "\n"
+	m, _ := app.Update(gitDiffLoadedMsg{title: "a.go", diff: longDiff})
+	app = m.(*App)
+	origW := app.gitDiffWidth
+	origView := app.gitDiffVP.View()
+
+	app.Update(tea.WindowSizeMsg{Width: 80, Height: 30})
+	if app.gitDiffWidth >= origW {
+		t.Fatalf("expected gitDiffWidth to shrink on resize (was %d, now %d)", origW, app.gitDiffWidth)
+	}
+	if app.gitDiffVP.View() == origView {
+		t.Fatalf("expected open git diff content to re-render at new width %d", app.gitDiffWidth)
+	}
+}
+
+func TestSettingsStatusCapsHeightAndCustomBoxSelectors(t *testing.T) {
+	globalDir := t.TempDir()
+	themesDir := ThemesDir(globalDir)
+	if err := os.MkdirAll(themesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	custom := `{
+		"name": "box-split",
+		"extends": "tokyo-night",
+		"overrides": {
+			"models.box": { "border_fg": "#00ff00" },
+			"settings.box": { "border_fg": "#ff0000" }
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(themesDir, "box-split.json"), []byte(custom), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	th, _ := LoadTheme(globalDir, "box-split")
+	if th.modelPickerBox.GetBorderTopForeground() == th.helpBox.GetBorderTopForeground() {
+		t.Errorf("expected models.box override to differ from help.box")
+	}
+	if th.settingsBox.GetBorderTopForeground() == th.helpBox.GetBorderTopForeground() {
+		t.Errorf("expected settings.box override to differ from help.box")
+	}
+
+	cfg := &config.Resolved{
+		GlobalDir:    globalDir,
+		WorkspaceDir: t.TempDir(),
+		Settings:     config.StarterSettings(),
+	}
+	eng := &stubEngine{cfg: cfg, events: make(chan core.Event, 4)}
+	app := NewApp(eng)
+	app.Update(tea.WindowSizeMsg{Width: 96, Height: 22})
+	app.openSettings()
+	app.settingsMsg = "✖ " + strings.Repeat("very long error message\nwith newlines ", 6)
+	panel := app.renderSettingsPanel(app.rightRailWidth(), app.viewport.Height())
+	if lipgloss.Height(panel) > app.viewport.Height() {
+		t.Fatalf("expected settings panel height <= %d even with long statusMsg, got %d", app.viewport.Height(), lipgloss.Height(panel))
 	}
 }

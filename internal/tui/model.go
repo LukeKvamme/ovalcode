@@ -279,6 +279,8 @@ type App struct {
 	gitMsg            string
 	gitDiffOpen       bool
 	gitDiffTitle      string
+	gitDiffRaw        string
+	gitDiffWidth      int
 	gitDiffVP         viewport.Model
 	gitMode           string
 	gitInput          textinput.Model
@@ -299,7 +301,8 @@ type App struct {
 	suggestIdx       int
 	suggestPicked    bool
 	suggestDismissed bool
-	lastPopupHeight  int
+	lastPopupHeight    int
+	lastComposerHeight int
 
 	entries       []viewEntry
 	inputHistory  []string
@@ -557,9 +560,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a.gitDiffTitle = m.title
+		a.gitDiffRaw = m.diff
+		a.gitDiffWidth = max(16, a.gitDiffVP.Width())
 		a.gitDiffOpen = true
 		a.gitDiffVP.GotoTop()
-		a.gitDiffVP.SetContent(colorizeUnifiedDiff(m.diff, max(16, a.gitDiffVP.Width()), a.theme))
+		a.gitDiffVP.SetContent(colorizeUnifiedDiff(m.diff, a.gitDiffWidth, a.theme))
 		return a, nil
 
 	case gitPushPreviewMsg:
@@ -739,11 +744,13 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.suggestPicked = false
 				a.suggestDismissed = false
 				a.syncSuggestions()
+				a.syncComposerHeight()
 				return a, nil
 			case "enter":
 				if a.suggestPicked && a.suggestIdx >= 0 && a.suggestIdx < len(a.suggestions) {
 					chosen := strings.TrimSpace(a.suggestions[a.suggestIdx].insertText)
 					a.composer.Reset()
+					a.syncComposerHeight()
 					a.inputHistory = append(a.inputHistory, chosen)
 					a.historyCursor = len(a.inputHistory)
 					a.suggestPicked = false
@@ -807,6 +814,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if strings.TrimSpace(a.composer.Value()) != "" {
 				a.composer.Reset()
+				a.syncComposerHeight()
 				return a, nil
 			}
 			now := time.Now()
@@ -847,6 +855,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case "shift+enter", "alt+enter", "ctrl+j":
 			a.composer.InsertRune('\n')
+			a.syncComposerHeight()
 			return a, nil
 
 		case "enter":
@@ -855,6 +864,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return a, nil
 			}
 			a.composer.Reset()
+			a.syncComposerHeight()
 			a.suggestPicked = false
 			a.suggestDismissed = false
 			a.syncSuggestions()
@@ -880,6 +890,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.historyCursor--
 				a.composer.SetValue(a.inputHistory[a.historyCursor])
 				a.composer.MoveToEnd()
+				a.syncComposerHeight()
 				return a, nil
 			}
 
@@ -892,6 +903,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					a.composer.SetValue(a.inputHistory[a.historyCursor])
 					a.composer.MoveToEnd()
 				}
+				a.syncComposerHeight()
 				return a, nil
 			}
 		}
@@ -920,6 +932,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.suggestDismissed = false
 		a.suggestPicked = false
 		a.syncSuggestions()
+		a.syncComposerHeight()
 	}
 	if taCmd != nil {
 		cmds = append(cmds, taCmd)
@@ -1030,7 +1043,8 @@ func (a *App) layout() {
 	if popupH == 0 {
 		popupH = a.popupHeight()
 	}
-	composerH := 5 // 3 inner rows + top/bottom border
+	composerInnerH := a.desiredComposerInnerHeight()
+	composerH := composerInnerH + 2 // inner rows + top/bottom border
 	footerH := 1
 	vpHeight := max(4, a.height-headerH-popupH-composerH-footerH)
 
@@ -1046,6 +1060,15 @@ func (a *App) layout() {
 		a.helpVP.SetHeight(max(1, vpHeight-5))
 		a.gitDiffVP.SetWidth(innerW)
 		a.gitDiffVP.SetHeight(max(3, vpHeight-10))
+		if a.gitDiffOpen && a.gitDiffRaw != "" {
+			diffW := max(16, innerW)
+			if diffW != a.gitDiffWidth {
+				a.gitDiffWidth = diffW
+				yOff := a.gitDiffVP.YOffset()
+				a.gitDiffVP.SetContent(colorizeUnifiedDiff(a.gitDiffRaw, diffW, a.theme))
+				a.gitDiffVP.SetYOffset(yOff)
+			}
+		}
 		a.modelFilter.SetWidth(max(12, innerW-10))
 		a.sessionFilter.SetWidth(max(12, innerW-10))
 		a.gitInput.SetWidth(max(12, innerW-4))
@@ -1065,8 +1088,44 @@ func (a *App) layout() {
 	}
 
 	a.composer.SetWidth(max(10, a.width-4))
-	a.composer.SetHeight(3)
+	a.composer.SetHeight(composerInnerH)
+	a.lastComposerHeight = composerInnerH
 	a.lastPopupHeight = popupH
+}
+
+func (a *App) desiredComposerInnerHeight() int {
+	const minRows = 3
+	maxRows := 8
+	if a.height > 0 {
+		maxRows = min(8, max(minRows, a.height/4))
+	}
+	val := a.composer.Value()
+	if val == "" {
+		return minRows
+	}
+	textW := max(10, a.width-6) // border(2) + padding(2) + prompt(2)
+	rows := 0
+	for _, line := range strings.Split(val, "\n") {
+		lw := lipgloss.Width(line)
+		if lw == 0 {
+			rows++
+			continue
+		}
+		rows += (lw + textW - 1) / textW
+	}
+	return clampInt(rows, minRows, maxRows)
+}
+
+func (a *App) syncComposerHeight() {
+	if !a.ready {
+		return
+	}
+	if a.desiredComposerInnerHeight() != a.lastComposerHeight {
+		a.relayout()
+		if a.followBottom {
+			a.viewport.GotoBottom()
+		}
+	}
 }
 
 // relayout applies a UI layout change and immediately invalidates affected render panes.
@@ -3056,7 +3115,8 @@ func (a *App) renderModelPicker(width, height int) string {
 			if ent.ContextWindow > 0 {
 				ctxBadge = " " + formatCtxBadge(ent.ContextWindow)
 			}
-			availModelW := max(12, innerW-4-len(tag)-len(ctxBadge))
+			prefixW := lipgloss.Width(cursor) + lipgloss.Width(marker)
+			availModelW := max(12, innerW-prefixW-lipgloss.Width(tag)-lipgloss.Width(ctxBadge))
 			modelStr := truncatePlain(ent.ModelID, availModelW)
 
 			if i == a.modelPickerIdx {
@@ -3086,7 +3146,7 @@ func (a *App) renderModelPicker(width, height int) string {
 		footerHint,
 	)
 
-	return a.theme.helpBox.Width(width).Height(height).MaxHeight(height).Render(content)
+	return a.theme.modelPickerBox.Width(width).Height(height).MaxHeight(height).Render(content)
 }
 
 func formatCtxBadge(n int) string {
@@ -3550,6 +3610,12 @@ func (a *App) applyTheme(name string) {
 
 	a.composer.SetStyles(composerStylesForTheme(th))
 	a.spin.Style = th.spinnerStyle
+	if a.gitDiffOpen && a.gitDiffRaw != "" {
+		a.gitDiffWidth = max(16, a.gitDiffVP.Width())
+		yOff := a.gitDiffVP.YOffset()
+		a.gitDiffVP.SetContent(colorizeUnifiedDiff(a.gitDiffRaw, a.gitDiffWidth, a.theme))
+		a.gitDiffVP.SetYOffset(yOff)
+	}
 }
 
 func (a *App) launchPromptEditor(scope string) tea.Cmd {
@@ -3862,12 +3928,13 @@ func (a *App) renderSettingsPanel(width, height int) string {
 		scrollHint = fmt.Sprintf("  (%d/%d)", a.settingsIdx+1, len(rows))
 	}
 
-	statusLine := a.theme.metaMuted.Render("Changes save automatically to ~/.oval/settings.json")
+	statusLine := a.theme.metaMuted.MaxHeight(1).Render(truncateDisplayWidth("Changes save automatically to ~/.oval/settings.json", innerW))
 	if a.settingsMsg != "" {
+		msg := truncateDisplayWidth(strings.ReplaceAll(a.settingsMsg, "\n", " "), innerW)
 		if strings.HasPrefix(a.settingsMsg, "✖") {
-			statusLine = a.theme.errBanner.Width(innerW).Render(a.settingsMsg)
+			statusLine = a.theme.errBanner.MaxHeight(1).Render(msg)
 		} else {
-			statusLine = a.theme.statusRunning.Width(innerW).Render(a.settingsMsg)
+			statusLine = a.theme.statusRunning.MaxHeight(1).Render(msg)
 		}
 	}
 
@@ -3880,7 +3947,7 @@ func (a *App) renderSettingsPanel(width, height int) string {
 		statusLine,
 	)
 
-	return a.theme.helpBox.Width(width).Height(height).MaxHeight(height).Render(content)
+	return a.theme.settingsBox.Width(width).Height(height).MaxHeight(height).Render(content)
 }
 
 func (a *App) openSessionPicker(initialQuery string) {
