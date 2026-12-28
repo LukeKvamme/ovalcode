@@ -50,6 +50,7 @@ type renderDoneMsg struct {
 	toolCount      int
 	toolRunning    bool
 	streamingThink bool
+	turnHasOutput  bool
 }
 
 // streamEntry is the lossless raw-text representation stored inside streamPipeline.
@@ -117,10 +118,11 @@ type renderConfig struct {
 type renderSnapshot struct {
 	version uint64
 	// resetGen increments on every entry-list reset so paneRenderer can drop stale cache.
-	resetGen uint64
-	dirty    paneMask
-	cfg      renderConfig
-	entries  []entrySnap
+	resetGen      uint64
+	dirty         paneMask
+	turnHasOutput bool
+	cfg           renderConfig
+	entries       []entrySnap
 }
 
 // entryCacheKey uniquely identifies a cached rendered block for one entry in one pane.
@@ -227,6 +229,7 @@ func (r *paneRenderer) render(snap renderSnapshot) renderDoneMsg {
 		toolCount:      toolCount,
 		toolRunning:    toolRunning,
 		streamingThink: cfg.turnActive && len(snap.entries) > 0 && snap.entries[len(snap.entries)-1].kind == entryThinking,
+		turnHasOutput:  snap.turnHasOutput,
 	}
 	if !cfg.ready {
 		return msg
@@ -536,8 +539,9 @@ type streamPipeline struct {
 	toolIdxByID  map[string]int
 	triggerCh    chan struct{}
 	cooldown     time.Duration
-	renderer     *paneRenderer
-	asyncRunning bool
+	renderer      *paneRenderer
+	asyncRunning  bool
+	turnHasOutput bool
 	// heldMask names panes whose repaint is deferred because the user is mid mouse-drag
 	// selection on them. App pushes updates via setHeldMask (never read cross-thread, so the
 	// render goroutine never touches App fields). Raw buffers keep ingesting losslessly and
@@ -665,6 +669,9 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 	switch e := ev.(type) {
 	case core.ThinkingDeltaEvent:
 		if e.Text != "" {
+			if p.cfg.turnActive {
+				p.turnHasOutput = true
+			}
 			if n := len(p.entries); n > 0 && p.entries[n-1].kind == entryThinking {
 				p.entries[n-1].appendText(e.Text)
 			} else {
@@ -677,6 +684,9 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 
 	case core.TextDeltaEvent:
 		if e.Text != "" {
+			if p.cfg.turnActive {
+				p.turnHasOutput = true
+			}
 			if n := len(p.entries); n > 0 && p.entries[n-1].kind == entryAssistant {
 				p.entries[n-1].appendText(e.Text)
 			} else {
@@ -700,6 +710,7 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 
 	case core.TurnStartedEvent:
 		p.cfg.turnActive = true
+		p.turnHasOutput = false
 		// The active tail switches into streaming mode, which changes Markdown/Mermaid
 		// rendering and prevents the finalized cache from being reused for that entry.
 		dirty = paneChat
@@ -710,6 +721,7 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 
 	case core.TurnFinishedEvent:
 		p.cfg.turnActive = false
+		p.turnHasOutput = false
 		dirty = paneChat
 		if p.cfg.showThinkingTile {
 			dirty |= paneThinking
@@ -820,6 +832,7 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 		p.entries = nil
 		p.toolIdxByID = make(map[string]int)
 		p.cfg.turnActive = false
+		p.turnHasOutput = false
 		resetEntries = true
 		p.appendEntryLocked(viewEntry{
 			kind: entryInfo,
@@ -833,6 +846,7 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 		p.entries = nil
 		p.toolIdxByID = make(map[string]int)
 		p.cfg.turnActive = false
+		p.turnHasOutput = false
 		resetEntries = true
 		label := e.Branch
 		if label == "" {
@@ -968,6 +982,7 @@ func (p *streamPipeline) clearEntries() {
 	p.entries = nil
 	p.toolIdxByID = make(map[string]int)
 	p.cfg.turnActive = false
+	p.turnHasOutput = false
 	p.resetGen++
 	p.dirty |= paneAll
 	p.version++
@@ -1128,11 +1143,12 @@ func (p *streamPipeline) takeSnapshot(forceDirty paneMask) (renderSnapshot, bool
 		}
 	}
 	snap := renderSnapshot{
-		version:  p.version,
-		resetGen: p.resetGen,
-		dirty:    dirty,
-		cfg:      p.cfg,
-		entries:  snaps,
+		version:       p.version,
+		resetGen:      p.resetGen,
+		dirty:         dirty,
+		turnHasOutput: p.turnHasOutput,
+		cfg:           p.cfg,
+		entries:       snaps,
 	}
 	// Clear only the bits actually rendered this pass; deferred bits survive.
 	p.dirty &^= dirty

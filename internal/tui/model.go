@@ -227,6 +227,9 @@ type App struct {
 	usageEst        bool
 
 	turnActive       bool
+	turnStartedAt    time.Time
+	turnHasOutput    bool
+	nowFn            func() time.Time // optional test hook for deterministic elapsed timer
 	compactCancel    context.CancelFunc
 	compactActive    bool
 	expandTools      bool
@@ -830,6 +833,18 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.followBottom = a.viewport.AtBottom()
 			return a, nil
 
+		case "alt+end":
+			a.viewport.GotoBottom()
+			a.followBottom = true
+			return a, nil
+
+		case "end":
+			if a.composer.Value() == "" {
+				a.viewport.GotoBottom()
+				a.followBottom = true
+				return a, nil
+			}
+
 		case "shift+enter", "alt+enter", "ctrl+j":
 			a.composer.InsertRune('\n')
 			return a, nil
@@ -1428,7 +1443,19 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 
 	case core.TurnStartedEvent:
 		a.turnActive = true
+		a.turnStartedAt = a.now()
+		a.turnHasOutput = false
 		a.refreshConfirm = false
+
+	case core.ThinkingDeltaEvent:
+		if !preIngested && a.turnActive && e.Text != "" {
+			a.turnHasOutput = true
+		}
+
+	case core.TextDeltaEvent:
+		if !preIngested && a.turnActive && e.Text != "" {
+			a.turnHasOutput = true
+		}
 
 	case core.UsageUpdatedEvent:
 		a.contextUsed = e.ContextUsed
@@ -1469,6 +1496,9 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 
 	case core.SessionSwitchedEvent:
 		a.refreshConfirm = false
+		a.turnActive = false
+		a.turnStartedAt = time.Time{}
+		a.turnHasOutput = false
 		a.totalInput = e.Totals.InputTokens
 		a.totalOutput = e.Totals.OutputTokens
 		a.totalCacheRead = e.Totals.CacheReadTokens
@@ -1490,6 +1520,9 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 
 	case core.WorkspaceSwitchedEvent:
 		a.refreshConfirm = false
+		a.turnActive = false
+		a.turnStartedAt = time.Time{}
+		a.turnHasOutput = false
 		a.workspace = e.Workspace
 		a.branch = e.Branch
 		a.upstream = e.Upstream
@@ -1527,6 +1560,8 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 
 	case core.TurnFinishedEvent:
 		a.turnActive = false
+		a.turnStartedAt = time.Time{}
+		a.turnHasOutput = false
 		a.refreshConfirm = false
 	}
 
@@ -1922,7 +1957,33 @@ func (a *App) handleSandboxSlashCommand(_, arg string) tea.Cmd {
 	}
 }
 
+func (a *App) now() time.Time {
+	if a.nowFn != nil {
+		return a.nowFn()
+	}
+	return time.Now()
+}
+
+func formatElapsed(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	totalSec := int(d / time.Second)
+	if totalSec < 60 {
+		return fmt.Sprintf("%ds", totalSec)
+	}
+	mins := totalSec / 60
+	secs := totalSec % 60
+	if mins < 60 {
+		return fmt.Sprintf("%dm%02ds", mins, secs)
+	}
+	hours := mins / 60
+	mins %= 60
+	return fmt.Sprintf("%dh%02dm", hours, mins)
+}
+
 func (a *App) renderHeader() string {
+	innerW := max(1, a.width-2) // headerBar has Padding(0, 1)
 	brand := a.theme.brand.Render("ovalcode")
 
 	branchText := "no-git"
@@ -1942,12 +2003,13 @@ func (a *App) renderHeader() string {
 			branchText += fmt.Sprintf(" ↓%d", a.behind)
 		}
 	}
-	branchPart := a.theme.metaMuted.Render("git:" + truncatePlain(branchText, 24))
 
-	var sandboxPart string
+	unsandboxed := a.sandboxBackend == sandbox.BackendNone || a.sandboxStatus == "unsandboxed"
+	var sandboxFull, sandboxShort string
 	switch {
-	case a.sandboxBackend == sandbox.BackendNone || a.sandboxStatus == "unsandboxed":
-		sandboxPart = a.theme.warnBanner.Render("⚠ UNSANDBOXED")
+	case unsandboxed:
+		sandboxFull = a.theme.warnBanner.Render("⚠ UNSANDBOXED")
+		sandboxShort = a.theme.warnBanner.Render("⚠ NO-SBX")
 	case a.sandboxStatus == "running":
 		backendLbl := string(a.sandboxBackend)
 		if backendLbl == "" {
@@ -1957,53 +2019,117 @@ func (a *App) renderHeader() string {
 		if a.networkMode == config.NetworkPolicyAllowAll {
 			netTag = "online"
 		}
-		sandboxPart = a.theme.statusRunning.Render(fmt.Sprintf("● %s (%s)", backendLbl, netTag))
+		sandboxFull = a.theme.statusRunning.Render(fmt.Sprintf("● %s (%s)", backendLbl, netTag))
+		sandboxShort = a.theme.statusRunning.Render("● " + backendLbl)
 	default:
-		sandboxPart = a.theme.statusStopped.Render("○ " + a.sandboxStatus)
+		sandboxFull = a.theme.statusStopped.Render("○ " + a.sandboxStatus)
+		sandboxShort = sandboxFull
 	}
 
 	modelDisplay := a.modelName
 	if modelDisplay == "" {
 		modelDisplay = a.modelProfile
 	}
-	modelPart := a.theme.modelPill.Render(truncatePlain(modelDisplay, 32))
-
 	effortVal := a.thinkingLevel
 	if effortVal == "" {
 		effortVal = config.ThinkingAuto
 	}
 	effortPart := a.theme.effortPill.Render("effort:" + effortVal)
-
 	sep := a.theme.metaMuted.Render(" │ ")
-	parts := []string{brand, branchPart, sandboxPart, modelPart + " " + effortPart}
-	line := strings.Join(parts, sep)
+
+	joinHeader := func(parts ...string) string {
+		return strings.Join(parts, sep)
+	}
+	modelEffort := func(maxModel int) string {
+		if maxModel <= 0 {
+			return effortPart
+		}
+		return a.theme.modelPill.Render(truncateDisplayWidth(modelDisplay, maxModel)) + " " + effortPart
+	}
+	gitPart := func(maxBranch int) string {
+		return a.theme.metaMuted.Render("git:" + truncateDisplayWidth(branchText, maxBranch))
+	}
+
+	candidates := []string{
+		joinHeader(brand, gitPart(24), sandboxFull, modelEffort(32)),
+		joinHeader(brand, gitPart(14), sandboxFull, modelEffort(22)),
+		joinHeader(brand, gitPart(10), sandboxShort, modelEffort(18)),
+		joinHeader(brand, sandboxShort, modelEffort(24)),
+		joinHeader(brand, sandboxShort, modelEffort(14)),
+	}
+	if !unsandboxed {
+		candidates = append(candidates,
+			joinHeader(brand, modelEffort(24)),
+			joinHeader(brand, modelEffort(14)),
+		)
+	}
+
+	line := ""
+	for _, cand := range candidates {
+		if lipgloss.Width(cand) <= innerW {
+			line = cand
+			break
+		}
+	}
+	if line == "" {
+		// Ultra-narrow fallback: preserve effort pill and fit as much model name as possible.
+		fixedW := lipgloss.Width(effortPart)
+		if unsandboxed {
+			fixedW += lipgloss.Width(sep) + lipgloss.Width(sandboxShort)
+			if avail := innerW - fixedW - 1; avail >= 4 {
+				line = joinHeader(sandboxShort, modelEffort(avail))
+			} else {
+				line = joinHeader(sandboxShort, effortPart)
+			}
+		} else if avail := innerW - fixedW - 1; avail >= 4 {
+			line = modelEffort(avail)
+		} else {
+			line = effortPart
+		}
+	}
 	return a.theme.headerBar.Width(a.width).MaxWidth(a.width).MaxHeight(1).Render(line)
 }
 
 func (a *App) renderFooter() string {
-	var segs []string
+	innerW := max(1, a.width-2) // footerBar has Padding(0, 1)
+	sep := " │ "
 
-	// 1. Cumulative session tokens + cache hit % + API cost ($)
+	// 1. Cumulative session tokens + optional cache hit % + API cost ($)
 	prefix := ""
 	if a.usageEst {
 		prefix = "~"
 	}
-	inOut := fmt.Sprintf("↑%s%s ↓%s", prefix, formatK(a.totalInput), formatK(a.totalOutput))
+	tokCore := fmt.Sprintf("↑%s%s ↓%s", prefix, formatK(a.totalInput), formatK(a.totalOutput))
+	tokWithCache := tokCore
 	if a.totalCacheRead > 0 && a.totalInput > 0 {
 		cachePct := (a.totalCacheRead * 100) / a.totalInput
-		inOut += fmt.Sprintf(" R%d%%", cachePct)
+		tokWithCache += fmt.Sprintf(" R%d%%", cachePct)
 	}
 	if a.totalCostUSD > 0 {
-		inOut += " " + formatCostUSD(a.totalCostUSD)
+		cost := " " + formatCostUSD(a.totalCostUSD)
+		tokCore += cost
+		tokWithCache += cost
 	}
-	segs = append(segs, inOut)
 
-	// 2. Context window usage (% / limit)
+	// 2. Context window usage (% / limit) with pressure color coding for tight local ctx windows.
+	ctxSeg := ""
 	if a.contextLimit > 0 {
 		pct := (a.contextUsed * 100) / a.contextLimit
-		segs = append(segs, fmt.Sprintf("%s/%s (%d%%)", formatK(a.contextUsed), formatCtxBadge(a.contextLimit), pct))
+		ctxPlain := fmt.Sprintf("%s/%s (%d%%)", formatK(a.contextUsed), formatCtxBadge(a.contextLimit), pct)
+		autoCompactPct := 0
+		if a.eng != nil && a.eng.Config() != nil {
+			autoCompactPct = a.eng.Config().Settings.Sessions.AutoCompactPercent
+		}
+		switch {
+		case pct >= 85 || (autoCompactPct > 0 && pct >= autoCompactPct):
+			ctxSeg = a.theme.errBanner.Render(ctxPlain)
+		case pct >= 70 || (autoCompactPct > 0 && pct >= autoCompactPct-10):
+			ctxSeg = a.theme.warnBanner.Render(ctxPlain)
+		default:
+			ctxSeg = ctxPlain
+		}
 	} else if a.contextUsed > 0 {
-		segs = append(segs, fmt.Sprintf("ctx:%s", formatK(a.contextUsed)))
+		ctxSeg = fmt.Sprintf("ctx:%s", formatK(a.contextUsed))
 	}
 
 	// 3. Speed telemetry (TTFT & generation tok/s)
@@ -2014,20 +2140,37 @@ func (a *App) renderFooter() string {
 	if a.lastGenTPS > 0 {
 		speedParts = append(speedParts, fmt.Sprintf("%.0ft/s", a.lastGenTPS))
 	}
-	if len(speedParts) > 0 {
-		segs = append(segs, strings.Join(speedParts, " "))
-	}
+	speedSeg := strings.Join(speedParts, " ")
 
-	// 4. Activity state
+	// 4. Activity state (distinguish local Prefilling vs Generating + live elapsed timer).
 	state := "Idle"
 	if a.turnActive {
-		state = a.spin.View() + " Working"
+		phase := "Prefilling…"
+		if a.turnHasOutput {
+			phase = "Generating…"
+		}
+		if !a.turnStartedAt.IsZero() {
+			phase += " " + formatElapsed(a.now().Sub(a.turnStartedAt))
+		}
+		state = a.spin.View() + " " + phase
 	} else if a.compactActive {
 		state = a.spin.View() + " Compacting"
 	}
-	segs = append(segs, state)
 
-	// 5. Contextual key hint (or temporary copy/status toast)
+	scrollSeg := ""
+	chatDetached := !a.followBottom && a.viewport.TotalLineCount() > a.viewport.VisibleLineCount()
+	if chatDetached {
+		pct := int(a.viewport.ScrollPercent() * 100)
+		label := fmt.Sprintf("↓ %d%%", pct)
+		if a.turnActive {
+			label = fmt.Sprintf("↓ live %d%%", pct)
+		}
+		scrollSeg = a.theme.warnBanner.Render(label)
+	}
+
+	// 5. Contextual key hint (or high-priority temporary copy/status toast)
+	toastSeg := ""
+	hintSeg := ""
 	if a.toastMsg != "" {
 		toastStyle := a.theme.statusRunning.Bold(true)
 		if strings.HasPrefix(a.toastMsg, "✖") {
@@ -2035,7 +2178,7 @@ func (a *App) renderFooter() string {
 		} else if !strings.HasPrefix(a.toastMsg, "✓") {
 			toastStyle = a.theme.warnBanner
 		}
-		segs = append(segs, toastStyle.Render(a.toastMsg))
+		toastSeg = toastStyle.Render(a.toastMsg)
 	} else {
 		hint := "Ctrl+O tools • /copy • /settings • /help"
 		switch {
@@ -2049,13 +2192,61 @@ func (a *App) renderFooter() string {
 			hint = "Tab tab • Esc close help"
 		case a.focusedTile != "":
 			hint = fmt.Sprintf("[%s scroll] ↑/↓ PgUp/PgDn • Esc back", a.focusedTile)
+		case chatDetached && a.turnActive:
+			hint = "Alt+End bottom • Ctrl+C stop • /help"
+		case chatDetached:
+			hint = "Alt+End bottom • Ctrl+O tools • /help"
+		case a.turnActive:
+			hint = "Ctrl+C stop • Ctrl+O tools • /help"
 		case a.showThinkingTile || a.showToolsTile:
 			hint = "Drag to copy • /copy • F2/Alt+↑↓ tile • /help"
 		}
-		segs = append(segs, hint)
+		hintSeg = hint
 	}
 
-	line := strings.Join(segs, " │ ")
+	build := func(tok, ctx, speed, s, scroll, tail string) string {
+		var segs []string
+		for _, part := range []string{tok, ctx, speed, s, scroll, tail} {
+			if part != "" {
+				segs = append(segs, part)
+			}
+		}
+		return strings.Join(segs, sep)
+	}
+
+	var candidates []string
+	if toastSeg != "" {
+		// Toast outranks optional telemetry so copy confirmations/errors stay visible.
+		candidates = []string{
+			build(tokWithCache, ctxSeg, speedSeg, state, scrollSeg, toastSeg),
+			build(tokCore, ctxSeg, speedSeg, state, scrollSeg, toastSeg),
+			build(tokCore, ctxSeg, "", state, scrollSeg, toastSeg),
+			build("", ctxSeg, "", state, scrollSeg, toastSeg),
+			build("", "", "", state, scrollSeg, toastSeg),
+			build("", "", "", state, "", toastSeg),
+			toastSeg,
+		}
+	} else {
+		// Shed idle hint first, then cache %, then speed, then tokens — keeping ctx, state & scroll cue longest.
+		candidates = []string{
+			build(tokWithCache, ctxSeg, speedSeg, state, scrollSeg, hintSeg),
+			build(tokCore, ctxSeg, speedSeg, state, scrollSeg, hintSeg),
+			build(tokWithCache, ctxSeg, speedSeg, state, scrollSeg, ""),
+			build(tokCore, ctxSeg, speedSeg, state, scrollSeg, ""),
+			build(tokCore, ctxSeg, "", state, scrollSeg, ""),
+			build("", ctxSeg, "", state, scrollSeg, ""),
+			build("", "", "", state, scrollSeg, ""),
+			state,
+		}
+	}
+
+	line := candidates[len(candidates)-1]
+	for _, cand := range candidates {
+		if lipgloss.Width(cand) <= innerW {
+			line = cand
+			break
+		}
+	}
 	return a.theme.footerBar.Width(a.width).MaxWidth(a.width).MaxHeight(1).Render(line)
 }
 
@@ -2117,7 +2308,7 @@ func (a *App) refreshHelpContent() {
 			row("Click + Drag", "Highlight text within Chat, Thinking, Tools, or Help to auto-copy on release"),
 			row("F2  (or click tile)", "Cycle keyboard scroll focus (Chat ↔ Thinking ↔ Tools)"),
 			row("Alt+↑/↓ / Alt+PgUp/PgDn", "Scroll Thinking/Tools tile without leaving composer"),
-			row("PgUp / PgDn", "Scroll focused pane"),
+			row("PgUp / PgDn / Alt+End", "Scroll focused pane; Alt+End (or End on empty composer) jumps to bottom"),
 			row("Up / Down", "Input history, option picker, or focused tile scroll"),
 			row("Tab / ←/→", "Switch Help/Git tabs; fill option"),
 			row("Esc", "Close Help/Picker, exit tile scroll, or close popup"),
@@ -2434,6 +2625,9 @@ func (a *App) applyRenderFrame(m renderDoneMsg) {
 	a.renderedToolCount = m.toolCount
 	a.renderedToolRun = m.toolRunning
 	a.renderedThinkLive = m.streamingThink
+	if a.turnActive && m.turnHasOutput {
+		a.turnHasOutput = true
+	}
 
 	if m.hasChat && m.chatW == a.viewport.Width() && !a.selectionHoldsPane("chat") {
 		a.setPaneContent("chat", m.chatOut)

@@ -62,20 +62,20 @@ Scope: `internal/tui/` (`model.go`, `renderer.go`, `git_panel.go`, `git_history.
 
 ## Local-Model UX Enhancements
 
-- [ ] **Prefill vs. generating phase + live elapsed timer** — `internal/tui/model.go:1977`
+- [x] **Prefill vs. generating phase + live elapsed timer** — `internal/tui/model.go:1977`
   - Local prompt prefill can take 30–180s before the first token. Right now the footer only displays `⠋ Working` until `UsageUpdatedEvent` arrives.
   - Idea: record turn start time (and whether the first text/thinking token has arrived) to show `⠋ Prefilling… 14s` → `⠋ Generating… 32s • 24t/s`, reducing "is it hung?" uncertainty.
   - Related: while `a.turnActive`, lead the footer key hint with `Ctrl+C stop`.
 
-- [ ] **Context pressure color coding** — `internal/tui/model.go:1993`
+- [x] **Context pressure color coding** — `internal/tui/model.go:1993`
   - Local models often run tight `num_ctx` windows (8k–32k). The footer renders `14.2k/32k (88%)` in plain muted text.
   - Idea: tint yellow at ≥70% and red at ≥85% (or near `auto_compact_percent`) for instant visibility before overflow or compaction.
 
-- [ ] **Scrolled-up / live output indicator on the main Chat viewport**
+- [x] **Scrolled-up / live output indicator on the main Chat viewport**
   - Thinking and Tools tiles already display `% ↑` when `!followThinking` / `!followTools`, while the main chat pane shows no indicator when `!a.followBottom` during streaming.
   - Idea: surface a compact badge (e.g. `↓ live` or `↓ 74%`) and/or `End` jump-to-bottom cue when scrolled above the fold.
 
-- [ ] **Priority-based truncation in Header / Footer** — `internal/tui/model.go:1919`, `internal/tui/model.go:1977`
+- [x] **Priority-based truncation in Header / Footer** — `internal/tui/model.go:1919`, `internal/tui/model.go:1977`
   - On 80–100 col terminals, `MaxWidth(a.width)` clips strictly from the right — hiding the **effort pill** / **model name** in the header and **toast / key hints** in the footer.
   - Idea: shed or shorten lower-priority segments first (e.g. shorten `git:branch`, drop `cache %` or idle hints before clipping `model`, `effort`, or `toastMsg`).
 
