@@ -18,43 +18,43 @@ Scope: `internal/tui/` (`model.go`, `renderer.go`, `git_panel.go`, `git_history.
 
 ## Concrete Bugs
 
-- [ ] **`PgUp` in Git History only moves up 1 commit** — `internal/tui/git_history.go:45`
+- [x] **`PgUp` in Git History only moves up 1 commit** — `internal/tui/git_history.go:45`
   - `for range max(1, delta)` evaluates to `1` when `delta < 0` (e.g., `pgup`), ignoring the page size.
   - Fix: iterate over `abs(delta)` (e.g., `steps := max(1, delta); if delta < 0 { steps = -delta }`).
 
-- [ ] **Byte-slicing truncation corrupts UTF-8 across 30+ call sites** — `internal/tui/model.go:2559`
+- [x] **Byte-slicing truncation corrupts UTF-8 across 30+ call sites** — `internal/tui/model.go:2559`
   - `truncatePlain` slices bytes (`s[:maxLen-1] + "…"`) instead of runes/display cells, which can split multi-byte UTF-8 characters (branch names, commit subjects, session previews, model IDs, mermaid labels) and misalign column widths.
   - Fix: delegate to or replace with `truncateDisplayWidth` (already in `internal/tui/mermaid.go:363`).
 
-- [ ] **Slash-suggestion popup can overflow its reserved height** — `internal/tui/model.go:1007`, `internal/tui/model.go:1354`
+- [x] **Slash-suggestion popup can overflow its reserved height** — `internal/tui/model.go:1007`, `internal/tui/model.go:1354`
   - `popupHeight()` assumes 1 row per suggestion, but `renderSuggestionsPopup()` does not truncate long descriptions to `a.width - 4`. On narrower terminals, wrapping inside `suggestBox` pushes the AltScreen layout vertically.
   - Fix: truncate each rendered suggestion row to the inner popup width (with `MaxHeight(1)` or `truncateDisplayWidth`).
 
-- [ ] **Missing `branch_add` / `branch_add_base` in non-key message forwarding** — `internal/tui/model.go:875`
+- [x] **Missing `branch_add` / `branch_add_base` in non-key message forwarding** — `internal/tui/model.go:875`
   - `Update()` forwards non-key messages (cursor blink, paste) to `a.gitInput.Update(msg)` only for `commit` and `wt_add`, omitting `branch_add` and `branch_add_base`.
   - Fix: share a helper or match all four text-input git modes (`commit`, `wt_add`, `branch_add`, `branch_add_base`).
 
-- [ ] **Worktrees tab has no scrolling** — `internal/tui/git_panel.go:1147`
+- [x] **Worktrees tab has no scrolling** — `internal/tui/git_panel.go:1147`
   - Changes (`gitFileScroll`) and Branches (`gitBranchScroll`) scroll with the cursor, while `renderGitWorktreesTab` simply does `if i >= maxRows { break }`, allowing `gitWTIdx` to move onto a hidden row.
   - Fix: add `gitWTScroll` (mirroring Changes/Branches).
 
-- [ ] **Git refresh resets History cursor and scroll** — `internal/tui/git_panel.go:134`
+- [x] **Git refresh resets History cursor and scroll** — `internal/tui/git_panel.go:134`
   - `handleGitLoaded` unconditionally resets `a.gitHistoryIdx = firstGitHistoryCommit(a.gitHistory)` and `a.gitHistoryScroll = 0` on every `r` refresh or git action.
   - Fix: preserve selection by commit SHA when still present; otherwise clamp cleanly.
 
-- [ ] **Settings panel is missing from `hitTestRightRail`** — `internal/tui/model.go:2904`
+- [x] **Settings panel is missing from `hitTestRightRail`** — `internal/tui/model.go:2904`
   - Mouse-wheel events over `/settings` fall through to `default` and scroll the chat viewport behind the panel.
   - Fix: return `"settings"` from `hitTestRightRail` and handle wheel scrolling over `settingsIdx` / `settingsScrollTop` in `handleMouseWheel`.
 
-- [ ] **Hardcoded dark `textarea` styles even on light themes** — `internal/tui/model.go:352`, `internal/tui/model.go:3322`
+- [x] **Hardcoded dark `textarea` styles even on light themes** — `internal/tui/model.go:352`, `internal/tui/model.go:3322`
   - Both `NewApp` and `applyTheme` call `textarea.DefaultDarkStyles()`, leaving dark-mode cursor/placeholder styling on `tokyo-light` (and `monochrome`).
   - Fix: pick light/dark base styles based on the active theme (or derive all composer styles directly from `theme`).
 
-- [ ] **Autocomplete drift for `/git history`** — `internal/tui/model.go:1205`
+- [x] **Autocomplete drift for `/git history`** — `internal/tui/model.go:1205`
   - `computeSuggestions()` lists `changes`, `sync`, `branches`, and `worktrees` under `/git `, but omits `history` even though both `handleSlashCommand` and `gitTabNames` include it.
   - Fix: add `history` to the `/git ` suggestion list.
 
-- [ ] **ANSI wrapping quirk on selected History row** — `internal/tui/git_history.go:135`
+- [x] **ANSI wrapping quirk on selected History row** — `internal/tui/git_history.go:135`
   - `a.theme.suggestSel.Render(row)` wraps an already-styled string, so inner ANSI resets drop the selection style after the first segment.
   - Fix: style each segment directly with `suggestSel` when selected (matching `renderGitChangesTab`).
 

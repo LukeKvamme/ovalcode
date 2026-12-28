@@ -127,12 +127,28 @@ func (a *App) handleGitLoaded(m gitStatusLoadedMsg) {
 		a.gitMsg = "✖ " + m.err.Error()
 		return
 	}
+	prevHistorySHA := ""
+	if a.gitHistoryIdx >= 0 && a.gitHistoryIdx < len(a.gitHistory) {
+		prevHistorySHA = a.gitHistory[a.gitHistoryIdx].SHA
+	}
 	a.gitStatus = m.status
 	a.gitBranches = m.branches
 	a.gitWorktrees = m.worktrees
 	a.gitHistory = m.history
-	a.gitHistoryIdx = firstGitHistoryCommit(a.gitHistory)
-	a.gitHistoryScroll = 0
+	preserved := false
+	if prevHistorySHA != "" {
+		for i, entry := range a.gitHistory {
+			if entry.SHA == prevHistorySHA {
+				a.gitHistoryIdx = i
+				preserved = true
+				break
+			}
+		}
+	}
+	if !preserved {
+		a.gitHistoryIdx = firstGitHistoryCommit(a.gitHistory)
+		a.gitHistoryScroll = 0
+	}
 	if m.historyErr != nil {
 		a.gitMsg = "✖ History: " + m.historyErr.Error()
 	}
@@ -175,7 +191,7 @@ func (a *App) updateGitPanelKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
 	// 1. Sub-mode: text input (commit message, new branch, or new worktree).
-	if a.gitMode == "commit" || a.gitMode == "wt_add" || a.gitMode == "branch_add" || a.gitMode == "branch_add_base" {
+	if isGitTextInputMode(a.gitMode) {
 		switch key {
 		case "esc":
 			a.gitMode = ""
@@ -1150,10 +1166,16 @@ func (a *App) renderGitWorktreesTab(innerW, availH int) string {
 		lines = append(lines, a.theme.metaMuted.Render("No worktrees detected."))
 	} else {
 		maxRows := max(2, (availH-5)/2)
-		for i, wt := range a.gitWorktrees {
-			if i >= maxRows {
-				break
-			}
+		if a.gitWTIdx < a.gitWTScroll {
+			a.gitWTScroll = a.gitWTIdx
+		}
+		if a.gitWTIdx >= a.gitWTScroll+maxRows {
+			a.gitWTScroll = a.gitWTIdx - maxRows + 1
+		}
+		a.gitWTScroll = clampInt(a.gitWTScroll, 0, max(0, len(a.gitWorktrees)-maxRows))
+		endIdx := min(len(a.gitWorktrees), a.gitWTScroll+maxRows)
+		for i := a.gitWTScroll; i < endIdx; i++ {
+			wt := a.gitWorktrees[i]
 			cursor := "  "
 			if i == a.gitWTIdx {
 				cursor = a.theme.suggestSel.Render("▸ ")

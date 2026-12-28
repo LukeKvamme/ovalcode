@@ -272,6 +272,7 @@ type App struct {
 	gitBranchIdx      int
 	gitBranchScroll   int
 	gitWTIdx          int
+	gitWTScroll       int
 	gitMsg            string
 	gitDiffOpen       bool
 	gitDiffTitle      string
@@ -349,14 +350,7 @@ func NewApp(eng EngineClient) *App {
 	}
 	th, loadedSpec := LoadTheme(globalDir, initThemeName)
 
-	taStyles := textarea.DefaultDarkStyles()
-	taStyles.Focused.CursorLine = lipgloss.NewStyle()
-	taStyles.Focused.EndOfBuffer = lipgloss.NewStyle()
-	taStyles.Focused.Prompt = th.composerPrompt
-	taStyles.Blurred.CursorLine = lipgloss.NewStyle()
-	taStyles.Blurred.EndOfBuffer = lipgloss.NewStyle()
-	taStyles.Blurred.Prompt = th.composerBlurPmt
-	ta.SetStyles(taStyles)
+	ta.SetStyles(composerStylesForTheme(th))
 	ta.Focus()
 
 	// SoftWrap is strictly disabled on all viewports because paneRenderer and Lip Gloss
@@ -888,7 +882,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	if a.gitOpen && (a.gitMode == "commit" || a.gitMode == "wt_add") {
+	if a.gitOpen && isGitTextInputMode(a.gitMode) {
 		var giCmd tea.Cmd
 		a.gitInput, giCmd = a.gitInput.Update(msg)
 		return a, giCmd
@@ -1203,6 +1197,7 @@ func (a *App) computeSuggestions() []suggestion {
 			{"sync", "fetch, pull --ff-only, push & recent commit log"},
 			{"branches", "list, create, switch, diff, merge & delete local branches"},
 			{"worktrees", "create, merge-check & manage ~/.oval/worktrees"},
+			{"history", "read-only commit graph, refs & worktree labels"},
 		}
 		var out []suggestion
 		for _, s := range subs {
@@ -1352,13 +1347,15 @@ func (a *App) computeSuggestions() []suggestion {
 }
 
 func (a *App) renderSuggestionsPopup() string {
+	w := max(10, a.width)
+	innerW := max(6, w-4)
 	var lines []string
 	total := len(a.suggestions)
 	hdr := "Options  (↑/↓ pick • Tab fill • Enter apply • Esc close)"
 	if total > maxSuggestionRows {
 		hdr = fmt.Sprintf("Options (%d matches — ↑/↓ scroll • Tab fill • Enter apply • Esc close)", total)
 	}
-	lines = append(lines, a.theme.metaMuted.Render(hdr))
+	lines = append(lines, a.theme.metaMuted.Render(truncateDisplayWidth(hdr, innerW)))
 
 	shown := min(total, maxSuggestionRows)
 	start := 0
@@ -1376,14 +1373,23 @@ func (a *App) renderSuggestionsPopup() string {
 			marker = a.theme.suggestActive.Render("● ")
 		}
 		cursor := "  "
-		lbl := a.theme.suggestItem.Render(fmt.Sprintf("%-15s", s.label))
+		rawLbl := fmt.Sprintf("%-15s", s.label)
+		maxLblW := max(1, innerW-4)
+		if lipgloss.Width(rawLbl) > maxLblW {
+			rawLbl = truncateDisplayWidth(rawLbl, maxLblW)
+		}
+		lbl := a.theme.suggestItem.Render(rawLbl)
 		if a.suggestPicked && i == a.suggestIdx {
 			cursor = a.theme.suggestSel.Render("▸ ")
-			lbl = a.theme.suggestSel.Render(fmt.Sprintf("%-15s", s.label))
+			lbl = a.theme.suggestSel.Render(rawLbl)
 		}
-		lines = append(lines, cursor+marker+lbl+" "+a.theme.metaMuted.Render(s.description))
+		descW := innerW - 4 - lipgloss.Width(rawLbl) - 1
+		if descW > 0 && s.description != "" {
+			lines = append(lines, cursor+marker+lbl+" "+a.theme.metaMuted.Render(truncateDisplayWidth(s.description, descW)))
+		} else {
+			lines = append(lines, cursor+marker+lbl)
+		}
 	}
-	w := max(10, a.width)
 	return a.theme.suggestBox.Width(w).Render(strings.Join(lines, "\n"))
 }
 
@@ -2557,10 +2563,25 @@ func formatK(n int) string {
 }
 
 func truncatePlain(s string, maxLen int) string {
-	if maxLen <= 3 || len(s) <= maxLen {
-		return s
+	return truncateDisplayWidth(s, maxLen)
+}
+
+func isGitTextInputMode(mode string) bool {
+	return mode == "commit" || mode == "wt_add" || mode == "branch_add" || mode == "branch_add_base"
+}
+
+func composerStylesForTheme(th theme) textarea.Styles {
+	taStyles := textarea.DefaultDarkStyles()
+	if th.isLight {
+		taStyles = textarea.DefaultLightStyles()
 	}
-	return s[:maxLen-1] + "…"
+	taStyles.Focused.CursorLine = lipgloss.NewStyle()
+	taStyles.Focused.EndOfBuffer = lipgloss.NewStyle()
+	taStyles.Focused.Prompt = th.composerPrompt
+	taStyles.Blurred.CursorLine = lipgloss.NewStyle()
+	taStyles.Blurred.EndOfBuffer = lipgloss.NewStyle()
+	taStyles.Blurred.Prompt = th.composerBlurPmt
+	return taStyles
 }
 
 func parseToggleArg(arg string, current bool) (bool, error) {
@@ -2917,6 +2938,9 @@ func (a *App) hitTestRightRail(x, y int) string {
 	if a.sessionPickerOpen {
 		return "sessions"
 	}
+	if a.settingsOpen {
+		return "settings"
+	}
 	if a.modelPickerOpen {
 		return "models"
 	}
@@ -2958,6 +2982,17 @@ func (a *App) handleMouseWheel(m tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 		if a.gitDiffOpen {
 			a.gitDiffVP, cmd = a.gitDiffVP.Update(m)
 			return a, cmd
+		}
+		return a, nil
+	case "settings":
+		total := settingsTotalRows()
+		if total > 0 {
+			switch pos.Button {
+			case tea.MouseWheelUp:
+				a.settingsIdx = max(0, a.settingsIdx-1)
+			case tea.MouseWheelDown:
+				a.settingsIdx = min(total-1, a.settingsIdx+1)
+			}
 		}
 		return a, nil
 	case "sessions":
@@ -3319,14 +3354,7 @@ func (a *App) applyTheme(name string) {
 	a.themeName = spec.Name
 	a.themeGen++
 
-	taStyles := textarea.DefaultDarkStyles()
-	taStyles.Focused.CursorLine = lipgloss.NewStyle()
-	taStyles.Focused.EndOfBuffer = lipgloss.NewStyle()
-	taStyles.Focused.Prompt = th.composerPrompt
-	taStyles.Blurred.CursorLine = lipgloss.NewStyle()
-	taStyles.Blurred.EndOfBuffer = lipgloss.NewStyle()
-	taStyles.Blurred.Prompt = th.composerBlurPmt
-	a.composer.SetStyles(taStyles)
+	a.composer.SetStyles(composerStylesForTheme(th))
 	a.spin.Style = th.spinnerStyle
 }
 

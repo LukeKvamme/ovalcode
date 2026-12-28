@@ -5,8 +5,9 @@ import "charm.land/lipgloss/v2"
 // theme holds all pre-compiled Lip Gloss styles and ANSI tokens derived from a ThemeSpec.
 // Zero hardcoded hex literals should live in view/renderer code; everything reads from theme.
 type theme struct {
-	name   string
-	border lipgloss.Border
+	name    string
+	isLight bool
+	border  lipgloss.Border
 
 	// Chrome / Header / Footer / Composer
 	headerBar       lipgloss.Style

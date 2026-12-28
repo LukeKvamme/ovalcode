@@ -495,8 +495,9 @@ func compileTheme(spec ThemeSpec) theme {
 	}
 
 	t := theme{
-		name:   spec.Name,
-		border: border,
+		name:    spec.Name,
+		isLight: isLightColor(tok("bg_bar"), tok("bg_surface")),
+		border:  border,
 
 		// Chrome
 		headerBar:       ov("header", applyColorFG(applyColorBG(lipgloss.NewStyle(), tok("bg_bar")), tok("fg_primary")).Padding(0, 1)),
@@ -645,4 +646,25 @@ func colorTokenToSGR(c string, isBG bool) string {
 		return fmt.Sprintf("38;5;%d", idx)
 	}
 	return ""
+}
+
+// isLightColor reports whether the theme's background color token has light luminance.
+// Falls back to false (dark) for empty/terminal-default or ANSI-index tokens.
+func isLightColor(candidates ...string) bool {
+	for _, c := range candidates {
+		c = strings.TrimSpace(c)
+		if !strings.HasPrefix(c, "#") || len(c) != 7 {
+			continue
+		}
+		r, err1 := strconv.ParseUint(c[1:3], 16, 8)
+		g, err2 := strconv.ParseUint(c[3:5], 16, 8)
+		b, err3 := strconv.ParseUint(c[5:7], 16, 8)
+		if err1 != nil || err2 != nil || err3 != nil {
+			continue
+		}
+		// ITU-R BT.709 perceived luminance on 0..255 scale.
+		lum := 0.2126*float64(r) + 0.7152*float64(g) + 0.0722*float64(b)
+		return lum > 128
+	}
+	return false
 }
