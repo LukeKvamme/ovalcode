@@ -178,6 +178,97 @@ func TestSelectionExtractAndHighlightPreservesANSILayout(t *testing.T) {
 	}
 }
 
+func TestSelectionCopyOmitsRenderedCodeFrameDecorations(t *testing.T) {
+	const code = "#!/usr/bin/env bash\nset -euo pipefail\n\necho \"Hello, ovalcode!\""
+	raw := renderMarkdown("```bash\n"+code+"\n```", 80, defaultTheme(), false)
+	lines := strings.Split(stripANSI(raw), "\n")
+	if len(lines) < 3 {
+		t.Fatalf("expected rendered code frame, got %q", stripANSI(raw))
+	}
+
+	// Select the entire visible frame. Only the code body should reach the clipboard.
+	sel := textSelection{
+		pane: "chat", active: true, dragged: true,
+		anchorLine: 0, anchorCol: 0,
+		focusLine: len(lines) - 1, focusCol: lipgloss.Width(lines[len(lines)-1]),
+	}
+	if got := extractSelectedText(raw, sel); got != code {
+		t.Fatalf("code frame copy mismatch:\ngot:  %q\nwant: %q", got, code)
+	}
+
+	// A partial selection starts at the first code cell, after the decorative gutter.
+	firstCodeLine := 1
+	sel = textSelection{
+		pane: "chat", active: true, dragged: true,
+		anchorLine: firstCodeLine, anchorCol: 2,
+		focusLine: firstCodeLine, focusCol: 2 + lipgloss.Width("#!/usr/bin/env") - 1,
+	}
+	if got, want := extractSelectedText(raw, sel), "#!/usr/bin/env"; got != want {
+		t.Fatalf("partial code copy mismatch: got %q, want %q", got, want)
+	}
+}
+
+func TestSelectionCopyPreservesLiteralCodeBars(t *testing.T) {
+	const code = "printf '%s\\n' '│ literal'\n│ literal border"
+	raw := renderMarkdown("```text\n"+code+"\n```", 80, defaultTheme(), false)
+	lines := strings.Split(stripANSI(raw), "\n")
+	firstCodeLine := 1
+	sel := textSelection{
+		pane: "chat", active: true, dragged: true,
+		anchorLine: firstCodeLine, anchorCol: 0,
+		focusLine: firstCodeLine, focusCol: lipgloss.Width(lines[firstCodeLine]),
+	}
+	if got, want := extractSelectedText(raw, sel), "printf '%s\\n' '│ literal'"; got != want {
+		t.Fatalf("literal code bar was altered: got %q, want %q", got, want)
+	}
+}
+
+func TestMouseDragCopiesCodeWithoutRenderedFrame(t *testing.T) {
+	const code = "#!/usr/bin/env bash\nset -euo pipefail\n\necho \"Hello, ovalcode!\""
+	eng := &stubEngine{events: make(chan core.Event, 4)}
+	app := NewApp(eng)
+	var copied string
+	app.clipboardFn = func(s string) error {
+		copied = s
+		return nil
+	}
+	app.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	app.entries = []viewEntry{{kind: entryAssistant, text: "```bash\n" + code + "\n```"}}
+	app.refreshViewport()
+	app.viewport.GotoTop()
+
+	rect, ok := app.selectablePaneRect("chat")
+	if !ok {
+		t.Fatal("expected chat pane rect")
+	}
+	lines := strings.Split(stripANSI(app.paneRaw["chat"]), "\n")
+	firstLine, lastLine := -1, -1
+	for i, line := range lines {
+		switch {
+		case strings.Contains(line, "#!/usr/bin/env bash"):
+			firstLine = i
+		case strings.Contains(line, `echo "Hello, ovalcode!"`):
+			lastLine = i
+		}
+	}
+	if firstLine < 0 || lastLine < firstLine {
+		t.Fatalf("could not locate rendered code lines: %v", lines)
+	}
+	if !strings.Contains(lines[firstLine], "│ ") {
+		t.Fatalf("test must exercise the rendered code gutter: %q", lines[firstLine])
+	}
+
+	startX := rect.x0 + 2 // first code cell, immediately after the visual gutter
+	endX := startX + lipgloss.Width(`echo "Hello, ovalcode!"`) - 1
+	app.Update(tea.MouseClickMsg{X: startX, Y: rect.y0 + firstLine, Button: tea.MouseLeft})
+	app.Update(tea.MouseMotionMsg{X: endX, Y: rect.y0 + lastLine, Button: tea.MouseLeft})
+	app.Update(tea.MouseReleaseMsg{X: endX, Y: rect.y0 + lastLine, Button: tea.MouseLeft})
+
+	if copied != code {
+		t.Fatalf("mouse copy included rendered decorations:\ngot:  %q\nwant: %q", copied, code)
+	}
+}
+
 func TestMouseDragHighlightToCopyClampsStrictlyInsideChatPane(t *testing.T) {
 	eng := &stubEngine{events: make(chan core.Event, 4)}
 	app := NewApp(eng)

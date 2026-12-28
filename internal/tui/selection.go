@@ -334,23 +334,113 @@ func extractSelectedText(rawContent string, sel textSelection) string {
 	sLine, sCol, eLine, eCol := sel.normalized()
 	sLine = clampInt(sLine, 0, len(lines)-1)
 	eLine = clampInt(eLine, 0, len(lines)-1)
+	codeLines := renderedCodeFrameLines(lines)
 
-	if sLine == eLine {
-		return extractLineRange(lines[sLine], sCol, eCol, false)
+	// Frame headers and footers are visual chrome, not code. If a drag includes them,
+	// copy the nearest code/prose boundary instead of copying the border characters.
+	first, last := sLine, eLine
+	for first <= last && codeLines[first] == frameDecoration {
+		first++
+	}
+	for last >= first && codeLines[last] == frameDecoration {
+		last--
+	}
+	if first > last {
+		return ""
+	}
+	if first != sLine {
+		sCol = 0
 	}
 
-	out := make([]string, 0, eLine-sLine+1)
-	for i := sLine; i <= eLine; i++ {
-		switch i {
-		case sLine:
-			out = append(out, extractLineRange(lines[i], sCol, 0, true))
-		case eLine:
-			out = append(out, extractLineRange(lines[i], 0, eCol, false))
+	out := make([]string, 0, last-first+1)
+	for i := first; i <= last; i++ {
+		line, gutterWidth := selectionCopyLine(lines[i], codeLines[i])
+		switch {
+		case i == first && i == last:
+			if last == eLine {
+				out = append(out, extractLineRange(line, sCol-gutterWidth, eCol-gutterWidth, false))
+			} else {
+				out = append(out, extractLineRange(line, sCol-gutterWidth, 0, true))
+			}
+		case i == first:
+			out = append(out, extractLineRange(line, sCol-gutterWidth, 0, true))
+		case i == last:
+			if last == eLine {
+				out = append(out, extractLineRange(line, 0, eCol-gutterWidth, false))
+			} else {
+				out = append(out, extractLineRange(line, 0, 0, true))
+			}
 		default:
-			out = append(out, strings.TrimRight(stripANSI(lines[i]), " \t"))
+			out = append(out, strings.TrimRight(stripANSI(line), " \t"))
 		}
 	}
 	return strings.TrimRight(strings.Join(out, "\n"), " \t")
+}
+
+type renderedCodeLineKind uint8
+
+const (
+	notCodeLine renderedCodeLineKind = iota
+	codeBody
+	frameDecoration
+)
+
+// renderedCodeFrameLines identifies lines in a renderStyledCodeFrame. Frame detection is
+// deliberately conservative: table cards have the same outer shape but use a "Row N" title.
+func renderedCodeFrameLines(lines []string) []renderedCodeLineKind {
+	out := make([]renderedCodeLineKind, len(lines))
+	plain := make([]string, len(lines))
+	for i, line := range lines {
+		plain[i] = strings.TrimRight(stripANSI(line), " \t")
+	}
+	for i := 0; i < len(lines); {
+		if !strings.HasPrefix(plain[i], "╭─ ") || strings.HasPrefix(plain[i], "╭─ Row ") {
+			i++
+			continue
+		}
+		end := i + 1
+		for end < len(lines) && !strings.HasPrefix(plain[end], "╰") {
+			end++
+		}
+		if end >= len(lines) || end == i+1 {
+			i++
+			continue
+		}
+		valid := true
+		for j := i + 1; j < end; j++ {
+			if plain[j] != "│" && !strings.HasPrefix(plain[j], "│ ") {
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			i++
+			continue
+		}
+		out[i] = frameDecoration
+		out[end] = frameDecoration
+		for j := i + 1; j < end; j++ {
+			out[j] = codeBody
+		}
+		i = end + 1
+	}
+	return out
+}
+
+// selectionCopyLine returns the text to copy and the number of display columns occupied
+// by a decorative gutter. Working on plain text here also handles ANSI-styled gutters.
+func selectionCopyLine(line string, kind renderedCodeLineKind) (string, int) {
+	if kind != codeBody {
+		return line, 0
+	}
+	plain := stripANSI(line)
+	if strings.HasPrefix(plain, "│ ") {
+		return plain[len("│ "):], 2
+	}
+	if plain == "│" {
+		return "", 1
+	}
+	return line, 0
 }
 
 func extractLineRange(styledLine string, startCol, endCol int, toEndOfLine bool) string {
