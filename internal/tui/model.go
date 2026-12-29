@@ -283,7 +283,10 @@ type App struct {
 	gitBranchJumpName string
 	gitBranchJumpWT   string
 
-	pendingApproval *core.ApprovalRequestedEvent
+	pendingApproval    *core.ApprovalRequestedEvent
+	approvalReviewOpen bool
+	approvalVP         viewport.Model
+	approvalDiffW      int
 
 	suggestions        []suggestion
 	suggestIdx         int
@@ -383,6 +386,10 @@ func NewApp(eng EngineClient) *App {
 	gdVP.SoftWrap = false
 	gdVP.MouseWheelEnabled = true
 
+	apVP := viewport.New()
+	apVP.SoftWrap = false
+	apVP.MouseWheelEnabled = true
+
 	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
 	sp.Style = th.spinnerStyle
 
@@ -396,6 +403,7 @@ func NewApp(eng EngineClient) *App {
 		toolsVP:          toolVP,
 		helpVP:           helpVP,
 		gitDiffVP:        gdVP,
+		approvalVP:       apVP,
 		modelFilter:      mf,
 		sessionFilter:    sf,
 		gitInput:         gi,
@@ -948,25 +956,30 @@ func (a *App) View() tea.View {
 		content = "Initializing oval..."
 	} else {
 		header := a.renderHeader()
-		body := a.viewport.View()
-		if railW := a.rightRailWidth(); railW >= 26 {
-			rail := a.renderRightRail(railW, a.viewport.Height())
-			body = lipgloss.JoinHorizontal(lipgloss.Top, body, rail)
-		}
-		composerStyle := a.theme.composerFocus
-		if a.focusedTile != "" || a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen || a.gitOpen || a.pendingApproval != nil {
-			composerStyle = a.theme.composerBox
-		}
-		composer := composerStyle.Width(a.width).Render(a.composer.View())
 		footer := a.renderFooter()
-		parts := []string{header, body}
-		if a.pendingApproval != nil {
-			parts = append(parts, a.renderApprovalBanner())
-		} else if len(a.suggestions) > 0 {
-			parts = append(parts, a.renderSuggestionsPopup())
+		if a.pendingApproval != nil && a.approvalReviewOpen {
+			reviewH := max(6, a.height-2)
+			content = lipgloss.JoinVertical(lipgloss.Left, header, a.renderApprovalReview(a.width, reviewH), footer)
+		} else {
+			body := a.viewport.View()
+			if railW := a.rightRailWidth(); railW >= 26 {
+				rail := a.renderRightRail(railW, a.viewport.Height())
+				body = lipgloss.JoinHorizontal(lipgloss.Top, body, rail)
+			}
+			composerStyle := a.theme.composerFocus
+			if a.focusedTile != "" || a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen || a.gitOpen || a.pendingApproval != nil {
+				composerStyle = a.theme.composerBox
+			}
+			composer := composerStyle.Width(a.width).Render(a.composer.View())
+			parts := []string{header, body}
+			if a.pendingApproval != nil {
+				parts = append(parts, a.renderApprovalBanner())
+			} else if len(a.suggestions) > 0 {
+				parts = append(parts, a.renderSuggestionsPopup())
+			}
+			parts = append(parts, composer, footer)
+			content = lipgloss.JoinVertical(lipgloss.Left, parts...)
 		}
-		parts = append(parts, composer, footer)
-		content = lipgloss.JoinVertical(lipgloss.Left, parts...)
 	}
 
 	v := tea.NewView(content)
@@ -1051,6 +1064,9 @@ func (a *App) layout() {
 	a.composer.SetHeight(composerInnerH)
 	a.lastComposerHeight = composerInnerH
 	a.lastPopupHeight = popupH
+	if a.pendingApproval != nil && a.approvalReviewOpen {
+		a.layoutApprovalReview()
+	}
 }
 
 func (a *App) desiredComposerInnerHeight() int {
@@ -1264,6 +1280,9 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 	case core.ApprovalRequestedEvent:
 		cp := e
 		a.pendingApproval = &cp
+		a.approvalReviewOpen = false
+		a.approvalDiffW = 0
+		a.approvalVP.SetContent("")
 		a.composer.Blur()
 		a.relayout()
 		if a.pipeline != nil {
@@ -1634,5 +1653,9 @@ func (a *App) applyTheme(name string) {
 		yOff := a.gitDiffVP.YOffset()
 		a.gitDiffVP.SetContent(colorizeUnifiedDiff(a.gitDiffRaw, a.gitDiffWidth, a.theme))
 		a.gitDiffVP.SetYOffset(yOff)
+	}
+	if a.pendingApproval != nil && a.approvalReviewOpen {
+		a.approvalDiffW = 0
+		a.layoutApprovalReview()
 	}
 }

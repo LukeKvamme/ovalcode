@@ -46,6 +46,11 @@ func (a *App) hitTestRightRail(x, y int) string {
 }
 
 func (a *App) handleMouseWheel(m tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
+	if a.pendingApproval != nil && a.approvalReviewOpen {
+		var cmd tea.Cmd
+		a.approvalVP, cmd = a.approvalVP.Update(m)
+		return a, cmd
+	}
 	pos := m.Mouse()
 	target := a.hitTestRightRail(pos.X, pos.Y)
 	var cmd tea.Cmd
