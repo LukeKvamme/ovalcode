@@ -529,16 +529,16 @@ func renderToolTileCardAtWidth(ent *entrySnap, innerW int, th theme, expandTools
 //  3. Thin Bubble Tea Update()/View(): receives renderDoneMsg, drops stale frames whose
 //     widths or themeGen no longer match, and calls vp.SetContent() with SoftWrap=false.
 type streamPipeline struct {
-	mu           sync.Mutex
-	nextEntryID  uint64
-	version      uint64
-	resetGen     uint64
-	dirty        paneMask
-	cfg          renderConfig
-	entries      []*streamEntry
-	toolIdxByID  map[string]int
-	triggerCh    chan struct{}
-	cooldown     time.Duration
+	mu            sync.Mutex
+	nextEntryID   uint64
+	version       uint64
+	resetGen      uint64
+	dirty         paneMask
+	cfg           renderConfig
+	entries       []*streamEntry
+	toolIdxByID   map[string]int
+	triggerCh     chan struct{}
+	cooldown      time.Duration
 	renderer      *paneRenderer
 	asyncRunning  bool
 	turnHasOutput bool

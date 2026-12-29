@@ -100,7 +100,7 @@ Scope: `internal/tui/` (`model.go`, `renderer.go`, `git_panel.go`, `git_history.
 
 ## Maintainability
 
-- [ ] **Split `internal/tui/model.go` (3,903 lines)**
+- [x] **Split `internal/tui/model.go` (3,903 lines)**
   - `model.go` currently mixes `App` state, `Update()`/`View()`, slash commands, suggestions, header/footer, help/stats, model picker, settings panel, session picker, and prompt editor launch.
   - Natural follow-up (separate refactor PR/commit from behavior fixes): extract `model_picker.go`, `settings_panel.go`, `session_picker.go`, `suggestions.go`, and `help_drawer.go` to match the existing pattern (`git_panel.go`, `git_history.go`, `approval.go`, `selection.go`, `clipboard.go`, `renderer.go`).
 
