@@ -320,7 +320,7 @@ func (a *App) renderRightRail(width, height int) string {
 		return a.renderHelpDrawer(width, height)
 	}
 	if a.showThinkingTile && a.showToolsTile {
-		topH := height / 2
+		topH := a.thinkingTileHeight(height)
 		botH := height - topH
 		return lipgloss.JoinVertical(
 			lipgloss.Left,

@@ -82,6 +82,7 @@ func (a *App) refreshHelpContent() {
 			row("Ctrl+R", "Fuzzy reverse search prompt history"),
 			row("Alt+[ / Alt+]", "Jump to previous / next user turn"),
 			row("Alt+T / Alt+R  (or click)", "Toggle latest tool / thinking block individually"),
+			row("Alt+, / Alt+.  •  Alt+- / Alt+=", "Resize right rail width • adjust Thinking/Tools split"),
 			row("Mouse Wheel", "Scroll Chat, Thinking, Tools, or Help pane under cursor"),
 			row("Click + Drag", "Highlight text within Chat, Thinking, Tools, or Help to auto-copy on release"),
 			row("F2  (or click tile)", "Cycle keyboard scroll focus (Chat ↔ Thinking ↔ Tools)"),

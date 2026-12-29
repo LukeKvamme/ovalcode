@@ -6,13 +6,27 @@ import (
 )
 
 func (a *App) hitTestRightRail(x, y int) string {
-	railW := a.rightRailWidth()
-	if railW <= 0 || x < a.viewport.Width() {
-		return ""
-	}
 	// Header occupies row 0; middle workspace spans rows [1 .. 1+viewport.Height()-1].
 	relY := y - 1
 	if relY < 0 || relY >= a.viewport.Height() {
+		return ""
+	}
+	if a.narrowDrawerActive() {
+		switch {
+		case a.gitOpen:
+			return "git"
+		case a.sessionPickerOpen:
+			return "sessions"
+		case a.settingsOpen:
+			return "settings"
+		case a.modelPickerOpen:
+			return "models"
+		case a.helpOpen:
+			return "help"
+		}
+	}
+	railW := a.rightRailWidth()
+	if railW <= 0 || x < a.viewport.Width() {
 		return ""
 	}
 	if a.gitOpen {
@@ -31,7 +45,7 @@ func (a *App) hitTestRightRail(x, y int) string {
 		return "help"
 	}
 	if a.showThinkingTile && a.showToolsTile {
-		if relY < a.viewport.Height()/2 {
+		if relY < a.thinkingTileHeight(a.viewport.Height()) {
 			return "thinking"
 		}
 		return "tools"

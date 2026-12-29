@@ -232,6 +232,8 @@ type App struct {
 	helpTab          int
 	showThinkingTile bool
 	showToolsTile    bool
+	railPct          int // right-rail width percentage (0 -> default 44, clamped 25..65)
+	thinkingSplitPct int // Thinking tile height share when both tiles visible (0 -> 50, clamped 25..75)
 	focusedTile      string // "", "thinking", "tools"
 	lastCtrlC        time.Time
 
@@ -901,6 +903,18 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.jumpUserTurn(1)
 			return a, nil
 
+		case "alt+,":
+			return a, a.adjustRailPct(-5)
+
+		case "alt+.":
+			return a, a.adjustRailPct(5)
+
+		case "alt+-":
+			return a, a.adjustThinkingSplitPct(-5)
+
+		case "alt+=":
+			return a, a.adjustThinkingSplitPct(5)
+
 		case "pgup":
 			a.viewport.PageUp()
 			a.followBottom = a.viewport.AtBottom()
@@ -1009,7 +1023,9 @@ func (a *App) View() tea.View {
 			content = lipgloss.JoinVertical(lipgloss.Left, header, a.renderApprovalReview(a.width, reviewH), footer)
 		} else {
 			body := a.viewport.View()
-			if railW := a.rightRailWidth(); railW >= 26 {
+			if a.narrowDrawerActive() {
+				body = a.renderRightRail(a.width, a.viewport.Height())
+			} else if railW := a.rightRailWidth(); railW >= 26 {
 				rail := a.renderRightRail(railW, a.viewport.Height())
 				body = lipgloss.JoinHorizontal(lipgloss.Top, body, rail)
 			}
@@ -1038,12 +1054,67 @@ func (a *App) View() tea.View {
 	return v
 }
 
+func (a *App) hasModalDrawer() bool {
+	return a.helpOpen || a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen || a.gitOpen
+}
+
+func (a *App) narrowDrawerActive() bool {
+	return a.width > 0 && a.width < 68 && a.hasModalDrawer()
+}
+
+func (a *App) effectiveRailPct() int {
+	if a.railPct <= 0 {
+		return 44
+	}
+	return clampInt(a.railPct, 25, 65)
+}
+
+func (a *App) effectiveThinkingSplitPct() int {
+	if a.thinkingSplitPct <= 0 {
+		return 50
+	}
+	return clampInt(a.thinkingSplitPct, 25, 75)
+}
+
+func (a *App) thinkingTileHeight(totalH int) int {
+	if totalH <= 2 {
+		return max(1, totalH/2)
+	}
+	h := totalH * a.effectiveThinkingSplitPct() / 100
+	return clampInt(h, 3, max(3, totalH-3))
+}
+
+func (a *App) adjustRailPct(delta int) tea.Cmd {
+	next := clampInt(a.effectiveRailPct()+delta, 25, 65)
+	if next == a.effectiveRailPct() {
+		return nil
+	}
+	a.railPct = next
+	a.relayout()
+	return a.showToast(fmt.Sprintf("Rail width: %d%%", next))
+}
+
+func (a *App) adjustThinkingSplitPct(delta int) tea.Cmd {
+	next := clampInt(a.effectiveThinkingSplitPct()+delta, 25, 75)
+	if next == a.effectiveThinkingSplitPct() {
+		return nil
+	}
+	a.thinkingSplitPct = next
+	a.relayout()
+	return a.showToast(fmt.Sprintf("Thinking split: %d%%", next))
+}
+
 func (a *App) rightRailWidth() int {
-	if (!a.helpOpen && !a.modelPickerOpen && !a.settingsOpen && !a.sessionPickerOpen && !a.gitOpen && !a.showThinkingTile && !a.showToolsTile) || a.width < 68 {
+	if (!a.hasModalDrawer() && !a.showThinkingTile && !a.showToolsTile) || a.width < 68 {
 		return 0
 	}
-	// Give the right rail generous width (~44%, up to 72 cols) so Thinking prose & tool logs read cleanly.
-	w := min(72, max(40, a.width*44/100))
+	// Default ~44% (adjustable via Alt+, / Alt+.), capped cleanly so both panes remain legible.
+	pct := a.effectiveRailPct()
+	maxRail := max(72, a.width*pct/100)
+	w := min(maxRail, max(32, a.width*pct/100))
+	if a.railPct <= 0 {
+		w = min(72, max(40, a.width*pct/100))
+	}
 	minMain := 36
 	if a.width < 84 {
 		minMain = 30
@@ -1075,12 +1146,16 @@ func (a *App) layout() {
 
 	railW := a.rightRailWidth()
 	mainW := max(20, a.width-railW)
+	panelW := railW
+	if a.narrowDrawerActive() {
+		panelW = a.width
+	}
 
 	a.viewport.SetWidth(mainW)
 	a.viewport.SetHeight(vpHeight)
 
-	if railW > 0 {
-		innerW := max(12, railW-4)
+	if panelW > 0 {
+		innerW := max(12, panelW-4)
 		a.helpVP.SetWidth(innerW)
 		a.helpVP.SetHeight(max(1, vpHeight-5))
 		a.gitDiffVP.SetWidth(innerW)
@@ -1098,7 +1173,7 @@ func (a *App) layout() {
 		a.sessionFilter.SetWidth(max(12, innerW-10))
 		a.gitInput.SetWidth(max(12, innerW-4))
 		if a.showThinkingTile && a.showToolsTile {
-			topH := vpHeight / 2
+			topH := a.thinkingTileHeight(vpHeight)
 			botH := vpHeight - topH
 			a.thinkingVP.SetWidth(innerW)
 			a.thinkingVP.SetHeight(max(1, topH-3))

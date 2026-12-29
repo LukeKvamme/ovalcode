@@ -53,10 +53,25 @@ func (a *App) selectablePaneRect(pane string) (paneRect, bool) {
 
 	switch pane {
 	case "chat":
+		if a.narrowDrawerActive() {
+			return paneRect{}, false
+		}
 		return paneRect{pane: "chat", x0: 0, y0: headerH, w: mainW, h: vpH}, mainW > 0 && vpH > 0
 
 	case "help":
-		if railW == 0 || !a.helpOpen || a.gitOpen || a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen {
+		if !a.helpOpen || a.gitOpen || a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen {
+			return paneRect{}, false
+		}
+		if a.narrowDrawerActive() {
+			return paneRect{
+				pane: "help",
+				x0:   2,
+				y0:   headerH + 4,
+				w:    a.helpVP.Width(),
+				h:    a.helpVP.Height(),
+			}, a.helpVP.Width() > 0 && a.helpVP.Height() > 0
+		}
+		if railW == 0 {
 			return paneRect{}, false
 		}
 		// helpBox: top border (1) + title (1) + tabs (1) + blank (1) = 4 rows above helpVP.
@@ -87,7 +102,7 @@ func (a *App) selectablePaneRect(pane string) (paneRect, bool) {
 		}
 		tileTopY := headerH
 		if a.showThinkingTile {
-			tileTopY += vpH / 2
+			tileTopY += a.thinkingTileHeight(vpH)
 		}
 		return paneRect{
 			pane: "tools",
