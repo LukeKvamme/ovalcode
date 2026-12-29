@@ -10,27 +10,67 @@ import (
 	"charm.land/lipgloss/v2/table"
 )
 
+// codeBlockAction describes a clickable header button inside one rendered fenced code block.
+type codeBlockAction struct {
+	kind   hitActionKind
+	x0, x1 int // inclusive display columns on the block header line
+}
+
+// codeBlockMeta captures lossless source and hit coordinates for one fenced code block.
+type codeBlockMeta struct {
+	key     string
+	lang    string
+	code    string
+	line    int // 0-indexed line relative to the rendered markdown output
+	actions []codeBlockAction
+}
+
+type mdRenderCtx struct {
+	entryID       uint64
+	nextCodeIdx   int
+	collapsedCode map[string]bool
+	codeBlocks    []codeBlockMeta
+}
+
 // renderMarkdown formats Markdown text (headings, lists, blockquotes, inline styles,
 // syntax-highlighted fenced code blocks, proportional word-wrapped Unicode tables with
 // narrow card fallback, and Mermaid diagrams) strictly fitted to <= width columns.
 // Raw source in viewEntry.text is never modified so /copy and JSONL stay lossless.
 func renderMarkdown(src string, width int, th theme, streaming bool) string {
+	out, _ := renderMarkdownWithMeta(src, width, th, streaming, 0, nil)
+	return out
+}
+
+func renderMarkdownWithMeta(src string, width int, th theme, streaming bool, entryID uint64, collapsedCode map[string]bool) (string, []codeBlockMeta) {
 	if width < 16 {
 		width = 16
 	}
 	normalized := strings.ReplaceAll(src, "\r\n", "\n")
 	if strings.TrimSpace(normalized) == "" {
-		return ""
+		return "", nil
 	}
 	lines := strings.Split(normalized, "\n")
-	blocks := renderMarkdownLines(lines, width, th, streaming, 0)
-	return strings.Join(blocks, "\n\n")
+	ctx := &mdRenderCtx{
+		entryID:       entryID,
+		collapsedCode: collapsedCode,
+	}
+	blocks := renderMarkdownLinesWithCtx(lines, width, th, streaming, 0, ctx, 0)
+	return strings.Join(blocks, "\n\n"), ctx.codeBlocks
 }
 
-func renderMarkdownLines(lines []string, width int, th theme, streaming bool, depth int) []string {
+func renderMarkdownLinesWithCtx(lines []string, width int, th theme, streaming bool, depth int, ctx *mdRenderCtx, lineBase int) []string {
 	var blocks []string
+	curLine := lineBase
 	n := len(lines)
 	i := 0
+
+	appendBlock := func(blk string) {
+		if len(blocks) > 0 {
+			curLine++ // blank separator line from "\n\n"
+		}
+		blocks = append(blocks, blk)
+		curLine += strings.Count(blk, "\n") + 1
+	}
 
 	for i < n {
 		line := lines[i]
@@ -59,7 +99,15 @@ func renderMarkdownLines(lines []string, width int, th theme, streaming bool, de
 			if fields := strings.Fields(info); len(fields) > 0 {
 				lang = strings.ToLower(fields[0])
 			}
-			blocks = append(blocks, renderCodeBlock(codeBody, lang, closed, streaming, width, th))
+			blockLine := curLine
+			if len(blocks) > 0 {
+				blockLine++ // "\n\n" separator precedes this block
+			}
+			blk, meta := renderCodeBlockWithMeta(codeBody, lang, closed, streaming, width, th, ctx, blockLine)
+			if meta != nil {
+				ctx.codeBlocks = append(ctx.codeBlocks, *meta)
+			}
+			appendBlock(blk)
 			if closed {
 				i = end + 1
 			} else {
@@ -70,7 +118,7 @@ func renderMarkdownLines(lines []string, width int, th theme, streaming bool, de
 
 		// 2. ATX Heading (# .. ######).
 		if lvl, text, ok := parseHeading(trimmed); ok {
-			blocks = append(blocks, renderHeading(lvl, text, width, th))
+			appendBlock(renderHeading(lvl, text, width, th))
 			i++
 			continue
 		}
@@ -78,7 +126,7 @@ func renderMarkdownLines(lines []string, width int, th theme, streaming bool, de
 		// 3. Horizontal rule (---, ***, ___).
 		if isHorizontalRule(trimmed) {
 			ruleW := min(width, max(16, width-2))
-			blocks = append(blocks, th.mdHR.Render(strings.Repeat("─", ruleW)))
+			appendBlock(th.mdHR.Render(strings.Repeat("─", ruleW)))
 			i++
 			continue
 		}
@@ -87,7 +135,7 @@ func renderMarkdownLines(lines []string, width int, th theme, streaming bool, de
 		if i+1 < n && isTableDelimiterRow(lines[i+1]) && strings.Contains(line, "|") {
 			tbl, nextIdx := parseMarkdownTable(lines, i)
 			if tbl != nil {
-				blocks = append(blocks, renderMarkdownTable(tbl, width, th))
+				appendBlock(renderMarkdownTable(tbl, width, th))
 				i = nextIdx
 				continue
 			}
@@ -109,7 +157,18 @@ func renderMarkdownLines(lines []string, width int, th theme, streaming bool, de
 				i++
 			}
 			innerW := max(12, width-2)
-			innerBlocks := renderMarkdownLines(qLines, innerW, th, streaming, depth+1)
+			qBase := curLine
+			if len(blocks) > 0 {
+				qBase++
+			}
+			qBlockStart := len(ctx.codeBlocks)
+			innerBlocks := renderMarkdownLinesWithCtx(qLines, innerW, th, streaming, depth+1, ctx, qBase)
+			for ci := qBlockStart; ci < len(ctx.codeBlocks); ci++ {
+				for ai := range ctx.codeBlocks[ci].actions {
+					ctx.codeBlocks[ci].actions[ai].x0 += 2
+					ctx.codeBlocks[ci].actions[ai].x1 += 2
+				}
+			}
 			bar := th.mdQuoteBar.Render("┃ ")
 			var outLines []string
 			for bIdx, blk := range innerBlocks {
@@ -120,7 +179,7 @@ func renderMarkdownLines(lines []string, width int, th theme, streaming bool, de
 					outLines = append(outLines, bar+rl)
 				}
 			}
-			blocks = append(blocks, strings.Join(outLines, "\n"))
+			appendBlock(strings.Join(outLines, "\n"))
 			continue
 		}
 
@@ -156,7 +215,7 @@ func renderMarkdownLines(lines []string, width int, th theme, streaming bool, de
 				}
 				break
 			}
-			blocks = append(blocks, strings.Join(listLines, "\n"))
+			appendBlock(strings.Join(listLines, "\n"))
 			continue
 		}
 
@@ -189,7 +248,7 @@ func renderMarkdownLines(lines []string, width int, th theme, streaming bool, de
 			paraLines = append(paraLines, cur)
 			i++
 		}
-		blocks = append(blocks, renderParagraph(paraLines, width, th))
+		appendBlock(renderParagraph(paraLines, width, th))
 	}
 
 	return blocks
@@ -374,20 +433,126 @@ func renderParagraph(lines []string, width int, th theme) string {
 // renderCodeBlock renders fenced code blocks and routes closed ```mermaid blocks
 // to the pure-Go Mermaid architecture diagram renderer.
 func renderCodeBlock(code, lang string, closed, streaming bool, width int, th theme) string {
+	out, _ := renderCodeBlockWithMeta(code, lang, closed, streaming, width, th, nil, 0)
+	return out
+}
+
+func renderCodeBlockWithMeta(code, lang string, closed, streaming bool, width int, th theme, ctx *mdRenderCtx, blockLine int) (string, *codeBlockMeta) {
 	if lang == "mermaid" {
 		if !closed && streaming {
-			return renderStyledCodeFrame(code, "mermaid (streaming…)", "mermaid", width, th)
+			return renderStyledCodeFrame(code, "mermaid (streaming…)", "mermaid", width, th), nil
 		}
 		if rendered, ok := renderMermaidDiagram(code, width, th); ok {
-			return rendered
+			return rendered, nil
 		}
-		return renderStyledCodeFrame(code, "mermaid (raw source — /copy code)", "mermaid", width, th)
+		label := "mermaid (raw source — /copy code)"
+		if ctx != nil && ctx.entryID != 0 {
+			key := codeBlockKey(ctx.entryID, ctx.nextCodeIdx)
+			ctx.nextCodeIdx++
+			collapsed := ctx.collapsedCode != nil && ctx.collapsedCode[key]
+			out, actions := renderActionCodeFrame(code, "mermaid", "mermaid", width, th, collapsed)
+			return out, &codeBlockMeta{key: key, lang: "mermaid", code: code, line: blockLine, actions: actions}
+		}
+		return renderStyledCodeFrame(code, label, "mermaid", width, th), nil
 	}
 	label := lang
 	if label == "" {
 		label = "code"
 	}
-	return renderStyledCodeFrame(code, label, lang, width, th)
+	if ctx != nil && ctx.entryID != 0 {
+		key := codeBlockKey(ctx.entryID, ctx.nextCodeIdx)
+		ctx.nextCodeIdx++
+		collapsed := ctx.collapsedCode != nil && ctx.collapsedCode[key]
+		out, actions := renderActionCodeFrame(code, label, lang, width, th, collapsed)
+		return out, &codeBlockMeta{key: key, lang: lang, code: code, line: blockLine, actions: actions}
+	}
+	return renderStyledCodeFrame(code, label, lang, width, th), nil
+}
+
+func renderActionCodeFrame(code, headerLabel, highlightLang string, width int, th theme, collapsed bool) (string, []codeBlockAction) {
+	innerW := max(12, width-3) // "│ " (2 cols) + safety margin
+	lineCount := 0
+	if code != "" {
+		lineCount = strings.Count(strings.TrimRight(code, "\n"), "\n") + 1
+	}
+	displayLabel := headerLabel
+	if collapsed {
+		unit := "lines"
+		if lineCount == 1 {
+			unit = "line"
+		}
+		displayLabel = fmt.Sprintf("%s (%d %s)", headerLabel, lineCount, unit)
+	}
+
+	copyLbl := "[copy]"
+	langLbl := "[+lang]"
+	toggleLbl := "[▾]"
+	if collapsed {
+		toggleLbl = "[▸]"
+	}
+
+	showLangBtn := width >= 36
+	btnStrip := copyLbl + " " + toggleLbl
+	if showLangBtn {
+		btnStrip = copyLbl + " " + langLbl + " " + toggleLbl
+	}
+
+	prefix := "╭─ "
+	prefixW := lipgloss.Width(prefix)
+	btnStripW := lipgloss.Width(btnStrip)
+	// Ensure header label truncates cleanly if terminal is narrow so buttons stay aligned.
+	maxLabelW := max(4, width-prefixW-btnStripW-3)
+	if lipgloss.Width(displayLabel) > maxLabelW {
+		displayLabel = truncateDisplayWidth(displayLabel, maxLabelW)
+	}
+	labelW := lipgloss.Width(displayLabel)
+	fillLen := max(1, width-prefixW-labelW-2-btnStripW)
+
+	header := th.mdCodeBorder.Render(prefix) +
+		th.mdCodeHeader.Render(displayLabel) +
+		th.mdCodeBorder.Render(" "+strings.Repeat("─", fillLen)+" ")
+
+	col := prefixW + labelW + 1 + fillLen + 1
+	var actions []codeBlockAction
+	copyEnd := col + lipgloss.Width(copyLbl) - 1
+	header += th.metaMuted.Render(copyLbl)
+	actions = append(actions, codeBlockAction{kind: hitCopyCode, x0: col, x1: copyEnd})
+	col = copyEnd + 1
+
+	if showLangBtn {
+		header += th.mdCodeBorder.Render(" ")
+		col++
+		langEnd := col + lipgloss.Width(langLbl) - 1
+		header += th.metaMuted.Render(langLbl)
+		actions = append(actions, codeBlockAction{kind: hitCopyCodeLang, x0: col, x1: langEnd})
+		col = langEnd + 1
+	}
+	header += th.mdCodeBorder.Render(" ")
+	col++
+	toggleEnd := col + lipgloss.Width(toggleLbl) - 1
+	header += th.metaMuted.Render(toggleLbl)
+	actions = append(actions, codeBlockAction{kind: hitToggleCode, x0: col, x1: toggleEnd})
+
+	if collapsed {
+		return header, actions
+	}
+
+	hlLines := highlightCode(code, highlightLang, th)
+	footer := th.mdCodeBorder.Render("╰" + strings.Repeat("─", max(4, width-1)))
+	gutter := th.mdCodeBorder.Render("│ ")
+	out := make([]string, 0, len(hlLines)+2)
+	out = append(out, header)
+	for _, hl := range hlLines {
+		if lipgloss.Width(hl) <= innerW {
+			out = append(out, gutter+hl)
+			continue
+		}
+		for _, wl := range wrapStyledLine(hl, innerW) {
+			out = append(out, gutter+wl)
+		}
+	}
+	out = append(out, footer)
+	return strings.Join(out, "\n"), actions
 }
 
 func renderStyledCodeFrame(code, headerLabel, highlightLang string, width int, th theme) string {

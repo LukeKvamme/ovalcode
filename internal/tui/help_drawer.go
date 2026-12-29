@@ -77,7 +77,8 @@ func (a *App) refreshHelpContent() {
 		body = strings.Join([]string{
 			row("Enter", "Send message or run /command"),
 			row("Shift+Enter  (or Ctrl+J)", "Insert newline"),
-			row("Ctrl+O", "Expand / collapse inline tool & thinking logs"),
+			row("Ctrl+O", "Expand / collapse all inline tool & thinking logs"),
+			row("Alt+T / Alt+R  (or click)", "Toggle latest tool / thinking block individually"),
 			row("Mouse Wheel", "Scroll Chat, Thinking, Tools, or Help pane under cursor"),
 			row("Click + Drag", "Highlight text within Chat, Thinking, Tools, or Help to auto-copy on release"),
 			row("F2  (or click tile)", "Cycle keyboard scroll focus (Chat ↔ Thinking ↔ Tools)"),

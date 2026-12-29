@@ -304,6 +304,9 @@ func (a *App) handleSelectionRelease(m tea.MouseReleaseMsg) tea.Cmd {
 	a.refreshSelectionPane(sel.pane)
 
 	if !sel.dragged {
+		if region, ok := hitAt(a.hitsForPane(sel.pane), sel.anchorLine, sel.anchorCol); ok {
+			return a.handleHitAction(region)
+		}
 		return nil
 	}
 	selected := extractSelectedText(raw, sel)

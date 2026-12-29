@@ -221,6 +221,10 @@ type App struct {
 	compactCancel    context.CancelFunc
 	compactActive    bool
 	expandTools      bool
+	expandOverrides  map[uint64]bool
+	collapsedCode    map[string]bool
+	chatHits         []hitRegion
+	toolsHits        []hitRegion
 	followBottom     bool
 	followThinking   bool
 	followTools      bool
@@ -851,7 +855,16 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case "ctrl+o":
 			a.expandTools = !a.expandTools
+			clear(a.expandOverrides)
 			a.refreshViewport()
+			return a, nil
+
+		case "alt+t":
+			a.toggleLatestEntryOfKind(entryTool)
+			return a, nil
+
+		case "alt+r":
+			a.toggleLatestEntryOfKind(entryThinking)
 			return a, nil
 
 		case "pgup":
@@ -1327,6 +1340,8 @@ func (a *App) currentRenderConfig() renderConfig {
 		showThinkingTile:   a.showThinkingTile && tilesVisible,
 		showToolsTile:      a.showToolsTile && tilesVisible,
 		expandTools:        a.expandTools,
+		expandOverrides:    cloneBoolMapUint64(a.expandOverrides),
+		collapsedCode:      cloneBoolMapString(a.collapsedCode),
 		turnActive:         a.turnActive,
 		thinkingLevel:      a.thinkingLevel,
 		theme:              a.theme,
@@ -1356,6 +1371,10 @@ func (a *App) clearLocalEntries() {
 		a.pipeline.clearEntries()
 	}
 	a.entries = nil
+	clear(a.expandOverrides)
+	clear(a.collapsedCode)
+	a.chatHits = nil
+	a.toolsHits = nil
 }
 
 func (a *App) currentEntriesSnapshot() []viewEntry {
@@ -1393,6 +1412,7 @@ func (a *App) applyRenderFrame(m renderDoneMsg) {
 
 	if m.hasChat && m.chatW == a.viewport.Width() && !a.selectionHoldsPane("chat") {
 		a.setPaneContent("chat", m.chatOut)
+		a.chatHits = m.chatHits
 		if a.followBottom {
 			a.viewport.GotoBottom()
 		}
@@ -1405,6 +1425,7 @@ func (a *App) applyRenderFrame(m renderDoneMsg) {
 	}
 	if m.hasTools && a.showToolsTile && tilesVisible && m.toolsW == a.toolsVP.Width() && !a.selectionHoldsPane("tools") {
 		a.setPaneContent("tools", m.toolsOut)
+		a.toolsHits = m.toolsHits
 		if a.followTools {
 			a.toolsVP.GotoBottom()
 		}
