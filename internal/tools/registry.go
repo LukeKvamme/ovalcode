@@ -170,10 +170,39 @@ func (r *Registry) DefinitionsFor(sandboxReady bool) []llm.ToolDefinition {
 		defs = append(defs, llm.ToolDefinition{
 			Name:        t.Name(),
 			Description: t.Description(),
-			Parameters:  t.Parameters(),
+			Parameters:  withOptionalSummaryParam(t.Parameters()),
 		})
 	}
 	return defs
+}
+
+// withOptionalSummaryParam injects an optional `summary` field into object tool schemas
+// so models can provide a brief human-readable label in the same forward pass without
+// requiring extra LLM calls or changing tool execution behavior.
+func withOptionalSummaryParam(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		return raw
+	}
+	props, ok := schema["properties"].(map[string]any)
+	if !ok {
+		return raw
+	}
+	if _, exists := props["summary"]; exists {
+		return raw
+	}
+	props["summary"] = map[string]any{
+		"type":        "string",
+		"description": "Optional brief 3-8 word label describing what this call does for UI display.",
+	}
+	out, err := json.Marshal(schema)
+	if err != nil {
+		return raw
+	}
+	return out
 }
 
 // Execute invokes a registered tool by name, returning structured IsError results for unknown
