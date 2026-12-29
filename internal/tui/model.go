@@ -116,10 +116,11 @@ const (
 	entryThinking   entryKind = "thinking"
 	entryAssistant  entryKind = "assistant"
 	entryTool       entryKind = "tool"
-	entryInfo       entryKind = "info"
-	entryWarning    entryKind = "warning"
-	entryError      entryKind = "error"
-	entryCompaction entryKind = "compaction"
+	entryInfo        entryKind = "info"
+	entryWarning     entryKind = "warning"
+	entryError       entryKind = "error"
+	entryCompaction  entryKind = "compaction"
+	entryTurnSummary entryKind = "turn_summary"
 )
 
 type viewEntry struct {
@@ -133,6 +134,7 @@ type viewEntry struct {
 	running   bool
 	isError   bool
 	exitCode  int
+	startedAt time.Time
 	duration  time.Duration
 	truncated bool
 
@@ -206,7 +208,16 @@ type App struct {
 	turnActive       bool
 	turnStartedAt    time.Time
 	turnHasOutput    bool
+	turnToolCount    int
+	turnSnapInput    int
+	turnSnapOutput   int
+	turnSnapCacheRd  int
+	turnSnapCostUSD  float64
+	turnSnapModel    string
+	turnSnapEffort   string
+	turnAnyEst       bool
 	nowFn            func() time.Time // optional test hook for deterministic elapsed timer
+	toolTickActive   bool
 	compactCancel    context.CancelFunc
 	compactActive    bool
 	expandTools      bool
@@ -284,16 +295,18 @@ type App struct {
 	entries       []viewEntry
 	inputHistory  []string
 	historyCursor int
+	historyNav    composerHistoryState
 
-	pipeline           *streamPipeline
-	pipelineEvents     <-chan core.Event
-	pipelineSend       func(tea.Msg)
-	stopPipeline       func()
-	lastRenderVersion  uint64
-	lastRenderResetGen uint64
-	renderedToolCount  int
-	renderedToolRun    bool
-	renderedThinkLive  bool
+	pipeline            *streamPipeline
+	pipelineEvents      <-chan core.Event
+	pipelineSend        func(tea.Msg)
+	stopPipeline        func()
+	lastRenderVersion   uint64
+	lastRenderResetGen  uint64
+	renderedToolCount   int
+	renderedToolRun     bool
+	renderedToolElapsed time.Duration
+	renderedThinkLive   bool
 
 	paneRaw     map[string]string
 	sel         textSelection
@@ -461,6 +474,23 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.spin, cmd = a.spin.Update(m)
 		return a, cmd
 
+	case toolTickMsg:
+		if !a.renderedToolRun && !a.hasRunningTool() {
+			a.toolTickActive = false
+			return a, nil
+		}
+		if a.pipeline != nil {
+			if a.pipeline.isAsync() {
+				a.pipeline.markRunningToolDirty()
+			} else {
+				a.pipeline.syncFromLegacyEntries(a.entries)
+				if frame, ok := a.pipeline.renderSync(a.runningToolDirtyMask()); ok {
+					a.applyRenderFrame(frame)
+				}
+			}
+		}
+		return a, toolTickCmd()
+
 	case renderDoneMsg:
 		a.applyRenderFrame(m)
 		return a, nil
@@ -470,15 +500,23 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a.handleCoreEvent(m.ev, m.preIngested)
+		var tickCmd tea.Cmd
+		if _, isToolStart := m.ev.(core.ToolCallStartedEvent); isToolStart && !a.toolTickActive {
+			a.toolTickActive = true
+			tickCmd = toolTickCmd()
+		}
 		if m.preIngested {
 			// Entry mutations & background render triggers were already handled by
 			// streamPipeline.ingestLoop. Refresh Help/Stats only on relevant control events.
 			if shouldRefreshHelpForEvent(m.ev) {
 				a.refreshHelpContent()
 			}
-			return a, nil
+			return a, tickCmd
 		}
 		a.refreshViewportForEvent(m.ev)
+		if tickCmd != nil {
+			return a, tea.Batch(waitForCoreEvent(a.eng.Events()), tickCmd)
+		}
 		return a, waitForCoreEvent(a.eng.Events())
 
 	case slashResultMsg:
@@ -728,8 +766,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					chosen := strings.TrimSpace(a.suggestions[a.suggestIdx].insertText)
 					a.composer.Reset()
 					a.syncComposerHeight()
-					a.inputHistory = append(a.inputHistory, chosen)
-					a.historyCursor = len(a.inputHistory)
+					a.recordHistorySubmit(chosen)
 					a.suggestPicked = false
 					a.suggestDismissed = false
 					a.syncSuggestions()
@@ -791,6 +828,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if strings.TrimSpace(a.composer.Value()) != "" {
 				a.composer.Reset()
+				a.resetHistoryNav()
 				a.syncComposerHeight()
 				return a, nil
 			}
@@ -845,8 +883,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.suggestPicked = false
 			a.suggestDismissed = false
 			a.syncSuggestions()
-			a.inputHistory = append(a.inputHistory, text)
-			a.historyCursor = len(a.inputHistory)
+			a.recordHistorySubmit(text)
 
 			if strings.HasPrefix(text, "/") {
 				cmd := a.handleSlashCommand(text)
@@ -863,24 +900,12 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 
 		case "up":
-			if a.composer.Line() == 0 && len(a.inputHistory) > 0 && a.historyCursor > 0 {
-				a.historyCursor--
-				a.composer.SetValue(a.inputHistory[a.historyCursor])
-				a.composer.MoveToEnd()
-				a.syncComposerHeight()
+			if a.navigateHistoryUp() {
 				return a, nil
 			}
 
 		case "down":
-			if a.composer.Line() == a.composer.LineCount()-1 && len(a.inputHistory) > 0 && a.historyCursor < len(a.inputHistory) {
-				a.historyCursor++
-				if a.historyCursor == len(a.inputHistory) {
-					a.composer.Reset()
-				} else {
-					a.composer.SetValue(a.inputHistory[a.historyCursor])
-					a.composer.MoveToEnd()
-				}
-				a.syncComposerHeight()
+			if a.navigateHistoryDown() {
 				return a, nil
 			}
 		}
@@ -1109,7 +1134,23 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 		a.turnActive = true
 		a.turnStartedAt = a.now()
 		a.turnHasOutput = false
+		a.turnToolCount = 0
+		a.turnSnapInput = a.totalInput
+		a.turnSnapOutput = a.totalOutput
+		a.turnSnapCacheRd = a.totalCacheRead
+		a.turnSnapCostUSD = a.totalCostUSD
+		a.turnSnapModel = a.modelName
+		if a.turnSnapModel == "" {
+			a.turnSnapModel = a.modelProfile
+		}
+		a.turnSnapEffort = a.thinkingLevel
+		a.turnAnyEst = false
 		a.refreshConfirm = false
+
+	case core.ToolCallStartedEvent:
+		if a.turnActive {
+			a.turnToolCount++
+		}
 
 	case core.ThinkingDeltaEvent:
 		if !preIngested && a.turnActive && e.Text != "" {
@@ -1143,6 +1184,9 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 			a.lastPromptTPS = e.PromptTPS
 		}
 		a.usageEst = e.Estimated
+		if a.turnActive && e.Estimated {
+			a.turnAnyEst = true
+		}
 
 	case core.ModelSwitchedEvent:
 		a.modelProfile = e.ProfileName
@@ -1163,6 +1207,8 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 		a.turnActive = false
 		a.turnStartedAt = time.Time{}
 		a.turnHasOutput = false
+		a.turnToolCount = 0
+		a.turnAnyEst = false
 		a.totalInput = e.Totals.InputTokens
 		a.totalOutput = e.Totals.OutputTokens
 		a.totalCacheRead = e.Totals.CacheReadTokens
@@ -1187,6 +1233,8 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 		a.turnActive = false
 		a.turnStartedAt = time.Time{}
 		a.turnHasOutput = false
+		a.turnToolCount = 0
+		a.turnAnyEst = false
 		a.workspace = e.Workspace
 		a.branch = e.Branch
 		a.upstream = e.Upstream
@@ -1223,10 +1271,17 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 		}
 
 	case core.TurnFinishedEvent:
+		summary := a.buildTurnSummaryText()
 		a.turnActive = false
 		a.turnStartedAt = time.Time{}
 		a.turnHasOutput = false
+		a.turnToolCount = 0
+		a.turnAnyEst = false
 		a.refreshConfirm = false
+		if summary != "" {
+			// Append after ingesting TurnFinishedEvent below so the summary lands at the bottom of the turn.
+			defer a.appendLocalEntry(viewEntry{kind: entryTurnSummary, text: summary})
+		}
 	}
 
 	// Apply entry mutations into the lossless pipeline when not already pre-ingested by
@@ -1311,6 +1366,7 @@ func (a *App) applyRenderFrame(m renderDoneMsg) {
 	a.lastRenderVersion = m.version
 	a.renderedToolCount = m.toolCount
 	a.renderedToolRun = m.toolRunning
+	a.renderedToolElapsed = m.toolElapsed
 	a.renderedThinkLive = m.streamingThink
 	if a.turnActive && m.turnHasOutput {
 		a.turnHasOutput = true
@@ -1475,6 +1531,89 @@ func onOff(b bool) string {
 		return "on"
 	}
 	return "off"
+}
+
+type toolTickMsg struct{}
+
+func toolTickCmd() tea.Cmd {
+	return tea.Tick(time.Second, func(time.Time) tea.Msg {
+		return toolTickMsg{}
+	})
+}
+
+func (a *App) hasRunningTool() bool {
+	if a.pipeline != nil && a.pipeline.isAsync() {
+		return a.renderedToolRun
+	}
+	for _, ent := range a.entries {
+		if ent.kind == entryTool && ent.running {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) runningToolDirtyMask() paneMask {
+	cfg := a.currentRenderConfig()
+	if cfg.showToolsTile && cfg.railOpen {
+		return paneTools
+	}
+	return paneChat
+}
+
+func (a *App) buildTurnSummaryText() string {
+	if !a.turnActive {
+		return ""
+	}
+	dIn := max(0, a.totalInput-a.turnSnapInput)
+	dOut := max(0, a.totalOutput-a.turnSnapOutput)
+	dCR := max(0, a.totalCacheRead-a.turnSnapCacheRd)
+	dCost := a.totalCostUSD - a.turnSnapCostUSD
+	if dCost < 0 {
+		dCost = 0
+	}
+	var dur time.Duration
+	if !a.turnStartedAt.IsZero() {
+		dur = max(0, a.now().Sub(a.turnStartedAt))
+	}
+	if dIn == 0 && dOut == 0 && a.turnToolCount == 0 && dur == 0 {
+		return ""
+	}
+
+	var parts []string
+	if dur > 0 {
+		parts = append(parts, formatElapsed(dur))
+	}
+	if a.turnSnapModel != "" {
+		parts = append(parts, truncateDisplayWidth(a.turnSnapModel, 28))
+	}
+	if a.turnSnapEffort != "" {
+		parts = append(parts, "effort:"+a.turnSnapEffort)
+	}
+	if a.turnToolCount == 1 {
+		parts = append(parts, "1 tool")
+	} else if a.turnToolCount > 1 {
+		parts = append(parts, fmt.Sprintf("%d tools", a.turnToolCount))
+	}
+	if dIn > 0 || dOut > 0 {
+		prefix := ""
+		if a.turnAnyEst {
+			prefix = "~"
+		}
+		tok := fmt.Sprintf("↑%s%s ↓%s", prefix, formatK(dIn), formatK(dOut))
+		if dCR > 0 && dIn > 0 {
+			tok += fmt.Sprintf(" R%d%%", (dCR*100)/dIn)
+		}
+		parts = append(parts, tok)
+	}
+	if dCost > 0 {
+		prefix := ""
+		if a.turnAnyEst {
+			prefix = "~"
+		}
+		parts = append(parts, prefix+formatCostUSD(dCost))
+	}
+	return "── " + strings.Join(parts, " · ")
 }
 
 // applyTheme reloads and hot-swaps the active theme across all TUI components immediately.

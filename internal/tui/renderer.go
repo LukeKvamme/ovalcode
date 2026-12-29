@@ -49,6 +49,7 @@ type renderDoneMsg struct {
 	// Synced lightweight metadata for tile headers so View() never touches raw text buffers.
 	toolCount      int
 	toolRunning    bool
+	toolElapsed    time.Duration
 	streamingThink bool
 	turnHasOutput  bool
 }
@@ -68,6 +69,7 @@ type streamEntry struct {
 	running   bool
 	isError   bool
 	exitCode  int
+	startedAt time.Time
 	duration  time.Duration
 	truncated bool
 }
@@ -93,6 +95,7 @@ type entrySnap struct {
 	running   bool
 	isError   bool
 	exitCode  int
+	startedAt time.Time
 	duration  time.Duration
 	truncated bool
 }
@@ -121,6 +124,7 @@ type renderSnapshot struct {
 	resetGen      uint64
 	dirty         paneMask
 	turnHasOutput bool
+	now           time.Time
 	cfg           renderConfig
 	entries       []entrySnap
 }
@@ -211,13 +215,23 @@ func (r *paneRenderer) render(snap renderSnapshot) renderDoneMsg {
 		r.lastTlW = cfg.toolsW
 	}
 
+	snapNow := snap.now
+	if snapNow.IsZero() {
+		snapNow = time.Now()
+	}
 	toolCount := 0
 	toolRunning := false
+	var toolElapsed time.Duration
 	for i := range snap.entries {
 		if snap.entries[i].kind == entryTool {
 			toolCount++
 			if snap.entries[i].running {
 				toolRunning = true
+				if !snap.entries[i].startedAt.IsZero() {
+					if d := snapNow.Sub(snap.entries[i].startedAt); d > toolElapsed {
+						toolElapsed = d
+					}
+				}
 			}
 		}
 	}
@@ -228,6 +242,7 @@ func (r *paneRenderer) render(snap renderSnapshot) renderDoneMsg {
 		themeGen:       cfg.themeGen,
 		toolCount:      toolCount,
 		toolRunning:    toolRunning,
+		toolElapsed:    toolElapsed,
 		streamingThink: cfg.turnActive && len(snap.entries) > 0 && snap.entries[len(snap.entries)-1].kind == entryThinking,
 		turnHasOutput:  snap.turnHasOutput,
 	}
@@ -238,7 +253,7 @@ func (r *paneRenderer) render(snap renderSnapshot) renderDoneMsg {
 	if snap.dirty&paneChat != 0 {
 		msg.hasChat = true
 		msg.chatW = cfg.chatW
-		msg.chatOut = r.renderChatPane(snap.entries, cfg)
+		msg.chatOut = r.renderChatPaneAt(snap.entries, cfg, snapNow)
 	}
 	if snap.dirty&paneThinking != 0 && cfg.showThinkingTile {
 		msg.hasThinking = true
@@ -248,7 +263,7 @@ func (r *paneRenderer) render(snap renderSnapshot) renderDoneMsg {
 	if snap.dirty&paneTools != 0 && cfg.showToolsTile {
 		msg.hasTools = true
 		msg.toolsW = cfg.toolsW
-		msg.toolsOut = r.renderToolsPane(snap.entries, cfg)
+		msg.toolsOut = r.renderToolsPaneAt(snap.entries, cfg, snapNow)
 	}
 	return msg
 }
@@ -282,6 +297,10 @@ func fitPaneLines(rendered string, width int) string {
 }
 
 func (r *paneRenderer) renderChatPane(entries []entrySnap, cfg renderConfig) string {
+	return r.renderChatPaneAt(entries, cfg, time.Now())
+}
+
+func (r *paneRenderer) renderChatPaneAt(entries []entrySnap, cfg renderConfig, snapNow time.Time) string {
 	w := max(20, cfg.chatW-1)
 
 	type chatTurn struct {
@@ -353,7 +372,7 @@ func (r *paneRenderer) renderChatPane(entries []entrySnap, cfg renderConfig) str
 		// Grouped activity block directly underneath the user prompt (Antigravity style):
 		// compact 1-line thinking + 1-line latest tool when collapsed; full thinking +
 		// latest-first tool list when expanded via Ctrl+O.
-		if activity := renderTurnActivity(turn.thinking, turn.tools, w, cfg.theme, cfg.expandTools, cfg.turnActive && turn.lastIdx == lastIdx); activity != "" {
+		if activity := renderTurnActivityAt(turn.thinking, turn.tools, w, cfg.theme, cfg.expandTools, cfg.turnActive && turn.lastIdx == lastIdx, snapNow); activity != "" {
 			turnParts = append(turnParts, activity)
 		}
 
@@ -404,7 +423,23 @@ func renderUserPrompt(text string, w int, th theme) string {
 	return strings.Join(rows, "\n")
 }
 
+func formatToolRunningStatus(ent *entrySnap, snapNow time.Time) string {
+	silent := strings.TrimSpace(ent.text) == ""
+	if ent.startedAt.IsZero() {
+		return "⋯ running"
+	}
+	elapsed := max(0, snapNow.Sub(ent.startedAt))
+	if silent && elapsed >= 2*time.Second {
+		return fmt.Sprintf("⋯ running %s (waiting for output…)", formatElapsed(elapsed))
+	}
+	return "⋯ running " + formatElapsed(elapsed)
+}
+
 func renderTurnActivity(thinking, tools []*entrySnap, w int, th theme, expanded, turnStreaming bool) string {
+	return renderTurnActivityAt(thinking, tools, w, th, expanded, turnStreaming, time.Now())
+}
+
+func renderTurnActivityAt(thinking, tools []*entrySnap, w int, th theme, expanded, turnStreaming bool, snapNow time.Time) string {
 	if len(thinking) == 0 && len(tools) == 0 {
 		return ""
 	}
@@ -432,7 +467,7 @@ func renderTurnActivity(thinking, tools []*entrySnap, w int, th theme, expanded,
 			status := fmt.Sprintf("✓ %s", latest.duration.Round(time.Millisecond))
 			style := th.chatToolSummary
 			if latest.running {
-				status = "⋯ running"
+				status = formatToolRunningStatus(latest, snapNow)
 			} else if latest.isError {
 				status = fmt.Sprintf("✖ exit %d", latest.exitCode)
 				style = th.toolHeaderErr
@@ -479,7 +514,7 @@ func renderTurnActivity(thinking, tools []*entrySnap, w int, th theme, expanded,
 		}
 		lines := []string{th.chatToolSummary.Render(truncateDisplayWidth(hdr, w))}
 		for i := len(tools) - 1; i >= 0; i-- {
-			lines = append(lines, renderToolEntryAtWidth(tools[i], w, th, true))
+			lines = append(lines, renderToolEntryAtWidthAt(tools[i], w, th, true, snapNow))
 		}
 		sections = append(sections, strings.Join(lines, "\n"))
 	}
@@ -528,6 +563,8 @@ func renderChatEntry(ent *entrySnap, w int, th theme, expandTools, streaming boo
 		return renderToolEntryAtWidth(ent, w, th, expandTools)
 	case entryCompaction:
 		return th.infoBanner.Width(w).Render("── Compaction Summary ──") + "\n" + renderMarkdown(ent.text, w, th, false)
+	case entryTurnSummary:
+		return th.metaMuted.MaxHeight(1).Render(truncateDisplayWidth(ent.text, w))
 	case entryInfo:
 		return th.infoBanner.Width(w).Render("ℹ " + ent.text)
 	case entryWarning:
@@ -540,6 +577,10 @@ func renderChatEntry(ent *entrySnap, w int, th theme, expandTools, streaming boo
 }
 
 func renderToolEntryAtWidth(ent *entrySnap, w int, th theme, expanded bool) string {
+	return renderToolEntryAtWidthAt(ent, w, th, expanded, time.Now())
+}
+
+func renderToolEntryAtWidthAt(ent *entrySnap, w int, th theme, expanded bool, snapNow time.Time) string {
 	// Only expand when user toggled Ctrl+O so tools never jump up while running and snap back down on completion.
 	arrow := "▸"
 	if expanded {
@@ -548,7 +589,7 @@ func renderToolEntryAtWidth(ent *entrySnap, w int, th theme, expanded bool) stri
 
 	status := ""
 	if ent.running {
-		status = "⋯ running"
+		status = formatToolRunningStatus(ent, snapNow)
 	} else if ent.isError {
 		status = fmt.Sprintf("✖ err (exit %d, %s)", ent.exitCode, ent.duration.Round(time.Millisecond))
 	} else {
@@ -625,6 +666,10 @@ func (r *paneRenderer) renderThinkingPane(entries []entrySnap, cfg renderConfig)
 }
 
 func (r *paneRenderer) renderToolsPane(entries []entrySnap, cfg renderConfig) string {
+	return r.renderToolsPaneAt(entries, cfg, time.Now())
+}
+
+func (r *paneRenderer) renderToolsPaneAt(entries []entrySnap, cfg renderConfig, snapNow time.Time) string {
 	innerW := max(12, cfg.toolsW)
 	var blocks []string
 	turnNum := 0
@@ -659,7 +704,7 @@ func (r *paneRenderer) renderToolsPane(entries []entrySnap, cfg renderConfig) st
 		}
 		if !cacheHit {
 			r.cacheMisses++
-			rendered = renderToolTileCardAtWidth(ent, innerW, cfg.theme, cfg.expandTools)
+			rendered = renderToolTileCardAtWidthAt(ent, innerW, cfg.theme, cfg.expandTools, snapNow)
 			if ent.id != 0 && !ent.running {
 				r.cache[key] = cachedBlock{rev: ent.rev, rendered: rendered}
 			}
@@ -678,6 +723,10 @@ func (r *paneRenderer) renderToolsPane(entries []entrySnap, cfg renderConfig) st
 }
 
 func renderToolTileCardAtWidth(ent *entrySnap, innerW int, th theme, expandTools bool) string {
+	return renderToolTileCardAtWidthAt(ent, innerW, th, expandTools, time.Now())
+}
+
+func renderToolTileCardAtWidthAt(ent *entrySnap, innerW int, th theme, expandTools bool, snapNow time.Time) string {
 	arrow := "▸"
 	if expandTools {
 		arrow = "▾"
@@ -685,7 +734,7 @@ func renderToolTileCardAtWidth(ent *entrySnap, innerW int, th theme, expandTools
 	status := fmt.Sprintf("✓ %s", ent.duration.Round(time.Millisecond))
 	hdrStyle := th.toolHeader
 	if ent.running {
-		status = "⋯ running"
+		status = formatToolRunningStatus(ent, snapNow)
 	} else if ent.isError {
 		status = fmt.Sprintf("✖ exit %d (%s)", ent.exitCode, ent.duration.Round(time.Millisecond))
 		hdrStyle = th.toolHeaderErr
@@ -730,6 +779,7 @@ type streamPipeline struct {
 	renderer      *paneRenderer
 	asyncRunning  bool
 	turnHasOutput bool
+	nowFn         func() time.Time
 	// heldMask names panes whose repaint is deferred because the user is mid mouse-drag
 	// selection on them. App pushes updates via setHeldMask (never read cross-thread, so the
 	// render goroutine never touches App fields). Raw buffers keep ingesting losslessly and
@@ -746,6 +796,25 @@ func newStreamPipeline(initialCfg renderConfig) *streamPipeline {
 		triggerCh:   make(chan struct{}, 1),
 		cooldown:    defaultRenderCooldown,
 		renderer:    newPaneRenderer(),
+	}
+}
+
+func (p *streamPipeline) now() time.Time {
+	if p.nowFn != nil {
+		return p.nowFn()
+	}
+	return time.Now()
+}
+
+func (p *streamPipeline) markRunningToolDirty() {
+	p.mu.Lock()
+	mask := dirtyForEntryKind(entryTool, p.cfg)
+	p.dirty |= mask
+	p.version++
+	async := p.asyncRunning
+	p.mu.Unlock()
+	if async {
+		p.poke()
 	}
 }
 
@@ -919,12 +988,13 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 	case core.ToolCallStartedEvent:
 		idx := len(p.entries)
 		ent := p.newEntryLocked(viewEntry{
-			kind:     entryTool,
-			callID:   e.CallID,
-			toolName: e.Name,
-			target:   string(e.Target),
-			args:     e.ArgsPreview,
-			running:  true,
+			kind:      entryTool,
+			callID:    e.CallID,
+			toolName:  e.Name,
+			target:    string(e.Target),
+			args:      e.ArgsPreview,
+			running:   true,
+			startedAt: p.now(),
 		})
 		p.entries = append(p.entries, ent)
 		p.toolIdxByID[e.CallID] = idx
@@ -1107,6 +1177,7 @@ func (p *streamPipeline) newEntryLocked(ent viewEntry) *streamEntry {
 		running:   ent.running,
 		isError:   ent.isError,
 		exitCode:  ent.exitCode,
+		startedAt: ent.startedAt,
 		duration:  ent.duration,
 		truncated: ent.truncated,
 	}
@@ -1199,6 +1270,7 @@ func (p *streamPipeline) snapshotViewEntries() []viewEntry {
 			running:   e.running,
 			isError:   e.isError,
 			exitCode:  e.exitCode,
+			startedAt: e.startedAt,
 			duration:  e.duration,
 			truncated: e.truncated,
 		}
@@ -1236,6 +1308,7 @@ func (p *streamPipeline) syncFromLegacyEntries(legacy []viewEntry) {
 				p.entries[i].running != ent.running ||
 				p.entries[i].isError != ent.isError ||
 				p.entries[i].exitCode != ent.exitCode ||
+				p.entries[i].startedAt != ent.startedAt ||
 				p.entries[i].duration != ent.duration ||
 				p.entries[i].truncated != ent.truncated ||
 				p.entries[i].args != ent.args {
@@ -1326,6 +1399,7 @@ func (p *streamPipeline) takeSnapshot(forceDirty paneMask) (renderSnapshot, bool
 			running:   e.running,
 			isError:   e.isError,
 			exitCode:  e.exitCode,
+			startedAt: e.startedAt,
 			duration:  e.duration,
 			truncated: e.truncated,
 		}
@@ -1335,6 +1409,7 @@ func (p *streamPipeline) takeSnapshot(forceDirty paneMask) (renderSnapshot, bool
 		resetGen:      p.resetGen,
 		dirty:         dirty,
 		turnHasOutput: p.turnHasOutput,
+		now:           p.now(),
 		cfg:           p.cfg,
 		entries:       snaps,
 	}

@@ -380,7 +380,11 @@ func (a *App) renderToolsTile(width, height int) string {
 		pct := int(a.toolsVP.ScrollPercent() * 100)
 		status = a.theme.warnBanner.Render(fmt.Sprintf("%d%% ↑", pct))
 	} else if running {
-		status = a.theme.toolHeader.Render("⋯ running")
+		lbl := "⋯ running"
+		if a.renderedToolElapsed >= time.Second {
+			lbl += " " + formatElapsed(a.renderedToolElapsed)
+		}
+		status = a.theme.toolHeader.Render(lbl)
 	}
 	focusTag := ""
 	boxStyle := a.theme.tileBox
