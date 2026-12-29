@@ -46,10 +46,15 @@ type renderDoneMsg struct {
 	toolsW   int
 	toolsOut string
 
+	chatHits  []hitRegion
+	toolsHits []hitRegion
+
 	// Synced lightweight metadata for tile headers so View() never touches raw text buffers.
 	toolCount      int
 	toolRunning    bool
+	toolElapsed    time.Duration
 	streamingThink bool
+	turnHasOutput  bool
 }
 
 // streamEntry is the lossless raw-text representation stored inside streamPipeline.
@@ -67,6 +72,7 @@ type streamEntry struct {
 	running   bool
 	isError   bool
 	exitCode  int
+	startedAt time.Time
 	duration  time.Duration
 	truncated bool
 }
@@ -92,6 +98,7 @@ type entrySnap struct {
 	running   bool
 	isError   bool
 	exitCode  int
+	startedAt time.Time
 	duration  time.Duration
 	truncated bool
 }
@@ -106,6 +113,9 @@ type renderConfig struct {
 	showThinkingTile   bool
 	showToolsTile      bool
 	expandTools        bool
+	expandOverrides    map[uint64]bool
+	collapsedCode      map[string]bool
+	compactDensity     bool
 	turnActive         bool
 	thinkingLevel      string
 	theme              theme
@@ -117,10 +127,12 @@ type renderConfig struct {
 type renderSnapshot struct {
 	version uint64
 	// resetGen increments on every entry-list reset so paneRenderer can drop stale cache.
-	resetGen uint64
-	dirty    paneMask
-	cfg      renderConfig
-	entries  []entrySnap
+	resetGen      uint64
+	dirty         paneMask
+	turnHasOutput bool
+	now           time.Time
+	cfg           renderConfig
+	entries       []entrySnap
 }
 
 // entryCacheKey uniquely identifies a cached rendered block for one entry in one pane.
@@ -131,6 +143,7 @@ type entryCacheKey struct {
 	themeGen    int
 	expandTools bool
 	streaming   bool
+	codeSig     string
 }
 
 // cachedBlock stores one finalized rendered block.
@@ -140,8 +153,9 @@ type entryCacheKey struct {
 // validates hits by comparing (cacheKey, rev). Hashing the entry text on every frame
 // would walk the whole session's bytes per frame and restore O(N^2) work.
 type cachedBlock struct {
-	rev      uint64
-	rendered string
+	rev        uint64
+	rendered   string
+	codeBlocks []codeBlockMeta
 }
 
 // paneRenderer performs Markdown parsing, syntax highlighting, word wrapping, and
@@ -209,13 +223,23 @@ func (r *paneRenderer) render(snap renderSnapshot) renderDoneMsg {
 		r.lastTlW = cfg.toolsW
 	}
 
+	snapNow := snap.now
+	if snapNow.IsZero() {
+		snapNow = time.Now()
+	}
 	toolCount := 0
 	toolRunning := false
+	var toolElapsed time.Duration
 	for i := range snap.entries {
 		if snap.entries[i].kind == entryTool {
 			toolCount++
 			if snap.entries[i].running {
 				toolRunning = true
+				if !snap.entries[i].startedAt.IsZero() {
+					if d := snapNow.Sub(snap.entries[i].startedAt); d > toolElapsed {
+						toolElapsed = d
+					}
+				}
 			}
 		}
 	}
@@ -226,7 +250,9 @@ func (r *paneRenderer) render(snap renderSnapshot) renderDoneMsg {
 		themeGen:       cfg.themeGen,
 		toolCount:      toolCount,
 		toolRunning:    toolRunning,
+		toolElapsed:    toolElapsed,
 		streamingThink: cfg.turnActive && len(snap.entries) > 0 && snap.entries[len(snap.entries)-1].kind == entryThinking,
+		turnHasOutput:  snap.turnHasOutput,
 	}
 	if !cfg.ready {
 		return msg
@@ -235,7 +261,7 @@ func (r *paneRenderer) render(snap renderSnapshot) renderDoneMsg {
 	if snap.dirty&paneChat != 0 {
 		msg.hasChat = true
 		msg.chatW = cfg.chatW
-		msg.chatOut = r.renderChatPane(snap.entries, cfg)
+		msg.chatOut, msg.chatHits = r.renderChatPaneWithHits(snap.entries, cfg, snapNow)
 	}
 	if snap.dirty&paneThinking != 0 && cfg.showThinkingTile {
 		msg.hasThinking = true
@@ -245,7 +271,7 @@ func (r *paneRenderer) render(snap renderSnapshot) renderDoneMsg {
 	if snap.dirty&paneTools != 0 && cfg.showToolsTile {
 		msg.hasTools = true
 		msg.toolsW = cfg.toolsW
-		msg.toolsOut = r.renderToolsPane(snap.entries, cfg)
+		msg.toolsOut, msg.toolsHits = r.renderToolsPaneWithHits(snap.entries, cfg, snapNow)
 	}
 	return msg
 }
@@ -279,76 +305,437 @@ func fitPaneLines(rendered string, width int) string {
 }
 
 func (r *paneRenderer) renderChatPane(entries []entrySnap, cfg renderConfig) string {
+	return r.renderChatPaneAt(entries, cfg, time.Now())
+}
+
+func (r *paneRenderer) renderChatPaneAt(entries []entrySnap, cfg renderConfig, snapNow time.Time) string {
+	out, _ := r.renderChatPaneWithHits(entries, cfg, snapNow)
+	return out
+}
+
+func (r *paneRenderer) renderChatPaneWithHits(entries []entrySnap, cfg renderConfig, snapNow time.Time) (string, []hitRegion) {
 	w := max(20, cfg.chatW-1)
-	blocks := make([]string, 0, len(entries))
+
+	type chatTurn struct {
+		user     *entrySnap
+		thinking []*entrySnap
+		tools    []*entrySnap
+		items    []*entrySnap // assistant, info, warning, error, compaction in order
+		// Track which entry index in `entries` is the last entry so streaming detection stays exact.
+		lastIdx  int
+		itemIdxs []int
+	}
+
+	var turns []chatTurn
+	cur := chatTurn{}
+	hasCur := false
+	flush := func() {
+		if hasCur {
+			turns = append(turns, cur)
+			cur = chatTurn{}
+			hasCur = false
+		}
+	}
+
 	for i := range entries {
 		ent := &entries[i]
-		if ent.kind == entryThinking && cfg.hideInlineThinking {
-			continue
+		switch ent.kind {
+		case entryUser:
+			flush()
+			hasCur = true
+			cur.user = ent
+			cur.lastIdx = i
+		case entryCompaction:
+			flush()
+			hasCur = true
+			cur.items = append(cur.items, ent)
+			cur.itemIdxs = append(cur.itemIdxs, i)
+			cur.lastIdx = i
+		case entryThinking:
+			if cfg.hideInlineThinking {
+				continue
+			}
+			hasCur = true
+			cur.thinking = append(cur.thinking, ent)
+			cur.lastIdx = i
+		case entryTool:
+			if cfg.hideInlineTools {
+				continue
+			}
+			hasCur = true
+			cur.tools = append(cur.tools, ent)
+			cur.lastIdx = i
+		default:
+			hasCur = true
+			cur.items = append(cur.items, ent)
+			cur.itemIdxs = append(cur.itemIdxs, i)
+			cur.lastIdx = i
 		}
-		if ent.kind == entryTool && cfg.hideInlineTools {
-			continue
-		}
-		isStreaming := cfg.turnActive && i == len(entries)-1 && ent.kind == entryAssistant
-		blocks = append(blocks, r.renderChatEntryCached(ent, w, cfg, isStreaming))
 	}
-	return fitPaneLines(strings.Join(blocks, "\n\n"), cfg.chatW)
+	flush()
+
+	var blocks []string
+	var hits []hitRegion
+	sep := "\n\n"
+	sepLines := 1
+	if cfg.compactDensity {
+		sep = "\n"
+		sepLines = 0
+	}
+	curLine := 0
+	lastIdx := len(entries) - 1
+	for _, turn := range turns {
+		var turnParts []string
+		var turnHits []hitRegion
+		turnLine := 0
+		appendTurnPart := func(part string, partHits []hitRegion) {
+			if len(turnParts) > 0 {
+				turnLine += sepLines
+			}
+			for _, hr := range partHits {
+				hr.pane = "chat"
+				hr.line += turnLine
+				turnHits = append(turnHits, hr)
+			}
+			turnParts = append(turnParts, part)
+			turnLine += strings.Count(part, "\n") + 1
+		}
+
+		if turn.user != nil {
+			appendTurnPart(renderUserPrompt(turn.user.text, w, cfg.theme), nil)
+		}
+
+		// Grouped activity block directly underneath the user prompt (Antigravity style):
+		// compact 1-line thinking + 1-line latest tool when collapsed; per-entry expanded
+		// thinking + latest-first tool list when expanded globally (Ctrl+O) or individually.
+		if activity, actHits := renderTurnActivityWithHits(turn.thinking, turn.tools, w, cfg, turn.lastIdx == lastIdx, snapNow); activity != "" {
+			appendTurnPart(activity, actHits)
+		}
+
+		assistantHeaderShown := false
+		for j, ent := range turn.items {
+			origIdx := turn.itemIdxs[j]
+			isStreaming := cfg.turnActive && origIdx == lastIdx && ent.kind == entryAssistant
+			rendered, codeBlocks := r.renderChatEntryCachedWithMeta(ent, w, cfg, isStreaming)
+			headerLines := 0
+			if ent.kind == entryAssistant {
+				if !assistantHeaderShown {
+					rendered = cfg.theme.assistantLabel.Render("ovalcode") + "\n" + rendered
+					assistantHeaderShown = true
+				} else {
+					sep := cfg.theme.chatRoundSep.Render(strings.Repeat("─", min(w, 16)))
+					rendered = sep + "\n" + rendered
+				}
+				headerLines = 1
+			}
+			var partHits []hitRegion
+			for _, cb := range codeBlocks {
+				for _, act := range cb.actions {
+					partHits = append(partHits, hitRegion{
+						pane:     "chat",
+						line:     cb.line + headerLines,
+						x0:       act.x0,
+						x1:       act.x1,
+						kind:     act.kind,
+						entryID:  ent.id,
+						blockKey: cb.key,
+						lang:     cb.lang,
+						code:     cb.code,
+					})
+				}
+			}
+			appendTurnPart(rendered, partHits)
+		}
+
+		if len(turnParts) > 0 {
+			if len(blocks) > 0 {
+				curLine += sepLines
+			}
+			for _, hr := range turnHits {
+				hr.line += curLine
+				hits = append(hits, hr)
+			}
+			joined := strings.Join(turnParts, sep)
+			blocks = append(blocks, joined)
+			curLine += strings.Count(joined, "\n") + 1
+		}
+	}
+	return fitPaneLines(strings.Join(blocks, sep), cfg.chatW), hits
+}
+
+func renderUserPrompt(text string, w int, th theme) string {
+	innerW := max(10, w-4) // pad/bar (2) + "› " (2) or right pad (1)
+	var rows []string
+	rawLines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	for _, raw := range rawLines {
+		wrapped := lipgloss.NewStyle().Width(innerW).Render(raw)
+		for _, wl := range strings.Split(wrapped, "\n") {
+			padRight := max(0, innerW-lipgloss.Width(wl))
+			prefix := "  "
+			if len(rows) == 0 {
+				prefix = "› "
+			}
+			line := th.userPromptPfx.Render(prefix) + th.userPromptText.Render(wl+strings.Repeat(" ", padRight))
+			if th.hasUserPromptBG {
+				rows = append(rows, th.userPromptPad.Render(" ")+line+th.userPromptPad.Render(" "))
+			} else {
+				rows = append(rows, th.userPromptPad.Render("▌ ")+line)
+			}
+		}
+	}
+	return strings.Join(rows, "\n")
+}
+
+func formatToolRunningStatus(ent *entrySnap, snapNow time.Time) string {
+	silent := strings.TrimSpace(ent.text) == ""
+	if ent.startedAt.IsZero() {
+		return "⋯ running"
+	}
+	elapsed := max(0, snapNow.Sub(ent.startedAt))
+	if silent && elapsed >= 2*time.Second {
+		return fmt.Sprintf("⋯ running %s (waiting for output…)", formatElapsed(elapsed))
+	}
+	return "⋯ running " + formatElapsed(elapsed)
+}
+
+func renderTurnActivity(thinking, tools []*entrySnap, w int, th theme, expanded, turnStreaming bool) string {
+	return renderTurnActivityAt(thinking, tools, w, th, expanded, turnStreaming, time.Now())
+}
+
+func renderTurnActivityAt(thinking, tools []*entrySnap, w int, th theme, expanded, turnStreaming bool, snapNow time.Time) string {
+	cfg := renderConfig{expandTools: expanded, turnActive: turnStreaming, theme: th}
+	out, _ := renderTurnActivityWithHits(thinking, tools, w, cfg, turnStreaming, snapNow)
+	return out
+}
+
+func renderTurnActivityWithHits(thinking, tools []*entrySnap, w int, cfg renderConfig, isLastTurn bool, snapNow time.Time) (string, []hitRegion) {
+	if len(thinking) == 0 && len(tools) == 0 {
+		return "", nil
+	}
+	th := cfg.theme
+	turnStreaming := cfg.turnActive && isLastTurn
+
+	anyThinkExpanded := false
+	for _, ent := range thinking {
+		if isEntryExpanded(ent.id, cfg) {
+			anyThinkExpanded = true
+			break
+		}
+	}
+	anyToolExpanded := false
+	for _, ent := range tools {
+		if isEntryExpanded(ent.id, cfg) {
+			anyToolExpanded = true
+			break
+		}
+	}
+
+	var sections []string
+	var hits []hitRegion
+	curLine := 0
+	appendSection := func(sec string, secHits []hitRegion, sep string) {
+		if len(sections) > 0 {
+			curLine += strings.Count(sep, "\n") - 1
+		}
+		for _, hr := range secHits {
+			hr.line += curLine
+			hits = append(hits, hr)
+		}
+		sections = append(sections, sec)
+		curLine += strings.Count(sec, "\n") + 1
+	}
+
+	// Thinking section: compact 1-line summary if all collapsed; individual toggles when any expanded.
+	if len(thinking) > 0 {
+		if !anyThinkExpanded {
+			totalChars := 0
+			for _, ent := range thinking {
+				totalChars += len(ent.text)
+			}
+			lbl := fmt.Sprintf("▸ thinking: %d chars", totalChars)
+			if len(thinking) > 1 {
+				lbl = fmt.Sprintf("▸ thinking: %d chars (%d steps)", totalChars, len(thinking))
+			}
+			if turnStreaming && len(tools) == 0 {
+				lbl += " · Ctrl+O to expand"
+			} else if len(tools) == 0 {
+				lbl += " · Ctrl+O"
+			}
+			targetID := thinking[len(thinking)-1].id
+			appendSection(th.chatThinkSummary.Render(truncateDisplayWidth(lbl, w)), []hitRegion{
+				{line: 0, x0: 0, x1: -1, kind: hitToggleEntry, entryID: targetID},
+			}, "\n")
+		} else if len(thinking) == 1 {
+			ent := thinking[0]
+			hdr := fmt.Sprintf("▾ thinking (%d chars)", len(ent.text))
+			block := th.chatThinkSummary.Render(truncateDisplayWidth(hdr, w))
+			if t := strings.TrimSpace(ent.text); t != "" {
+				block += "\n" + th.thinkingBlock.Width(w).Render(t)
+			}
+			appendSection(block, []hitRegion{
+				{line: 0, x0: 0, x1: -1, kind: hitToggleEntry, entryID: ent.id},
+			}, "\n")
+		} else {
+			var lines []string
+			var secHits []hitRegion
+			secLine := 0
+			for idx, ent := range thinking {
+				exp := isEntryExpanded(ent.id, cfg)
+				var block string
+				if exp {
+					hdr := fmt.Sprintf("▾ thinking step %d (%d chars)", idx+1, len(ent.text))
+					block = th.chatThinkSummary.Render(truncateDisplayWidth(hdr, w))
+					if t := strings.TrimSpace(ent.text); t != "" {
+						block += "\n" + th.thinkingBlock.Width(w).Render(t)
+					}
+				} else {
+					hdr := fmt.Sprintf("▸ thinking step %d: %d chars", idx+1, len(ent.text))
+					block = th.chatThinkSummary.Render(truncateDisplayWidth(hdr, w))
+				}
+				secHits = append(secHits, hitRegion{line: secLine, x0: 0, x1: -1, kind: hitToggleEntry, entryID: ent.id})
+				lines = append(lines, block)
+				secLine += strings.Count(block, "\n") + 1
+			}
+			appendSection(strings.Join(lines, "\n"), secHits, "\n")
+		}
+	}
+
+	// Tools section: compact 1-line latest tool summary if all collapsed; latest-first individual toggles when any expanded.
+	if len(tools) > 0 {
+		sep := "\n"
+		if anyThinkExpanded {
+			sep = "\n\n"
+		}
+		if !anyToolExpanded {
+			latest := tools[len(tools)-1]
+			status := fmt.Sprintf("✓ %s", latest.duration.Round(time.Millisecond))
+			style := th.chatToolSummary
+			if latest.running {
+				status = formatToolRunningStatus(latest, snapNow)
+			} else if latest.isError {
+				status = fmt.Sprintf("✖ exit %d", latest.exitCode)
+				style = th.toolHeaderErr
+			}
+			args := ""
+			if latest.args != "" {
+				args = "(" + truncateDisplayWidth(latest.args, max(12, w/3)) + ")"
+			}
+			var lbl string
+			if len(tools) == 1 {
+				lbl = fmt.Sprintf("▸ %s%s  %s", latest.toolName, args, status)
+			} else {
+				lbl = fmt.Sprintf("▸ %d tools · latest: %s%s  %s", len(tools), latest.toolName, args, status)
+			}
+			appendSection(style.Render(truncateDisplayWidth(lbl, w)), []hitRegion{
+				{line: 0, x0: 0, x1: -1, kind: hitToggleEntry, entryID: latest.id},
+			}, sep)
+		} else {
+			hdr := fmt.Sprintf("▾ tools (%d calls, latest first)", len(tools))
+			if len(tools) == 1 {
+				hdr = "▾ tool (1 call)"
+			}
+			lines := []string{th.chatToolSummary.Render(truncateDisplayWidth(hdr, w))}
+			var secHits []hitRegion
+			secLine := 1
+			for i := len(tools) - 1; i >= 0; i-- {
+				ent := tools[i]
+				exp := isEntryExpanded(ent.id, cfg)
+				card := renderToolEntryAtWidthAt(ent, w, th, exp, snapNow)
+				secHits = append(secHits, hitRegion{line: secLine, x0: 0, x1: -1, kind: hitToggleEntry, entryID: ent.id})
+				lines = append(lines, card)
+				secLine += strings.Count(card, "\n") + 1
+			}
+			appendSection(strings.Join(lines, "\n"), secHits, sep)
+		}
+	}
+
+	joinSep := "\n"
+	if anyThinkExpanded && anyToolExpanded {
+		joinSep = "\n\n"
+	}
+	return strings.Join(sections, joinSep), hits
 }
 
 func (r *paneRenderer) renderChatEntryCached(ent *entrySnap, w int, cfg renderConfig, streaming bool) string {
+	out, _ := r.renderChatEntryCachedWithMeta(ent, w, cfg, streaming)
+	return out
+}
+
+func (r *paneRenderer) renderChatEntryCachedWithMeta(ent *entrySnap, w int, cfg renderConfig, streaming bool) (string, []codeBlockMeta) {
+	exp := isEntryExpanded(ent.id, cfg)
+	codeSig := ""
+	if ent.kind == entryAssistant || ent.kind == entryCompaction {
+		codeSig = entryCollapsedCodeSig(ent.id, cfg.collapsedCode)
+	}
 	key := entryCacheKey{
 		id:          ent.id,
 		pane:        paneChat,
 		width:       w,
 		themeGen:    cfg.themeGen,
-		expandTools: cfg.expandTools,
+		expandTools: exp,
 		streaming:   streaming,
+		codeSig:     codeSig,
 	}
 	if ent.id != 0 {
 		if c, ok := r.cache[key]; ok && c.rev == ent.rev {
 			r.cacheHits++
-			return c.rendered
+			return c.rendered, c.codeBlocks
 		}
 	}
 	r.cacheMisses++
-	rendered := renderChatEntry(ent, w, cfg.theme, cfg.expandTools, streaming)
+	rendered, codeBlocks := renderChatEntryWithMeta(ent, w, cfg.theme, exp, streaming, cfg.collapsedCode)
 	if ent.id != 0 && !streaming {
-		r.cache[key] = cachedBlock{rev: ent.rev, rendered: rendered}
+		r.cache[key] = cachedBlock{rev: ent.rev, rendered: rendered, codeBlocks: codeBlocks}
 	}
-	return rendered
+	return rendered, codeBlocks
 }
 
 func renderChatEntry(ent *entrySnap, w int, th theme, expandTools, streaming bool) string {
+	out, _ := renderChatEntryWithMeta(ent, w, th, expandTools, streaming, nil)
+	return out
+}
+
+func renderChatEntryWithMeta(ent *entrySnap, w int, th theme, expandTools, streaming bool, collapsedCode map[string]bool) (string, []codeBlockMeta) {
 	wrapText := func(s string) string {
 		return lipgloss.NewStyle().Width(w).Render(s)
 	}
 	switch ent.kind {
 	case entryUser:
-		return th.userLabel.Render("You:") + "\n" + wrapText(ent.text)
+		return renderUserPrompt(ent.text, w, th), nil
 	case entryThinking:
 		// Keep a constant 1-line height in compact mode (both while streaming and after) to prevent viewport jumping.
 		if !expandTools {
-			return th.metaMuted.Width(w).Render(fmt.Sprintf("▸ [thinking: %d chars — Ctrl+O to expand]", len(ent.text)))
+			return th.chatThinkSummary.Width(w).Render(fmt.Sprintf("▸ thinking: %d chars · Ctrl+O", len(ent.text))), nil
 		}
-		return th.thinkingBlock.Width(w).Render("thinking: " + strings.TrimSpace(ent.text))
+		return th.thinkingBlock.Width(w).Render("thinking: " + strings.TrimSpace(ent.text)), nil
 	case entryAssistant:
-		return th.assistantLabel.Render("ovalcode:") + "\n" + renderMarkdown(ent.text, w, th, streaming)
+		return renderMarkdownWithMeta(ent.text, w, th, streaming, ent.id, collapsedCode)
 	case entryTool:
-		return renderToolEntryAtWidth(ent, w, th, expandTools)
+		return renderToolEntryAtWidth(ent, w, th, expandTools), nil
 	case entryCompaction:
-		return th.infoBanner.Width(w).Render("── Compaction Summary ──") + "\n" + renderMarkdown(ent.text, w, th, false)
+		out, blocks := renderMarkdownWithMeta(ent.text, w, th, false, ent.id, collapsedCode)
+		for i := range blocks {
+			blocks[i].line++
+		}
+		return th.infoBanner.Width(w).Render("── Compaction Summary ──") + "\n" + out, blocks
+	case entryTurnSummary:
+		return th.metaMuted.MaxHeight(1).Render(truncateDisplayWidth(ent.text, w)), nil
 	case entryInfo:
-		return th.infoBanner.Width(w).Render("ℹ " + ent.text)
+		return th.infoBanner.Width(w).Render("ℹ " + ent.text), nil
 	case entryWarning:
-		return th.warnBanner.Width(w).Render("⚠ " + ent.text)
+		return th.warnBanner.Width(w).Render("⚠ " + ent.text), nil
 	case entryError:
-		return th.errBanner.Width(w).Render("✖ " + ent.text)
+		return th.errBanner.Width(w).Render("✖ " + ent.text), nil
 	default:
-		return wrapText(ent.text)
+		return wrapText(ent.text), nil
 	}
 }
 
 func renderToolEntryAtWidth(ent *entrySnap, w int, th theme, expanded bool) string {
+	return renderToolEntryAtWidthAt(ent, w, th, expanded, time.Now())
+}
+
+func renderToolEntryAtWidthAt(ent *entrySnap, w int, th theme, expanded bool, snapNow time.Time) string {
 	// Only expand when user toggled Ctrl+O so tools never jump up while running and snap back down on completion.
 	arrow := "▸"
 	if expanded {
@@ -357,7 +744,7 @@ func renderToolEntryAtWidth(ent *entrySnap, w int, th theme, expanded bool) stri
 
 	status := ""
 	if ent.running {
-		status = "⋯ running"
+		status = formatToolRunningStatus(ent, snapNow)
 	} else if ent.isError {
 		status = fmt.Sprintf("✖ err (exit %d, %s)", ent.exitCode, ent.duration.Round(time.Millisecond))
 	} else {
@@ -428,16 +815,31 @@ func (r *paneRenderer) renderThinkingPane(entries []entrySnap, cfg renderConfig)
 		blocks = append(blocks, rendered)
 	}
 	if len(blocks) == 0 {
-		return fitPaneLines(cfg.theme.metaMuted.Width(innerW).Render("Live model reasoning streams here.\n\nUse /effort high (or /thinking high) to increase reasoning."), cfg.thinkW)
+		return fitPaneLines(cfg.theme.metaMuted.Width(innerW).Render("Live model reasoning streams here.\n\nUse /thinking high to increase reasoning (alias: /effort)."), cfg.thinkW)
 	}
 	return fitPaneLines(strings.Join(blocks, "\n"), cfg.thinkW)
 }
 
 func (r *paneRenderer) renderToolsPane(entries []entrySnap, cfg renderConfig) string {
+	return r.renderToolsPaneAt(entries, cfg, time.Now())
+}
+
+func (r *paneRenderer) renderToolsPaneAt(entries []entrySnap, cfg renderConfig, snapNow time.Time) string {
+	out, _ := r.renderToolsPaneWithHits(entries, cfg, snapNow)
+	return out
+}
+
+func (r *paneRenderer) renderToolsPaneWithHits(entries []entrySnap, cfg renderConfig, snapNow time.Time) (string, []hitRegion) {
 	innerW := max(12, cfg.toolsW)
 	var blocks []string
+	var hits []hitRegion
+	curLine := 0
 	turnNum := 0
 	lastToolTurn := -1
+	sep := "\n"
+	if cfg.expandTools {
+		sep = "\n\n"
+	}
 	for i := range entries {
 		ent := &entries[i]
 		if ent.kind == entryUser {
@@ -448,14 +850,20 @@ func (r *paneRenderer) renderToolsPane(entries []entrySnap, cfg renderConfig) st
 			continue
 		}
 		if lastToolTurn != -1 && turnNum != lastToolTurn {
-			blocks = append(blocks, cfg.theme.tileDivider.Render(strings.Repeat("─", min(innerW, 24))))
+			div := cfg.theme.tileDivider.Render(strings.Repeat("─", min(innerW, 24)))
+			if len(blocks) > 0 {
+				curLine += strings.Count(sep, "\n") - 1
+			}
+			blocks = append(blocks, div)
+			curLine++
 		}
+		exp := isEntryExpanded(ent.id, cfg)
 		key := entryCacheKey{
 			id:          ent.id,
 			pane:        paneTools,
 			width:       innerW,
 			themeGen:    cfg.themeGen,
-			expandTools: cfg.expandTools,
+			expandTools: exp,
 		}
 		var rendered string
 		cacheHit := false
@@ -468,25 +876,30 @@ func (r *paneRenderer) renderToolsPane(entries []entrySnap, cfg renderConfig) st
 		}
 		if !cacheHit {
 			r.cacheMisses++
-			rendered = renderToolTileCardAtWidth(ent, innerW, cfg.theme, cfg.expandTools)
+			rendered = renderToolTileCardAtWidthAt(ent, innerW, cfg.theme, exp, snapNow)
 			if ent.id != 0 && !ent.running {
 				r.cache[key] = cachedBlock{rev: ent.rev, rendered: rendered}
 			}
 		}
+		if len(blocks) > 0 {
+			curLine += strings.Count(sep, "\n") - 1
+		}
+		hits = append(hits, hitRegion{pane: "tools", line: curLine, x0: 0, x1: -1, kind: hitToggleEntry, entryID: ent.id})
 		blocks = append(blocks, rendered)
+		curLine += strings.Count(rendered, "\n") + 1
 		lastToolTurn = turnNum
 	}
 	if len(blocks) == 0 {
-		return fitPaneLines(cfg.theme.metaMuted.Width(innerW).Render("Live sandbox tool calls stream here.\n\nPress Ctrl+O to expand or collapse tool output."), cfg.toolsW)
+		return fitPaneLines(cfg.theme.metaMuted.Width(innerW).Render("Live sandbox tool calls stream here.\n\nPress Ctrl+O to expand or collapse tool output."), cfg.toolsW), nil
 	}
-	sep := "\n"
-	if cfg.expandTools {
-		sep = "\n\n"
-	}
-	return fitPaneLines(strings.Join(blocks, sep), cfg.toolsW)
+	return fitPaneLines(strings.Join(blocks, sep), cfg.toolsW), hits
 }
 
 func renderToolTileCardAtWidth(ent *entrySnap, innerW int, th theme, expandTools bool) string {
+	return renderToolTileCardAtWidthAt(ent, innerW, th, expandTools, time.Now())
+}
+
+func renderToolTileCardAtWidthAt(ent *entrySnap, innerW int, th theme, expandTools bool, snapNow time.Time) string {
 	arrow := "▸"
 	if expandTools {
 		arrow = "▾"
@@ -494,7 +907,7 @@ func renderToolTileCardAtWidth(ent *entrySnap, innerW int, th theme, expandTools
 	status := fmt.Sprintf("✓ %s", ent.duration.Round(time.Millisecond))
 	hdrStyle := th.toolHeader
 	if ent.running {
-		status = "⋯ running"
+		status = formatToolRunningStatus(ent, snapNow)
 	} else if ent.isError {
 		status = fmt.Sprintf("✖ exit %d (%s)", ent.exitCode, ent.duration.Round(time.Millisecond))
 		hdrStyle = th.toolHeaderErr
@@ -526,18 +939,20 @@ func renderToolTileCardAtWidth(ent *entrySnap, innerW int, th theme, expandTools
 //  3. Thin Bubble Tea Update()/View(): receives renderDoneMsg, drops stale frames whose
 //     widths or themeGen no longer match, and calls vp.SetContent() with SoftWrap=false.
 type streamPipeline struct {
-	mu           sync.Mutex
-	nextEntryID  uint64
-	version      uint64
-	resetGen     uint64
-	dirty        paneMask
-	cfg          renderConfig
-	entries      []*streamEntry
-	toolIdxByID  map[string]int
-	triggerCh    chan struct{}
-	cooldown     time.Duration
-	renderer     *paneRenderer
-	asyncRunning bool
+	mu            sync.Mutex
+	nextEntryID   uint64
+	version       uint64
+	resetGen      uint64
+	dirty         paneMask
+	cfg           renderConfig
+	entries       []*streamEntry
+	toolIdxByID   map[string]int
+	triggerCh     chan struct{}
+	cooldown      time.Duration
+	renderer      *paneRenderer
+	asyncRunning  bool
+	turnHasOutput bool
+	nowFn         func() time.Time
 	// heldMask names panes whose repaint is deferred because the user is mid mouse-drag
 	// selection on them. App pushes updates via setHeldMask (never read cross-thread, so the
 	// render goroutine never touches App fields). Raw buffers keep ingesting losslessly and
@@ -554,6 +969,25 @@ func newStreamPipeline(initialCfg renderConfig) *streamPipeline {
 		triggerCh:   make(chan struct{}, 1),
 		cooldown:    defaultRenderCooldown,
 		renderer:    newPaneRenderer(),
+	}
+}
+
+func (p *streamPipeline) now() time.Time {
+	if p.nowFn != nil {
+		return p.nowFn()
+	}
+	return time.Now()
+}
+
+func (p *streamPipeline) markRunningToolDirty() {
+	p.mu.Lock()
+	mask := dirtyForEntryKind(entryTool, p.cfg)
+	p.dirty |= mask
+	p.version++
+	async := p.asyncRunning
+	p.mu.Unlock()
+	if async {
+		p.poke()
 	}
 }
 
@@ -614,6 +1048,8 @@ func (p *streamPipeline) updateConfig(cfg renderConfig, forceDirty paneMask) {
 	if p.asyncRunning {
 		cfg.turnActive = prev.turnActive
 	}
+	cfg.expandOverrides = cloneBoolMapUint64(cfg.expandOverrides)
+	cfg.collapsedCode = cloneBoolMapString(cfg.collapsedCode)
 	p.cfg = cfg
 
 	dirty := forceDirty
@@ -632,8 +1068,11 @@ func (p *streamPipeline) updateConfig(cfg renderConfig, forceDirty paneMask) {
 	if cfg.toolsW != prev.toolsW || cfg.showToolsTile != prev.showToolsTile {
 		dirty |= paneTools
 	}
-	if cfg.expandTools != prev.expandTools {
+	if cfg.expandTools != prev.expandTools || cfg.compactDensity != prev.compactDensity || !boolMapsEqualUint64(cfg.expandOverrides, prev.expandOverrides) {
 		dirty |= paneChat | paneTools
+	}
+	if !boolMapsEqualString(cfg.collapsedCode, prev.collapsedCode) {
+		dirty |= paneChat
 	}
 	if cfg.turnActive != prev.turnActive {
 		// Transitioning out of streaming finalizes Markdown/Mermaid blocks cleanly.
@@ -665,6 +1104,9 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 	switch e := ev.(type) {
 	case core.ThinkingDeltaEvent:
 		if e.Text != "" {
+			if p.cfg.turnActive {
+				p.turnHasOutput = true
+			}
 			if n := len(p.entries); n > 0 && p.entries[n-1].kind == entryThinking {
 				p.entries[n-1].appendText(e.Text)
 			} else {
@@ -677,6 +1119,9 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 
 	case core.TextDeltaEvent:
 		if e.Text != "" {
+			if p.cfg.turnActive {
+				p.turnHasOutput = true
+			}
 			if n := len(p.entries); n > 0 && p.entries[n-1].kind == entryAssistant {
 				p.entries[n-1].appendText(e.Text)
 			} else {
@@ -700,6 +1145,7 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 
 	case core.TurnStartedEvent:
 		p.cfg.turnActive = true
+		p.turnHasOutput = false
 		// The active tail switches into streaming mode, which changes Markdown/Mermaid
 		// rendering and prevents the finalized cache from being reused for that entry.
 		dirty = paneChat
@@ -710,6 +1156,7 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 
 	case core.TurnFinishedEvent:
 		p.cfg.turnActive = false
+		p.turnHasOutput = false
 		dirty = paneChat
 		if p.cfg.showThinkingTile {
 			dirty |= paneThinking
@@ -719,12 +1166,13 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 	case core.ToolCallStartedEvent:
 		idx := len(p.entries)
 		ent := p.newEntryLocked(viewEntry{
-			kind:     entryTool,
-			callID:   e.CallID,
-			toolName: e.Name,
-			target:   string(e.Target),
-			args:     e.ArgsPreview,
-			running:  true,
+			kind:      entryTool,
+			callID:    e.CallID,
+			toolName:  e.Name,
+			target:    string(e.Target),
+			args:      e.ArgsPreview,
+			running:   true,
+			startedAt: p.now(),
 		})
 		p.entries = append(p.entries, ent)
 		p.toolIdxByID[e.CallID] = idx
@@ -820,6 +1268,7 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 		p.entries = nil
 		p.toolIdxByID = make(map[string]int)
 		p.cfg.turnActive = false
+		p.turnHasOutput = false
 		resetEntries = true
 		p.appendEntryLocked(viewEntry{
 			kind: entryInfo,
@@ -833,6 +1282,7 @@ func (p *streamPipeline) ingestCoreEvent(ev core.Event) (forwardToUI bool) {
 		p.entries = nil
 		p.toolIdxByID = make(map[string]int)
 		p.cfg.turnActive = false
+		p.turnHasOutput = false
 		resetEntries = true
 		label := e.Branch
 		if label == "" {
@@ -905,6 +1355,7 @@ func (p *streamPipeline) newEntryLocked(ent viewEntry) *streamEntry {
 		running:   ent.running,
 		isError:   ent.isError,
 		exitCode:  ent.exitCode,
+		startedAt: ent.startedAt,
 		duration:  ent.duration,
 		truncated: ent.truncated,
 	}
@@ -968,6 +1419,7 @@ func (p *streamPipeline) clearEntries() {
 	p.entries = nil
 	p.toolIdxByID = make(map[string]int)
 	p.cfg.turnActive = false
+	p.turnHasOutput = false
 	p.resetGen++
 	p.dirty |= paneAll
 	p.version++
@@ -996,6 +1448,7 @@ func (p *streamPipeline) snapshotViewEntries() []viewEntry {
 			running:   e.running,
 			isError:   e.isError,
 			exitCode:  e.exitCode,
+			startedAt: e.startedAt,
 			duration:  e.duration,
 			truncated: e.truncated,
 		}
@@ -1033,6 +1486,7 @@ func (p *streamPipeline) syncFromLegacyEntries(legacy []viewEntry) {
 				p.entries[i].running != ent.running ||
 				p.entries[i].isError != ent.isError ||
 				p.entries[i].exitCode != ent.exitCode ||
+				p.entries[i].startedAt != ent.startedAt ||
 				p.entries[i].duration != ent.duration ||
 				p.entries[i].truncated != ent.truncated ||
 				p.entries[i].args != ent.args {
@@ -1123,17 +1577,22 @@ func (p *streamPipeline) takeSnapshot(forceDirty paneMask) (renderSnapshot, bool
 			running:   e.running,
 			isError:   e.isError,
 			exitCode:  e.exitCode,
+			startedAt: e.startedAt,
 			duration:  e.duration,
 			truncated: e.truncated,
 		}
 	}
 	snap := renderSnapshot{
-		version:  p.version,
-		resetGen: p.resetGen,
-		dirty:    dirty,
-		cfg:      p.cfg,
-		entries:  snaps,
+		version:       p.version,
+		resetGen:      p.resetGen,
+		dirty:         dirty,
+		turnHasOutput: p.turnHasOutput,
+		now:           p.now(),
+		cfg:           p.cfg,
+		entries:       snaps,
 	}
+	snap.cfg.expandOverrides = cloneBoolMapUint64(p.cfg.expandOverrides)
+	snap.cfg.collapsedCode = cloneBoolMapString(p.cfg.collapsedCode)
 	// Clear only the bits actually rendered this pass; deferred bits survive.
 	p.dirty &^= dirty
 	return snap, true
@@ -1165,6 +1624,30 @@ func (r *paneRenderer) cachedChatBlock(id uint64, chatW, themeGen int, expandToo
 	}
 	c, ok := r.cache[key]
 	return c.rendered, ok
+}
+
+func boolMapsEqualUint64(a, b map[uint64]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func boolMapsEqualString(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
 }
 
 // start launches the lossless event-ingestion goroutine and the single-flight background

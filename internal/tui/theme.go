@@ -55,6 +55,7 @@ var builtinThemeOrder = []string{
 	"gruvbox-dark",
 	"emacs-ansi",
 	"monochrome",
+	"high-contrast",
 }
 
 var builtinThemes = map[string]ThemeSpec{
@@ -212,6 +213,32 @@ var builtinThemes = map[string]ThemeSpec{
 			"orange":       "15",
 			"red":          "15",
 			"comment":      "8",
+		},
+	},
+	"high-contrast": {
+		Name:        "high-contrast",
+		Description: "Maximum-contrast dark palette with thick focus borders",
+		Border:      "thick",
+		Palette: map[string]string{
+			"bg_bar":       "#000000",
+			"bg_surface":   "#161616",
+			"bg_selection": "#ffffff",
+			"fg_primary":   "#ffffff",
+			"fg_secondary": "#e6e6e6",
+			"fg_muted":     "#b8b8b8",
+			"fg_selection": "#000000",
+			"border":       "#9e9e9e",
+			"border_focus": "#00e5ff",
+			"accent":       "#00e5ff",
+			"accent_alt":   "#ff80ff",
+			"cyan":         "#5ce1ff",
+			"green":        "#4dff88",
+			"green_bg":     "#003314",
+			"yellow":       "#ffe047",
+			"yellow_bg":    "#332b00",
+			"orange":       "#ffaa33",
+			"red":          "#ff5c77",
+			"comment":      "#b8b8b8",
 		},
 	},
 }
@@ -495,8 +522,9 @@ func compileTheme(spec ThemeSpec) theme {
 	}
 
 	t := theme{
-		name:   spec.Name,
-		border: border,
+		name:    spec.Name,
+		isLight: isLightColor(tok("bg_bar"), tok("bg_surface")),
+		border:  border,
 
 		// Chrome
 		headerBar:       ov("header", applyColorFG(applyColorBG(lipgloss.NewStyle(), tok("bg_bar")), tok("fg_primary")).Padding(0, 1)),
@@ -516,6 +544,8 @@ func compileTheme(spec ThemeSpec) theme {
 
 		// Help / Tiles / Suggestions
 		helpBox:        ov("help.box", box("border_focus").Padding(0, 1)),
+		modelPickerBox: ov("models.box", box("border_focus").Padding(0, 1)),
+		settingsBox:    ov("settings.box", box("border_focus").Padding(0, 1)),
 		helpTitle:      ov("help.title", fg("accent").Bold(true)),
 		helpTabActive:  ov("help.tab.active", applyColorFG(applyColorBG(lipgloss.NewStyle(), tok("bg_surface")), tok("cyan")).Bold(true).Padding(0, 1)),
 		helpTabIdle:    ov("help.tab.idle", fg("fg_muted").Padding(0, 1)),
@@ -534,6 +564,9 @@ func compileTheme(spec ThemeSpec) theme {
 		// Chat / Thinking / Tools / Banners
 		userLabel:      ov("chat.user", fg("cyan").Bold(true)),
 		assistantLabel: ov("chat.assistant", fg("green").Bold(true)),
+		chatThinkSummary: ov("chat.thinking.summary", fg("accent_alt")),
+		chatToolSummary:  ov("chat.tool.summary", fg("orange")),
+		chatRoundSep:     ov("chat.round.sep", fg("border")),
 		thinkingBlock:  ov("chat.thinking", applyColorBorderFG(fg("fg_muted").Italic(true).Border(lipgloss.NormalBorder(), false, false, false, true).PaddingLeft(1), tok("border"))),
 		thinkingProse:  ov("tile.thinking.prose", fg("fg_secondary").Italic(true)),
 		toolHeader:     ov("tool.header", fg("yellow").Bold(true)),
@@ -603,6 +636,20 @@ func compileTheme(spec ThemeSpec) theme {
 		mmNoteText:       ov("mermaid.note.text", fg("fg_secondary").Italic(true)),
 		mmCaption:        ov("mermaid.caption", fg("fg_muted").Italic(true)),
 	}
+
+	// Build cohesive user prompt band styles with zero ANSI-reset holes across the background.
+	bgSurf := tok("bg_surface")
+	if strings.HasPrefix(bgSurf, "#") {
+		t.hasUserPromptBG = true
+		t.userPromptPad = applyColorBG(lipgloss.NewStyle(), bgSurf)
+		t.userPromptPfx = ov("chat.user.prefix", applyColorBG(fg("cyan").Bold(true), bgSurf))
+		t.userPromptText = ov("chat.user.text", applyColorBG(fg("fg_primary"), bgSurf))
+	} else {
+		t.hasUserPromptBG = false
+		t.userPromptPad = fg("cyan").Bold(true)
+		t.userPromptPfx = ov("chat.user.prefix", fg("cyan").Bold(true))
+		t.userPromptText = ov("chat.user.text", fg("fg_primary"))
+	}
 	return t
 }
 
@@ -645,4 +692,25 @@ func colorTokenToSGR(c string, isBG bool) string {
 		return fmt.Sprintf("38;5;%d", idx)
 	}
 	return ""
+}
+
+// isLightColor reports whether the theme's background color token has light luminance.
+// Falls back to false (dark) for empty/terminal-default or ANSI-index tokens.
+func isLightColor(candidates ...string) bool {
+	for _, c := range candidates {
+		c = strings.TrimSpace(c)
+		if !strings.HasPrefix(c, "#") || len(c) != 7 {
+			continue
+		}
+		r, err1 := strconv.ParseUint(c[1:3], 16, 8)
+		g, err2 := strconv.ParseUint(c[3:5], 16, 8)
+		b, err3 := strconv.ParseUint(c[5:7], 16, 8)
+		if err1 != nil || err2 != nil || err3 != nil {
+			continue
+		}
+		// ITU-R BT.709 perceived luminance on 0..255 scale.
+		lum := 0.2126*float64(r) + 0.7152*float64(g) + 0.0722*float64(b)
+		return lum > 128
+	}
+	return false
 }

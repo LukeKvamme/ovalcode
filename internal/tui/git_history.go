@@ -36,16 +36,20 @@ func (a *App) updateGitHistoryKey(key string) (tea.Model, tea.Cmd) {
 
 // moveGitHistoryCursor moves between commit rows and skips Git's graph-only connector rows.
 func (a *App) moveGitHistoryCursor(delta int) {
-	if len(a.gitHistory) == 0 {
-		a.gitHistoryIdx = 0
+	if len(a.gitHistory) == 0 || delta == 0 {
+		if len(a.gitHistory) == 0 {
+			a.gitHistoryIdx = 0
+		}
 		return
 	}
 	step := 1
+	steps := delta
 	if delta < 0 {
 		step = -1
+		steps = -delta
 	}
 	next := a.gitHistoryIdx
-	for range max(1, delta) {
+	for range steps {
 		for {
 			next += step
 			if next < 0 || next >= len(a.gitHistory) {
@@ -58,8 +62,8 @@ func (a *App) moveGitHistoryCursor(delta int) {
 		if next < 0 || next >= len(a.gitHistory) {
 			return
 		}
+		a.gitHistoryIdx = next
 	}
-	a.gitHistoryIdx = next
 }
 
 func (a *App) renderGitHistoryTab(innerW, availH int) string {
@@ -140,13 +144,15 @@ func (a *App) renderGitHistoryRow(idx, innerW int) string {
 	shortSHA := entry.SHA[:min(7, len(entry.SHA))]
 	prefixWidth := lipgloss.Width(cursor) + lipgloss.Width(graph) + 1 + lipgloss.Width(shortSHA) + 1
 	subjectWidth := max(1, innerW-prefixWidth)
-	row := cursor + a.theme.helpKey.Render(graph) + " " +
-		a.theme.helpKey.Render(shortSHA) + " " +
-		a.theme.helpDesc.Render(truncateDisplayWidth(entry.Subject, subjectWidth))
+	var row string
 	if idx == a.gitHistoryIdx {
-		row = a.theme.suggestSel.Render(row)
+		row = cursor + a.theme.suggestSel.Render(graph+" "+shortSHA+" "+truncateDisplayWidth(entry.Subject, subjectWidth))
+	} else {
+		row = cursor + a.theme.helpKey.Render(graph) + " " +
+			a.theme.helpKey.Render(shortSHA) + " " +
+			a.theme.helpDesc.Render(truncateDisplayWidth(entry.Subject, subjectWidth))
 	}
-	return truncateDisplayWidth(row, innerW)
+	return row
 }
 
 func (a *App) gitHistoryRefLabels(entry git.HistoryEntry) []string {

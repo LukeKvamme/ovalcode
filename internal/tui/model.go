@@ -3,10 +3,6 @@ package tui
 import (
 	"context"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -23,7 +19,6 @@ import (
 	"github.com/LukeKvamme/ovalcode/internal/llm"
 	"github.com/LukeKvamme/ovalcode/internal/sandbox"
 	"github.com/LukeKvamme/ovalcode/internal/session"
-	"github.com/LukeKvamme/ovalcode/internal/version"
 )
 
 // EngineClient is the narrow frontend contract implemented by *core.Engine.
@@ -121,10 +116,11 @@ const (
 	entryThinking   entryKind = "thinking"
 	entryAssistant  entryKind = "assistant"
 	entryTool       entryKind = "tool"
-	entryInfo       entryKind = "info"
-	entryWarning    entryKind = "warning"
-	entryError      entryKind = "error"
-	entryCompaction entryKind = "compaction"
+	entryInfo        entryKind = "info"
+	entryWarning     entryKind = "warning"
+	entryError       entryKind = "error"
+	entryCompaction  entryKind = "compaction"
+	entryTurnSummary entryKind = "turn_summary"
 )
 
 type viewEntry struct {
@@ -138,6 +134,7 @@ type viewEntry struct {
 	running   bool
 	isError   bool
 	exitCode  int
+	startedAt time.Time
 	duration  time.Duration
 	truncated bool
 
@@ -148,24 +145,6 @@ type viewEntry struct {
 	cachedText     string
 	cachedRendered string
 }
-
-type suggestion struct {
-	label       string
-	description string
-	insertText  string
-	active      bool
-}
-
-var thinkingOptionDescs = map[string]string{
-	config.ThinkingAuto:   "model default",
-	config.ThinkingOff:    "disable reasoning / thinking",
-	config.ThinkingLow:    "light reasoning",
-	config.ThinkingMedium: "balanced reasoning",
-	config.ThinkingHigh:   "deep reasoning",
-	config.ThinkingMax:    "maximum reasoning effort",
-}
-
-var helpTabNames = []string{"Commands", "Keys", "Status", "Stats"}
 
 // RestartRequest describes the user-approved process restart requested by /refresh or /reload.
 // cmd/oval owns process replacement and engine shutdown.
@@ -227,9 +206,25 @@ type App struct {
 	usageEst        bool
 
 	turnActive       bool
+	turnStartedAt    time.Time
+	turnHasOutput    bool
+	turnToolCount    int
+	turnSnapInput    int
+	turnSnapOutput   int
+	turnSnapCacheRd  int
+	turnSnapCostUSD  float64
+	turnSnapModel    string
+	turnSnapEffort   string
+	turnAnyEst       bool
+	nowFn            func() time.Time // optional test hook for deterministic elapsed timer
+	toolTickActive   bool
 	compactCancel    context.CancelFunc
 	compactActive    bool
 	expandTools      bool
+	expandOverrides  map[uint64]bool
+	collapsedCode    map[string]bool
+	chatHits         []hitRegion
+	toolsHits        []hitRegion
 	followBottom     bool
 	followThinking   bool
 	followTools      bool
@@ -237,6 +232,10 @@ type App struct {
 	helpTab          int
 	showThinkingTile bool
 	showToolsTile    bool
+	reducedMotion    bool
+	compactDensity   bool
+	railPct          int // right-rail width percentage (0 -> default 44, clamped 25..65)
+	thinkingSplitPct int // Thinking tile height share when both tiles visible (0 -> 50, clamped 25..75)
 	focusedTile      string // "", "thinking", "tools"
 	lastCtrlC        time.Time
 
@@ -272,9 +271,12 @@ type App struct {
 	gitBranchIdx      int
 	gitBranchScroll   int
 	gitWTIdx          int
+	gitWTScroll       int
 	gitMsg            string
 	gitDiffOpen       bool
 	gitDiffTitle      string
+	gitDiffRaw        string
+	gitDiffWidth      int
 	gitDiffVP         viewport.Model
 	gitMode           string
 	gitInput          textinput.Model
@@ -289,27 +291,41 @@ type App struct {
 	gitBranchJumpName string
 	gitBranchJumpWT   string
 
-	pendingApproval *core.ApprovalRequestedEvent
+	pendingApproval    *core.ApprovalRequestedEvent
+	approvalReviewOpen bool
+	approvalVP         viewport.Model
+	approvalDiffW      int
 
-	suggestions      []suggestion
-	suggestIdx       int
-	suggestPicked    bool
-	suggestDismissed bool
-	lastPopupHeight  int
+	searchOpen      bool
+	searchMode      string // "", "transcript", "history"
+	searchInput     textinput.Model
+	searchMatches   []searchMatch
+	searchMatchIdx  int
+	historyMatches  []historySearchMatch
+	historyMatchIdx int
+
+	suggestions        []suggestion
+	suggestIdx         int
+	suggestPicked      bool
+	suggestDismissed   bool
+	lastPopupHeight    int
+	lastComposerHeight int
 
 	entries       []viewEntry
 	inputHistory  []string
 	historyCursor int
+	historyNav    composerHistoryState
 
-	pipeline           *streamPipeline
-	pipelineEvents     <-chan core.Event
-	pipelineSend       func(tea.Msg)
-	stopPipeline       func()
-	lastRenderVersion  uint64
-	lastRenderResetGen uint64
-	renderedToolCount  int
-	renderedToolRun    bool
-	renderedThinkLive  bool
+	pipeline            *streamPipeline
+	pipelineEvents      <-chan core.Event
+	pipelineSend        func(tea.Msg)
+	stopPipeline        func()
+	lastRenderVersion   uint64
+	lastRenderResetGen  uint64
+	renderedToolCount   int
+	renderedToolRun     bool
+	renderedToolElapsed time.Duration
+	renderedThinkLive   bool
 
 	paneRaw     map[string]string
 	sel         textSelection
@@ -349,14 +365,7 @@ func NewApp(eng EngineClient) *App {
 	}
 	th, loadedSpec := LoadTheme(globalDir, initThemeName)
 
-	taStyles := textarea.DefaultDarkStyles()
-	taStyles.Focused.CursorLine = lipgloss.NewStyle()
-	taStyles.Focused.EndOfBuffer = lipgloss.NewStyle()
-	taStyles.Focused.Prompt = th.composerPrompt
-	taStyles.Blurred.CursorLine = lipgloss.NewStyle()
-	taStyles.Blurred.EndOfBuffer = lipgloss.NewStyle()
-	taStyles.Blurred.Prompt = th.composerBlurPmt
-	ta.SetStyles(taStyles)
+	ta.SetStyles(composerStylesForTheme(th))
 	ta.Focus()
 
 	// SoftWrap is strictly disabled on all viewports because paneRenderer and Lip Gloss
@@ -389,9 +398,17 @@ func NewApp(eng EngineClient) *App {
 	gi.Placeholder = "Commit message..."
 	gi.SetWidth(36)
 
+	sr := textinput.New()
+	sr.Placeholder = "Find in chat..."
+	sr.SetWidth(32)
+
 	gdVP := viewport.New()
 	gdVP.SoftWrap = false
 	gdVP.MouseWheelEnabled = true
+
+	apVP := viewport.New()
+	apVP.SoftWrap = false
+	apVP.MouseWheelEnabled = true
 
 	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
 	sp.Style = th.spinnerStyle
@@ -406,9 +423,11 @@ func NewApp(eng EngineClient) *App {
 		toolsVP:          toolVP,
 		helpVP:           helpVP,
 		gitDiffVP:        gdVP,
+		approvalVP:       apVP,
 		modelFilter:      mf,
 		sessionFilter:    sf,
 		gitInput:         gi,
+		searchInput:      sr,
 		composer:         ta,
 		spin:             sp,
 		thinkingLevel:    config.ThinkingAuto,
@@ -479,10 +498,30 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case spinner.TickMsg:
+		if a.reducedMotion {
+			return a, nil
+		}
 		// Only animate the spinner in the 1-line footer; never rebuild viewport content on ticks.
 		var cmd tea.Cmd
 		a.spin, cmd = a.spin.Update(m)
 		return a, cmd
+
+	case toolTickMsg:
+		if !a.renderedToolRun && !a.hasRunningTool() {
+			a.toolTickActive = false
+			return a, nil
+		}
+		if a.pipeline != nil {
+			if a.pipeline.isAsync() {
+				a.pipeline.markRunningToolDirty()
+			} else {
+				a.pipeline.syncFromLegacyEntries(a.entries)
+				if frame, ok := a.pipeline.renderSync(a.runningToolDirtyMask()); ok {
+					a.applyRenderFrame(frame)
+				}
+			}
+		}
+		return a, toolTickCmd()
 
 	case renderDoneMsg:
 		a.applyRenderFrame(m)
@@ -493,15 +532,23 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a.handleCoreEvent(m.ev, m.preIngested)
+		var tickCmd tea.Cmd
+		if _, isToolStart := m.ev.(core.ToolCallStartedEvent); isToolStart && !a.toolTickActive {
+			a.toolTickActive = true
+			tickCmd = toolTickCmd()
+		}
 		if m.preIngested {
 			// Entry mutations & background render triggers were already handled by
 			// streamPipeline.ingestLoop. Refresh Help/Stats only on relevant control events.
 			if shouldRefreshHelpForEvent(m.ev) {
 				a.refreshHelpContent()
 			}
-			return a, nil
+			return a, tickCmd
 		}
 		a.refreshViewportForEvent(m.ev)
+		if tickCmd != nil {
+			return a, tea.Batch(waitForCoreEvent(a.eng.Events()), tickCmd)
+		}
 		return a, waitForCoreEvent(a.eng.Events())
 
 	case slashResultMsg:
@@ -560,9 +607,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a.gitDiffTitle = m.title
+		a.gitDiffRaw = m.diff
+		a.gitDiffWidth = max(16, a.gitDiffVP.Width())
 		a.gitDiffOpen = true
 		a.gitDiffVP.GotoTop()
-		a.gitDiffVP.SetContent(colorizeUnifiedDiff(m.diff, max(16, a.gitDiffVP.Width()), a.theme))
+		a.gitDiffVP.SetContent(colorizeUnifiedDiff(m.diff, a.gitDiffWidth, a.theme))
 		return a, nil
 
 	case gitPushPreviewMsg:
@@ -679,6 +728,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a.updateSessionPickerKey(m)
 		}
 
+		// When the inline transcript/history search bar is open, route keys directly to it.
+		if a.searchOpen {
+			return a.updateSearchKey(m)
+		}
+
 		// F2 cycles keyboard scroll focus between Composer -> Thinking -> Tools -> Composer.
 		if key == "f2" {
 			a.cycleTileFocus()
@@ -742,13 +796,14 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.suggestPicked = false
 				a.suggestDismissed = false
 				a.syncSuggestions()
+				a.syncComposerHeight()
 				return a, nil
 			case "enter":
 				if a.suggestPicked && a.suggestIdx >= 0 && a.suggestIdx < len(a.suggestions) {
 					chosen := strings.TrimSpace(a.suggestions[a.suggestIdx].insertText)
 					a.composer.Reset()
-					a.inputHistory = append(a.inputHistory, chosen)
-					a.historyCursor = len(a.inputHistory)
+					a.syncComposerHeight()
+					a.recordHistorySubmit(chosen)
 					a.suggestPicked = false
 					a.suggestDismissed = false
 					a.syncSuggestions()
@@ -810,6 +865,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if strings.TrimSpace(a.composer.Value()) != "" {
 				a.composer.Reset()
+				a.resetHistoryNav()
+				a.syncComposerHeight()
 				return a, nil
 			}
 			now := time.Now()
@@ -823,8 +880,45 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case "ctrl+o":
 			a.expandTools = !a.expandTools
+			clear(a.expandOverrides)
 			a.refreshViewport()
 			return a, nil
+
+		case "alt+t":
+			a.toggleLatestEntryOfKind(entryTool)
+			return a, nil
+
+		case "alt+r":
+			a.toggleLatestEntryOfKind(entryThinking)
+			return a, nil
+
+		case "ctrl+f":
+			a.openTranscriptSearch("")
+			return a, nil
+
+		case "ctrl+r":
+			a.openHistorySearch()
+			return a, nil
+
+		case "alt+[":
+			a.jumpUserTurn(-1)
+			return a, nil
+
+		case "alt+]":
+			a.jumpUserTurn(1)
+			return a, nil
+
+		case "alt+,":
+			return a, a.adjustRailPct(-5)
+
+		case "alt+.":
+			return a, a.adjustRailPct(5)
+
+		case "alt+-":
+			return a, a.adjustThinkingSplitPct(-5)
+
+		case "alt+=":
+			return a, a.adjustThinkingSplitPct(5)
 
 		case "pgup":
 			a.viewport.PageUp()
@@ -836,8 +930,21 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.followBottom = a.viewport.AtBottom()
 			return a, nil
 
+		case "alt+end":
+			a.viewport.GotoBottom()
+			a.followBottom = true
+			return a, nil
+
+		case "end":
+			if a.composer.Value() == "" {
+				a.viewport.GotoBottom()
+				a.followBottom = true
+				return a, nil
+			}
+
 		case "shift+enter", "alt+enter", "ctrl+j":
 			a.composer.InsertRune('\n')
+			a.syncComposerHeight()
 			return a, nil
 
 		case "enter":
@@ -846,11 +953,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return a, nil
 			}
 			a.composer.Reset()
+			a.syncComposerHeight()
 			a.suggestPicked = false
 			a.suggestDismissed = false
 			a.syncSuggestions()
-			a.inputHistory = append(a.inputHistory, text)
-			a.historyCursor = len(a.inputHistory)
+			a.recordHistorySubmit(text)
 
 			if strings.HasPrefix(text, "/") {
 				cmd := a.handleSlashCommand(text)
@@ -867,28 +974,18 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 
 		case "up":
-			if a.composer.Line() == 0 && len(a.inputHistory) > 0 && a.historyCursor > 0 {
-				a.historyCursor--
-				a.composer.SetValue(a.inputHistory[a.historyCursor])
-				a.composer.MoveToEnd()
+			if a.navigateHistoryUp() {
 				return a, nil
 			}
 
 		case "down":
-			if a.composer.Line() == a.composer.LineCount()-1 && len(a.inputHistory) > 0 && a.historyCursor < len(a.inputHistory) {
-				a.historyCursor++
-				if a.historyCursor == len(a.inputHistory) {
-					a.composer.Reset()
-				} else {
-					a.composer.SetValue(a.inputHistory[a.historyCursor])
-					a.composer.MoveToEnd()
-				}
+			if a.navigateHistoryDown() {
 				return a, nil
 			}
 		}
 	}
 
-	if a.gitOpen && (a.gitMode == "commit" || a.gitMode == "wt_add") {
+	if a.gitOpen && isGitTextInputMode(a.gitMode) {
 		var giCmd tea.Cmd
 		a.gitInput, giCmd = a.gitInput.Update(msg)
 		return a, giCmd
@@ -911,6 +1008,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.suggestDismissed = false
 		a.suggestPicked = false
 		a.syncSuggestions()
+		a.syncComposerHeight()
 	}
 	if taCmd != nil {
 		cmds = append(cmds, taCmd)
@@ -924,25 +1022,34 @@ func (a *App) View() tea.View {
 		content = "Initializing oval..."
 	} else {
 		header := a.renderHeader()
-		body := a.viewport.View()
-		if railW := a.rightRailWidth(); railW >= 26 {
-			rail := a.renderRightRail(railW, a.viewport.Height())
-			body = lipgloss.JoinHorizontal(lipgloss.Top, body, rail)
-		}
-		composerStyle := a.theme.composerFocus
-		if a.focusedTile != "" || a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen || a.gitOpen || a.pendingApproval != nil {
-			composerStyle = a.theme.composerBox
-		}
-		composer := composerStyle.Width(a.width).Render(a.composer.View())
 		footer := a.renderFooter()
-		parts := []string{header, body}
-		if a.pendingApproval != nil {
-			parts = append(parts, a.renderApprovalBanner())
-		} else if len(a.suggestions) > 0 {
-			parts = append(parts, a.renderSuggestionsPopup())
+		if a.pendingApproval != nil && a.approvalReviewOpen {
+			reviewH := max(6, a.height-2)
+			content = lipgloss.JoinVertical(lipgloss.Left, header, a.renderApprovalReview(a.width, reviewH), footer)
+		} else {
+			body := a.viewport.View()
+			if a.narrowDrawerActive() {
+				body = a.renderRightRail(a.width, a.viewport.Height())
+			} else if railW := a.rightRailWidth(); railW >= 26 {
+				rail := a.renderRightRail(railW, a.viewport.Height())
+				body = lipgloss.JoinHorizontal(lipgloss.Top, body, rail)
+			}
+			composerStyle := a.theme.composerFocus
+			if a.focusedTile != "" || a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen || a.gitOpen || a.pendingApproval != nil {
+				composerStyle = a.theme.composerBox
+			}
+			composer := composerStyle.Width(a.width).Render(a.composer.View())
+			parts := []string{header, body}
+			if a.pendingApproval != nil {
+				parts = append(parts, a.renderApprovalBanner())
+			} else if a.searchOpen {
+				parts = append(parts, a.renderSearchBar())
+			} else if len(a.suggestions) > 0 {
+				parts = append(parts, a.renderSuggestionsPopup())
+			}
+			parts = append(parts, composer, footer)
+			content = lipgloss.JoinVertical(lipgloss.Left, parts...)
 		}
-		parts = append(parts, composer, footer)
-		content = lipgloss.JoinVertical(lipgloss.Left, parts...)
 	}
 
 	v := tea.NewView(content)
@@ -952,12 +1059,67 @@ func (a *App) View() tea.View {
 	return v
 }
 
+func (a *App) hasModalDrawer() bool {
+	return a.helpOpen || a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen || a.gitOpen
+}
+
+func (a *App) narrowDrawerActive() bool {
+	return a.width > 0 && a.width < 68 && a.hasModalDrawer()
+}
+
+func (a *App) effectiveRailPct() int {
+	if a.railPct <= 0 {
+		return 44
+	}
+	return clampInt(a.railPct, 25, 65)
+}
+
+func (a *App) effectiveThinkingSplitPct() int {
+	if a.thinkingSplitPct <= 0 {
+		return 50
+	}
+	return clampInt(a.thinkingSplitPct, 25, 75)
+}
+
+func (a *App) thinkingTileHeight(totalH int) int {
+	if totalH <= 2 {
+		return max(1, totalH/2)
+	}
+	h := totalH * a.effectiveThinkingSplitPct() / 100
+	return clampInt(h, 3, max(3, totalH-3))
+}
+
+func (a *App) adjustRailPct(delta int) tea.Cmd {
+	next := clampInt(a.effectiveRailPct()+delta, 25, 65)
+	if next == a.effectiveRailPct() {
+		return nil
+	}
+	a.railPct = next
+	a.relayout()
+	return a.showToast(fmt.Sprintf("Rail width: %d%%", next))
+}
+
+func (a *App) adjustThinkingSplitPct(delta int) tea.Cmd {
+	next := clampInt(a.effectiveThinkingSplitPct()+delta, 25, 75)
+	if next == a.effectiveThinkingSplitPct() {
+		return nil
+	}
+	a.thinkingSplitPct = next
+	a.relayout()
+	return a.showToast(fmt.Sprintf("Thinking split: %d%%", next))
+}
+
 func (a *App) rightRailWidth() int {
-	if (!a.helpOpen && !a.modelPickerOpen && !a.settingsOpen && !a.sessionPickerOpen && !a.gitOpen && !a.showThinkingTile && !a.showToolsTile) || a.width < 68 {
+	if (!a.hasModalDrawer() && !a.showThinkingTile && !a.showToolsTile) || a.width < 68 {
 		return 0
 	}
-	// Give the right rail generous width (~44%, up to 72 cols) so Thinking prose & tool logs read cleanly.
-	w := min(72, max(40, a.width*44/100))
+	// Default ~44% (adjustable via Alt+, / Alt+.), capped cleanly so both panes remain legible.
+	pct := a.effectiveRailPct()
+	maxRail := max(72, a.width*pct/100)
+	w := min(maxRail, max(32, a.width*pct/100))
+	if a.railPct <= 0 {
+		w = min(72, max(40, a.width*pct/100))
+	}
 	minMain := 36
 	if a.width < 84 {
 		minMain = 30
@@ -970,48 +1132,6 @@ func (a *App) rightRailWidth() int {
 	}
 	return w
 }
-
-const maxSuggestionRows = 7
-
-type slashCmdMeta struct {
-	name       string
-	desc       string
-	insertText string // optional trailing space when arg is expected
-	primary    bool
-}
-
-var slashCommands = []slashCmdMeta{
-	{name: "/model", desc: "open multi-provider model picker or switch model", insertText: "/model", primary: true},
-	{name: "/effort", desc: "set thinking/effort level (auto, off, low, med, high, max)", insertText: "/effort ", primary: true},
-	{name: "/thinking", desc: "alias for /effort", insertText: "/thinking ", primary: false},
-	{name: "/sessions", desc: "search & switch past sessions (alias: /resume)", insertText: "/sessions", primary: true},
-	{name: "/resume", desc: "alias for /sessions", insertText: "/resume", primary: false},
-	{name: "/settings", desc: "toggle tiles, auto-resume, defaults & sandbox network", insertText: "/settings", primary: true},
-	{name: "/stats", desc: "cumulative session, project, sandbox & global cost/tokens", insertText: "/stats", primary: true},
-	{name: "/git", desc: "stage, diff, commit, sync, branches, worktrees & history graph", insertText: "/git", primary: true},
-	{name: "/sandbox", desc: "inspect sandbox status or toggle offline/online network", insertText: "/sandbox ", primary: true},
-	{name: "/copy", desc: "copy last agent turn output (/copy, /copy code, /copy all)", insertText: "/copy", primary: true},
-	{name: "/compact", desc: "compact now, or set auto-compact limit (e.g. /compact 70%)", insertText: "/compact", primary: true},
-	{name: "/new", desc: "start a fresh session", insertText: "/new", primary: true},
-	{name: "/help", desc: "toggle right-side help guide", insertText: "/help", primary: true},
-	{name: "/refresh", desc: "restart the oval process and resume this session (alias: /reload)", insertText: "/refresh", primary: true},
-	{name: "/quit", desc: "exit ovalcode cleanly", insertText: "/quit", primary: true},
-	{name: "/show-thinking", desc: "toggle right-side live Thinking tile", insertText: "/show-thinking ", primary: false},
-	{name: "/show-tools", desc: "toggle right-side live Tools tile", insertText: "/show-tools ", primary: false},
-	{name: "/default", desc: "save active model and/or effort as default", insertText: "/default ", primary: false},
-	{name: "/agent", desc: "list or switch .oval/agents.json persona", insertText: "/agent ", primary: false},
-	{name: "/clear", desc: "alias for /new", insertText: "/clear", primary: false},
-	{name: "/session", desc: "print current JSONL session ID & file path", insertText: "/session", primary: false},
-}
-
-func (a *App) popupHeight() int {
-	if len(a.suggestions) == 0 {
-		return 0
-	}
-	// Border top+bottom (2) + header hint line (1) + up to maxSuggestionRows option rows.
-	return 3 + min(len(a.suggestions), maxSuggestionRows)
-}
-
 func (a *App) layout() {
 	if a.width <= 0 || a.height <= 0 {
 		return
@@ -1019,29 +1139,46 @@ func (a *App) layout() {
 	headerH := 1
 	popupH := a.approvalBannerHeight()
 	if popupH == 0 {
+		popupH = a.searchBarHeight()
+	}
+	if popupH == 0 {
 		popupH = a.popupHeight()
 	}
-	composerH := 5 // 3 inner rows + top/bottom border
+	composerInnerH := a.desiredComposerInnerHeight()
+	composerH := composerInnerH + 2 // inner rows + top/bottom border
 	footerH := 1
 	vpHeight := max(4, a.height-headerH-popupH-composerH-footerH)
 
 	railW := a.rightRailWidth()
 	mainW := max(20, a.width-railW)
+	panelW := railW
+	if a.narrowDrawerActive() {
+		panelW = a.width
+	}
 
 	a.viewport.SetWidth(mainW)
 	a.viewport.SetHeight(vpHeight)
 
-	if railW > 0 {
-		innerW := max(12, railW-4)
+	if panelW > 0 {
+		innerW := max(12, panelW-4)
 		a.helpVP.SetWidth(innerW)
 		a.helpVP.SetHeight(max(1, vpHeight-5))
 		a.gitDiffVP.SetWidth(innerW)
 		a.gitDiffVP.SetHeight(max(3, vpHeight-10))
+		if a.gitDiffOpen && a.gitDiffRaw != "" {
+			diffW := max(16, innerW)
+			if diffW != a.gitDiffWidth {
+				a.gitDiffWidth = diffW
+				yOff := a.gitDiffVP.YOffset()
+				a.gitDiffVP.SetContent(colorizeUnifiedDiff(a.gitDiffRaw, diffW, a.theme))
+				a.gitDiffVP.SetYOffset(yOff)
+			}
+		}
 		a.modelFilter.SetWidth(max(12, innerW-10))
 		a.sessionFilter.SetWidth(max(12, innerW-10))
 		a.gitInput.SetWidth(max(12, innerW-4))
 		if a.showThinkingTile && a.showToolsTile {
-			topH := vpHeight / 2
+			topH := a.thinkingTileHeight(vpHeight)
 			botH := vpHeight - topH
 			a.thinkingVP.SetWidth(innerW)
 			a.thinkingVP.SetHeight(max(1, topH-3))
@@ -1056,8 +1193,50 @@ func (a *App) layout() {
 	}
 
 	a.composer.SetWidth(max(10, a.width-4))
-	a.composer.SetHeight(3)
+	a.composer.SetHeight(composerInnerH)
+	a.lastComposerHeight = composerInnerH
 	a.lastPopupHeight = popupH
+	if a.pendingApproval != nil && a.approvalReviewOpen {
+		a.layoutApprovalReview()
+	}
+}
+
+func (a *App) desiredComposerInnerHeight() int {
+	minRows := 3
+	if a.compactDensity {
+		minRows = 1
+	}
+	maxRows := 8
+	if a.height > 0 {
+		maxRows = min(8, max(minRows, a.height/4))
+	}
+	val := a.composer.Value()
+	if val == "" {
+		return minRows
+	}
+	textW := max(10, a.width-6) // border(2) + padding(2) + prompt(2)
+	rows := 0
+	for _, line := range strings.Split(val, "\n") {
+		lw := lipgloss.Width(line)
+		if lw == 0 {
+			rows++
+			continue
+		}
+		rows += (lw + textW - 1) / textW
+	}
+	return clampInt(rows, minRows, maxRows)
+}
+
+func (a *App) syncComposerHeight() {
+	if !a.ready {
+		return
+	}
+	if a.desiredComposerInnerHeight() != a.lastComposerHeight {
+		a.relayout()
+		if a.followBottom {
+			a.viewport.GotoBottom()
+		}
+	}
 }
 
 // relayout applies a UI layout change and immediately invalidates affected render panes.
@@ -1069,324 +1248,6 @@ func (a *App) relayout() {
 		a.pipeline.updateConfig(a.currentRenderConfig(), 0)
 	}
 }
-
-func (a *App) syncSuggestions() {
-	a.suggestions = a.computeSuggestions()
-	if a.suggestIdx >= len(a.suggestions) {
-		a.suggestIdx = 0
-	}
-	if a.popupHeight() != a.lastPopupHeight {
-		a.relayout()
-		a.refreshViewport()
-	}
-}
-
-func (a *App) computeSuggestions() []suggestion {
-	if a.suggestDismissed {
-		return nil
-	}
-	val := a.composer.Value()
-	if !strings.HasPrefix(val, "/") || strings.Contains(val, "\n") {
-		return nil
-	}
-
-	lower := strings.ToLower(val)
-
-	// /thinking or /effort -> show thinking/effort levels immediately!
-	for _, prefix := range []string{"/thinking", "/effort"} {
-		if lower == prefix || strings.HasPrefix(lower, prefix+" ") {
-			argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, prefix))
-			var out []suggestion
-			for _, lvl := range config.ThinkingLevels {
-				if argPrefix == "" || strings.HasPrefix(lvl, argPrefix) {
-					out = append(out, suggestion{
-						label:       lvl,
-						description: thinkingOptionDescs[lvl],
-						insertText:  prefix + " " + lvl,
-						active:      lvl == a.thinkingLevel,
-					})
-				}
-			}
-			return out
-		}
-	}
-
-	// /show-thinking and /show-tools -> show on / off toggles
-	for _, item := range []struct {
-		prefix  string
-		active  bool
-		onDesc  string
-		offDesc string
-	}{
-		{"/show-thinking", a.showThinkingTile, "stream live reasoning in right-side tile", "hide right-side thinking tile"},
-		{"/show-tools", a.showToolsTile, "stream live tool output in right-side tile", "hide right-side tools tile"},
-	} {
-		if lower == item.prefix || strings.HasPrefix(lower, item.prefix+" ") {
-			argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, item.prefix))
-			opts := []struct {
-				val  string
-				desc string
-				on   bool
-			}{
-				{"on", item.onDesc, item.active},
-				{"off", item.offDesc, !item.active},
-			}
-			var out []suggestion
-			for _, o := range opts {
-				if argPrefix == "" || strings.HasPrefix(o.val, argPrefix) {
-					out = append(out, suggestion{
-						label:       o.val,
-						description: o.desc,
-						insertText:  item.prefix + " " + o.val,
-						active:      o.on,
-					})
-				}
-			}
-			return out
-		}
-	}
-
-	// /default -> show what can be saved as default
-	if lower == "/default" || strings.HasPrefix(lower, "/default ") {
-		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/default"))
-		subs := []struct{ name, desc string }{
-			{"all", "save both active model & effort as default"},
-			{"model", "save active model as default in settings.json"},
-			{"effort", "save active thinking/effort as default"},
-			{"thinking", "alias for effort"},
-		}
-		var out []suggestion
-		for _, s := range subs {
-			if argPrefix == "" || strings.HasPrefix(s.name, argPrefix) {
-				out = append(out, suggestion{
-					label:       s.name,
-					description: s.desc,
-					insertText:  "/default " + s.name,
-				})
-			}
-		}
-		return out
-	}
-
-	// /compact <arg> -> show auto-compact threshold presets (bare "/compact" runs compaction immediately)
-	if strings.HasPrefix(lower, "/compact ") {
-		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/compact"))
-		argPrefix = strings.TrimSpace(strings.TrimPrefix(argPrefix, "auto"))
-		curPct := 0
-		if cfg := a.eng.Config(); cfg != nil {
-			curPct = cfg.Settings.Sessions.AutoCompactPercent
-		}
-		var out []suggestion
-		for _, pct := range config.AutoCompactPresets {
-			lbl := config.FormatAutoCompactPercent(pct)
-			desc := fmt.Sprintf("auto-compact at safe boundaries when context reaches ≥%d%%", pct)
-			if pct == 0 {
-				desc = "disable automatic compaction"
-			}
-			if argPrefix == "" || strings.HasPrefix(lbl, argPrefix) || strings.HasPrefix(strings.TrimSuffix(lbl, "%"), argPrefix) {
-				out = append(out, suggestion{
-					label:       lbl,
-					description: desc,
-					insertText:  "/compact " + lbl,
-					active:      pct == curPct,
-				})
-			}
-		}
-		return out
-	}
-
-	// /git <subcommand> -> show Git panel tabs
-	if strings.HasPrefix(lower, "/git ") {
-		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/git"))
-		subs := []struct{ name, desc string }{
-			{"changes", "stage, unstage, diff, discard & commit local changes"},
-			{"sync", "fetch, pull --ff-only, push & recent commit log"},
-			{"branches", "list, create, switch, diff, merge & delete local branches"},
-			{"worktrees", "create, merge-check & manage ~/.oval/worktrees"},
-		}
-		var out []suggestion
-		for _, s := range subs {
-			if argPrefix == "" || strings.HasPrefix(s.name, argPrefix) {
-				out = append(out, suggestion{
-					label:       s.name,
-					description: s.desc,
-					insertText:  "/git " + s.name,
-				})
-			}
-		}
-		return out
-	}
-
-	// /refresh and /reload restart the process and resume the current session.
-	for _, prefix := range []string{"/refresh", "/reload"} {
-		if lower == prefix || strings.HasPrefix(lower, prefix+" ") {
-			argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, prefix))
-			var out []suggestion
-			for _, name := range []string{"/refresh", "/reload"} {
-				if argPrefix == "" || strings.Contains(name, argPrefix) {
-					out = append(out, suggestion{label: name, description: "restart ovalcode and resume this session", insertText: name})
-				}
-			}
-			return out
-		}
-	}
-
-	// /sandbox -> show subcommands.
-	if lower == "/sandbox" || strings.HasPrefix(lower, "/sandbox ") {
-		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/sandbox"))
-		subs := []struct{ name, desc string }{
-			{"status", "inspect active OS-native sandbox backend & network policy"},
-			{"net offline", "block outbound network (deny_all; recommended)"},
-			{"net online", "allow outbound network (allow_all) for package downloads"},
-		}
-		var out []suggestion
-		for _, s := range subs {
-			if argPrefix == "" || strings.HasPrefix(s.name, argPrefix) {
-				out = append(out, suggestion{
-					label:       s.name,
-					description: s.desc,
-					insertText:  "/sandbox " + s.name,
-				})
-			}
-		}
-		return out
-	}
-
-	// /model -> show configured model profiles
-	if lower == "/model" || strings.HasPrefix(lower, "/model ") {
-		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/model"))
-		if cfg := a.eng.Config(); cfg != nil {
-			var out []suggestion
-			for _, name := range cfg.ModelNames() {
-				if argPrefix == "" || strings.Contains(strings.ToLower(name), argPrefix) {
-					prof, _ := cfg.Model(name)
-					out = append(out, suggestion{
-						label:       name,
-						description: prof.Model + " (" + prof.Dialect + ")",
-						insertText:  "/model " + name,
-						active:      name == a.modelProfile,
-					})
-				}
-			}
-			return out
-		}
-	}
-
-	// /copy -> show copy scopes when user adds a trailing space (pressing Enter on bare /copy copies last turn immediately).
-	if strings.HasPrefix(lower, "/copy ") {
-		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/copy"))
-		copyOpts := []struct{ label, desc, insert string }{
-			{"turn", "copy all assistant output since your last prompt (default)", "/copy"},
-			{"code", "copy the last fenced code block from the latest turn", "/copy code"},
-			{"all", "copy the full session conversation transcript", "/copy all"},
-		}
-		var out []suggestion
-		for _, o := range copyOpts {
-			if argPrefix == "" || strings.HasPrefix(o.label, argPrefix) {
-				out = append(out, suggestion{
-					label:       o.label,
-					description: o.desc,
-					insertText:  o.insert,
-				})
-			}
-		}
-		return out
-	}
-
-	// /agent -> show configured agent personas
-	if lower == "/agent" || strings.HasPrefix(lower, "/agent ") {
-		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/agent"))
-		if cfg := a.eng.Config(); cfg != nil {
-			var out []suggestion
-			for _, name := range cfg.AgentNames() {
-				if argPrefix == "" || strings.Contains(strings.ToLower(name), argPrefix) {
-					ag, _ := cfg.Agent(name)
-					out = append(out, suggestion{
-						label:       name,
-						description: ag.Description,
-						insertText:  "/agent " + name,
-						active:      name == a.agentName,
-					})
-				}
-			}
-			return out
-		}
-	}
-
-	// Top-level slash command prediction (e.g. "/", "/s", "/sessio", "/st", "/co").
-	if !strings.Contains(lower, " ") {
-		var prefixMatches, subMatches []suggestion
-		for _, c := range slashCommands {
-			if lower == "/" {
-				if c.primary {
-					prefixMatches = append(prefixMatches, suggestion{
-						label:       c.name,
-						description: c.desc,
-						insertText:  c.insertText,
-					})
-				}
-				continue
-			}
-			if lower == c.name {
-				// Exact match for a zero-arg command: keep showing it subtly only if there are longer siblings (e.g. /set -> /settings).
-				continue
-			}
-			if strings.HasPrefix(c.name, lower) {
-				prefixMatches = append(prefixMatches, suggestion{
-					label:       c.name,
-					description: c.desc,
-					insertText:  c.insertText,
-				})
-			} else if len(lower) >= 2 && strings.Contains(c.name, strings.TrimPrefix(lower, "/")) {
-				subMatches = append(subMatches, suggestion{
-					label:       c.name,
-					description: c.desc,
-					insertText:  c.insertText,
-				})
-			}
-		}
-		return append(prefixMatches, subMatches...)
-	}
-
-	return nil
-}
-
-func (a *App) renderSuggestionsPopup() string {
-	var lines []string
-	total := len(a.suggestions)
-	hdr := "Options  (↑/↓ pick • Tab fill • Enter apply • Esc close)"
-	if total > maxSuggestionRows {
-		hdr = fmt.Sprintf("Options (%d matches — ↑/↓ scroll • Tab fill • Enter apply • Esc close)", total)
-	}
-	lines = append(lines, a.theme.metaMuted.Render(hdr))
-
-	shown := min(total, maxSuggestionRows)
-	start := 0
-	if a.suggestPicked && a.suggestIdx >= shown {
-		start = a.suggestIdx - shown + 1
-	}
-	if start+shown > total {
-		start = max(0, total-shown)
-	}
-
-	for i := start; i < start+shown; i++ {
-		s := a.suggestions[i]
-		marker := "  "
-		if s.active {
-			marker = a.theme.suggestActive.Render("● ")
-		}
-		cursor := "  "
-		lbl := a.theme.suggestItem.Render(fmt.Sprintf("%-15s", s.label))
-		if a.suggestPicked && i == a.suggestIdx {
-			cursor = a.theme.suggestSel.Render("▸ ")
-			lbl = a.theme.suggestSel.Render(fmt.Sprintf("%-15s", s.label))
-		}
-		lines = append(lines, cursor+marker+lbl+" "+a.theme.metaMuted.Render(s.description))
-	}
-	w := max(10, a.width)
-	return a.theme.suggestBox.Width(w).Render(strings.Join(lines, "\n"))
-}
-
 func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 	// Update non-entry UI state / telemetry on the Bubble Tea thread.
 	switch e := ev.(type) {
@@ -1422,7 +1283,35 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 
 	case core.TurnStartedEvent:
 		a.turnActive = true
+		a.turnStartedAt = a.now()
+		a.turnHasOutput = false
+		a.turnToolCount = 0
+		a.turnSnapInput = a.totalInput
+		a.turnSnapOutput = a.totalOutput
+		a.turnSnapCacheRd = a.totalCacheRead
+		a.turnSnapCostUSD = a.totalCostUSD
+		a.turnSnapModel = a.modelName
+		if a.turnSnapModel == "" {
+			a.turnSnapModel = a.modelProfile
+		}
+		a.turnSnapEffort = a.thinkingLevel
+		a.turnAnyEst = false
 		a.refreshConfirm = false
+
+	case core.ToolCallStartedEvent:
+		if a.turnActive {
+			a.turnToolCount++
+		}
+
+	case core.ThinkingDeltaEvent:
+		if !preIngested && a.turnActive && e.Text != "" {
+			a.turnHasOutput = true
+		}
+
+	case core.TextDeltaEvent:
+		if !preIngested && a.turnActive && e.Text != "" {
+			a.turnHasOutput = true
+		}
 
 	case core.UsageUpdatedEvent:
 		a.contextUsed = e.ContextUsed
@@ -1446,6 +1335,9 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 			a.lastPromptTPS = e.PromptTPS
 		}
 		a.usageEst = e.Estimated
+		if a.turnActive && e.Estimated {
+			a.turnAnyEst = true
+		}
 
 	case core.ModelSwitchedEvent:
 		a.modelProfile = e.ProfileName
@@ -1463,6 +1355,11 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 
 	case core.SessionSwitchedEvent:
 		a.refreshConfirm = false
+		a.turnActive = false
+		a.turnStartedAt = time.Time{}
+		a.turnHasOutput = false
+		a.turnToolCount = 0
+		a.turnAnyEst = false
 		a.totalInput = e.Totals.InputTokens
 		a.totalOutput = e.Totals.OutputTokens
 		a.totalCacheRead = e.Totals.CacheReadTokens
@@ -1484,6 +1381,11 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 
 	case core.WorkspaceSwitchedEvent:
 		a.refreshConfirm = false
+		a.turnActive = false
+		a.turnStartedAt = time.Time{}
+		a.turnHasOutput = false
+		a.turnToolCount = 0
+		a.turnAnyEst = false
 		a.workspace = e.Workspace
 		a.branch = e.Branch
 		a.upstream = e.Upstream
@@ -1513,6 +1415,9 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 	case core.ApprovalRequestedEvent:
 		cp := e
 		a.pendingApproval = &cp
+		a.approvalReviewOpen = false
+		a.approvalDiffW = 0
+		a.approvalVP.SetContent("")
 		a.composer.Blur()
 		a.relayout()
 		if a.pipeline != nil {
@@ -1520,8 +1425,17 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 		}
 
 	case core.TurnFinishedEvent:
+		summary := a.buildTurnSummaryText()
 		a.turnActive = false
+		a.turnStartedAt = time.Time{}
+		a.turnHasOutput = false
+		a.turnToolCount = 0
+		a.turnAnyEst = false
 		a.refreshConfirm = false
+		if summary != "" {
+			// Append after ingesting TurnFinishedEvent below so the summary lands at the bottom of the turn.
+			defer a.appendLocalEntry(viewEntry{kind: entryTurnSummary, text: summary})
+		}
 	}
 
 	// Apply entry mutations into the lossless pipeline when not already pre-ingested by
@@ -1536,827 +1450,6 @@ func (a *App) handleCoreEvent(ev core.Event, preIngested bool) {
 		}
 	}
 }
-
-func shouldRefreshHelpForEvent(ev core.Event) bool {
-	switch ev.(type) {
-	case core.SessionReadyEvent, core.SandboxStatusEvent, core.UsageUpdatedEvent,
-		core.ModelSwitchedEvent, core.ThinkingChangedEvent, core.AgentSwitchedEvent,
-		core.SessionSwitchedEvent, core.WorkspaceSwitchedEvent, core.TurnFinishedEvent:
-		return true
-	default:
-		return false
-	}
-}
-
-func (a *App) handleRefreshCommand() tea.Cmd {
-	if a.refreshPending {
-		return nil
-	}
-	if a.pendingApproval != nil {
-		a.appendLocalEntry(viewEntry{kind: entryWarning, text: "Resolve the pending tool approval before refreshing."})
-		return nil
-	}
-	if a.turnActive && !a.refreshConfirm {
-		a.eng.CancelTurn()
-		a.refreshConfirm = true
-		a.appendLocalEntry(viewEntry{
-			kind: entryWarning,
-			text: "Refresh requested during an active turn. Turn cancelled. Run /refresh again to confirm the restart, or /quit to exit normally.",
-		})
-		return nil
-	}
-	a.refreshConfirm = false
-	if a.requestRestart == nil {
-		a.appendLocalEntry(viewEntry{kind: entryError, text: "Refresh is unavailable in this frontend."})
-		return nil
-	}
-	state := a.eng.RuntimeState()
-	request := RestartRequest{
-		WorkspaceDir: state.WorkspaceDir, GlobalDir: state.GlobalDir,
-		ResumeSessionPath: state.ResumeSessionPath, ModelProfile: state.ModelProfile,
-		ModelID: state.ModelID, AgentName: state.AgentName, ThinkingLevel: state.ThinkingLevel,
-		NetworkMode: state.NetworkMode, SandboxBackend: state.SandboxBackend,
-	}
-	a.refreshPending = true
-	cmd := a.requestRestart(request)
-	if cmd == nil {
-		a.refreshPending = false
-		a.appendLocalEntry(viewEntry{kind: entryError, text: "Refresh could not be started."})
-	}
-	return cmd
-}
-
-func (a *App) handleSlashCommand(raw string) tea.Cmd {
-	fields := strings.Fields(raw)
-	if len(fields) == 0 {
-		return nil
-	}
-	cmd := strings.ToLower(fields[0])
-	arg := strings.TrimSpace(strings.TrimPrefix(raw, fields[0]))
-
-	switch cmd {
-	case "/quit", "/exit":
-		return tea.Quit
-
-	case "/refresh", "/reload":
-		return a.handleRefreshCommand()
-
-	case "/help":
-		if a.helpOpen && a.helpTab == 0 {
-			a.helpOpen = false
-		} else {
-			a.helpOpen = true
-			a.helpTab = 0
-			a.closeModelPicker()
-			a.closeSettings()
-			a.closeSessionPicker()
-			a.closeGitPanel()
-		}
-		a.relayout()
-		if a.helpOpen {
-			a.helpVP.GotoTop()
-			a.refreshHelpContent()
-		}
-		return nil
-
-	case "/git":
-		sub := strings.ToLower(strings.TrimSpace(arg))
-		switch sub {
-		case "":
-			if a.gitOpen {
-				a.closeGitPanel()
-				return nil
-			}
-			return a.openGitPanel(0)
-		case "changes", "status", "diff":
-			return a.openGitPanel(0)
-		case "sync", "remote", "push", "pull", "fetch":
-			return a.openGitPanel(1)
-		case "branches", "branch", "br":
-			return a.openGitPanel(2)
-		case "worktrees", "worktree", "wt":
-			return a.openGitPanel(3)
-		case "history", "log", "tree", "graph":
-			return a.openGitPanel(4)
-		default:
-			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /git [changes|sync|branches|worktrees|history]"})
-			return nil
-		}
-
-	case "/copy":
-		return a.handleCopyCommand(arg)
-
-	case "/settings", "/set":
-		if a.settingsOpen {
-			a.closeSettings()
-		} else {
-			a.openSettings()
-		}
-		return nil
-
-	case "/sessions", "/resume":
-		if a.sessionPickerOpen && arg == "" {
-			a.closeSessionPicker()
-		} else {
-			a.openSessionPicker(arg)
-		}
-		return nil
-
-	case "/stats":
-		if a.helpOpen && a.helpTab == 3 {
-			a.helpOpen = false
-		} else {
-			a.helpOpen = true
-			a.helpTab = 3
-			a.closeModelPicker()
-			a.closeSettings()
-			a.closeSessionPicker()
-			a.closeGitPanel()
-		}
-		a.relayout()
-		if a.helpOpen {
-			a.helpVP.GotoTop()
-			a.refreshHelpContent()
-		}
-		return nil
-
-	case "/show-thinking":
-		next, err := parseToggleArg(arg, a.showThinkingTile)
-		if err != nil {
-			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /show-thinking [on|off]"})
-			return nil
-		}
-		a.showThinkingTile = next
-		if next {
-			a.helpOpen = false
-			a.closeModelPicker()
-			a.followThinking = true
-		} else if a.focusedTile == "thinking" {
-			a.setTileFocus("")
-		}
-		a.relayout()
-		return nil
-
-	case "/show-tools":
-		next, err := parseToggleArg(arg, a.showToolsTile)
-		if err != nil {
-			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /show-tools [on|off]"})
-			return nil
-		}
-		a.showToolsTile = next
-		if next {
-			a.helpOpen = false
-			a.closeModelPicker()
-			a.followTools = true
-		} else if a.focusedTile == "tools" {
-			a.setTileFocus("")
-		}
-		a.relayout()
-		return nil
-
-	case "/thinking", "/effort":
-		if arg == "" {
-			a.appendLocalEntry(viewEntry{
-				kind: entryInfo,
-				text: fmt.Sprintf("Current thinking/effort: %s\nUsage: /thinking <level> or /effort <level>\nLevels: %s\n(Use /default effort to save as default)",
-					a.thinkingLevel, strings.Join(config.ThinkingLevels, ", ")),
-			})
-			return nil
-		}
-		if err := a.eng.SetThinking(arg); err != nil {
-			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
-		}
-		return nil
-
-	case "/default":
-		sub := strings.ToLower(strings.TrimSpace(arg))
-		switch sub {
-		case "", "all":
-			if _, err := a.eng.SaveDefaults(); err != nil {
-				a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
-			}
-		case "model":
-			if _, err := a.eng.SaveDefaultModel(); err != nil {
-				a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
-			}
-		case "thinking", "effort":
-			if _, err := a.eng.SaveDefaultThinking(); err != nil {
-				a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
-			}
-		default:
-			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /default [all|model|effort|thinking]"})
-		}
-		return nil
-
-	case "/model":
-		if arg == "" {
-			return a.openModelPicker()
-		}
-		if strings.EqualFold(arg, "default") || strings.EqualFold(arg, "set-default") {
-			if _, err := a.eng.SaveDefaultModel(); err != nil {
-				a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
-			}
-			return nil
-		}
-		if err := a.eng.SwitchModel(arg); err != nil {
-			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
-		}
-		return nil
-
-	case "/agent":
-		if arg == "" {
-			cfg := a.eng.Config()
-			names := cfg.AgentNames()
-			var lines []string
-			lines = append(lines, fmt.Sprintf("Active agent: %s", a.agentName))
-			for _, n := range names {
-				ag, _ := cfg.Agent(n)
-				line := "  - " + n
-				if ag.Description != "" {
-					line += ": " + ag.Description
-				}
-				lines = append(lines, line)
-			}
-			a.appendLocalEntry(viewEntry{kind: entryInfo, text: strings.Join(lines, "\n")})
-			return nil
-		}
-		if err := a.eng.SwitchAgent(arg); err != nil {
-			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
-		}
-		return nil
-
-	case "/sandbox":
-		return a.handleSandboxSlashCommand(cmd, arg)
-
-	case "/compact":
-		if arg == "" {
-			if a.turnActive || a.compactActive {
-				a.appendLocalEntry(viewEntry{kind: entryError, text: "A turn or compaction is already in progress."})
-				return nil
-			}
-			ctx, cancel := context.WithCancel(context.Background())
-			a.compactCancel = cancel
-			a.compactActive = true
-			a.appendLocalEntry(viewEntry{kind: entryInfo, text: "Compacting conversation history... (Ctrl+C to cancel)"})
-			return func() tea.Msg {
-				defer cancel()
-				if err := a.eng.CompactHistory(ctx); err != nil {
-					return slashResultMsg{err: err, compaction: true}
-				}
-				return slashResultMsg{compaction: true}
-			}
-		}
-		sub := strings.ToLower(strings.TrimSpace(arg))
-		if sub == "auto" || sub == "status" {
-			cur := 0
-			if cfg := a.eng.Config(); cfg != nil {
-				cur = cfg.Settings.Sessions.AutoCompactPercent
-			}
-			a.appendLocalEntry(viewEntry{
-				kind: entryInfo,
-				text: fmt.Sprintf("Auto-compact threshold: %s (set with /compact 70%%, /compact off, or /settings)", config.FormatAutoCompactPercent(cur)),
-			})
-			return nil
-		}
-		rawThreshold := strings.TrimSpace(strings.TrimPrefix(sub, "auto"))
-		pct, err := config.ParseAutoCompactPercent(rawThreshold)
-		if err != nil {
-			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
-			return nil
-		}
-		if err := a.eng.SetAutoCompactPercent(pct); err != nil {
-			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
-			return nil
-		}
-		if pct == 0 {
-			a.appendLocalEntry(viewEntry{kind: entryInfo, text: "Auto-compact disabled (saved to ~/.oval/settings.json)."})
-		} else {
-			a.appendLocalEntry(viewEntry{kind: entryInfo, text: fmt.Sprintf("Auto-compact set to %d%% — conversation will auto-compact at a safe boundary when context reaches ≥%d%% (saved to ~/.oval/settings.json).", pct, pct)})
-		}
-		return nil
-
-	case "/session":
-		id, path, count := a.eng.SessionInfo()
-		a.appendLocalEntry(viewEntry{
-			kind: entryInfo,
-			text: fmt.Sprintf("Session ID: %s\nTranscript: %s\nActive messages: %d", id, path, count),
-		})
-		return nil
-
-	case "/new", "/clear":
-		if err := a.eng.ClearHistory(); err != nil {
-			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
-			return nil
-		}
-		a.clearLocalEntries()
-		return nil
-
-	default:
-		a.appendLocalEntry(viewEntry{
-			kind: entryError,
-			text: fmt.Sprintf("Unknown command %q. Type /help for the side guide.", cmd),
-		})
-		return nil
-	}
-}
-
-func (a *App) handleSandboxSlashCommand(_, arg string) tea.Cmd {
-	parts := strings.Fields(strings.ToLower(strings.TrimSpace(arg)))
-	sub := ""
-	subArg := ""
-	if len(parts) > 0 {
-		sub = parts[0]
-	}
-	if len(parts) > 1 {
-		subArg = parts[1]
-	}
-	switch sub {
-	case "", "status":
-		return func() tea.Msg {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			st, err := a.eng.SandboxStatus(ctx)
-			if err != nil {
-				return slashResultMsg{err: err}
-			}
-			extra := ""
-			if st.Message != "" {
-				extra = " — " + st.Message
-			}
-			return slashResultMsg{output: fmt.Sprintf("Sandbox: backend=%s, state=%s, network=%s (id=%s)%s",
-				st.Backend, st.State, st.NetworkMode, st.DisplayName, extra)}
-		}
-	case "net", "network":
-		var policy string
-		switch subArg {
-		case "offline", "off", "deny", "deny_all", "deny-all":
-			policy = config.NetworkPolicyDenyAll
-		case "online", "on", "allow", "allow_all", "allow-all":
-			policy = config.NetworkPolicyAllowAll
-		default:
-			a.appendLocalEntry(viewEntry{
-				kind: entryInfo,
-				text: fmt.Sprintf("Current sandbox network policy: %s\nUsage: /sandbox net <offline|online>", a.networkMode),
-			})
-			return nil
-		}
-		if err := a.eng.SetSandboxNetwork(policy); err != nil {
-			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
-			return nil
-		}
-		a.networkMode = policy
-		a.appendLocalEntry(viewEntry{kind: entryInfo, text: fmt.Sprintf("Sandbox network policy set to %s (saved to ~/.oval/settings.json).", policy)})
-		return nil
-	default:
-		a.appendLocalEntry(viewEntry{
-			kind: entryError,
-			text: "Usage: /sandbox [status | net offline | net online]",
-		})
-		return nil
-	}
-}
-
-func (a *App) renderHeader() string {
-	brand := a.theme.brand.Render("ovalcode")
-
-	branchText := "no-git"
-	if a.branch != "" {
-		prefix := ""
-		if a.isWorktree {
-			prefix = "wt:"
-		}
-		branchText = prefix + a.branch
-		if a.dirtyTree {
-			branchText += "*"
-		}
-		if a.ahead > 0 {
-			branchText += fmt.Sprintf(" ↑%d", a.ahead)
-		}
-		if a.behind > 0 {
-			branchText += fmt.Sprintf(" ↓%d", a.behind)
-		}
-	}
-	branchPart := a.theme.metaMuted.Render("git:" + truncatePlain(branchText, 24))
-
-	var sandboxPart string
-	switch {
-	case a.sandboxBackend == sandbox.BackendNone || a.sandboxStatus == "unsandboxed":
-		sandboxPart = a.theme.warnBanner.Render("⚠ UNSANDBOXED")
-	case a.sandboxStatus == "running":
-		backendLbl := string(a.sandboxBackend)
-		if backendLbl == "" {
-			backendLbl = "sandbox"
-		}
-		netTag := "offline"
-		if a.networkMode == config.NetworkPolicyAllowAll {
-			netTag = "online"
-		}
-		sandboxPart = a.theme.statusRunning.Render(fmt.Sprintf("● %s (%s)", backendLbl, netTag))
-	default:
-		sandboxPart = a.theme.statusStopped.Render("○ " + a.sandboxStatus)
-	}
-
-	modelDisplay := a.modelName
-	if modelDisplay == "" {
-		modelDisplay = a.modelProfile
-	}
-	modelPart := a.theme.modelPill.Render(truncatePlain(modelDisplay, 32))
-
-	effortVal := a.thinkingLevel
-	if effortVal == "" {
-		effortVal = config.ThinkingAuto
-	}
-	effortPart := a.theme.effortPill.Render("effort:" + effortVal)
-
-	sep := a.theme.metaMuted.Render(" │ ")
-	parts := []string{brand, branchPart, sandboxPart, modelPart + " " + effortPart}
-	line := strings.Join(parts, sep)
-	return a.theme.headerBar.Width(a.width).MaxWidth(a.width).MaxHeight(1).Render(line)
-}
-
-func (a *App) renderFooter() string {
-	var segs []string
-
-	// 1. Cumulative session tokens + cache hit % + API cost ($)
-	prefix := ""
-	if a.usageEst {
-		prefix = "~"
-	}
-	inOut := fmt.Sprintf("↑%s%s ↓%s", prefix, formatK(a.totalInput), formatK(a.totalOutput))
-	if a.totalCacheRead > 0 && a.totalInput > 0 {
-		cachePct := (a.totalCacheRead * 100) / a.totalInput
-		inOut += fmt.Sprintf(" R%d%%", cachePct)
-	}
-	if a.totalCostUSD > 0 {
-		inOut += " " + formatCostUSD(a.totalCostUSD)
-	}
-	segs = append(segs, inOut)
-
-	// 2. Context window usage (% / limit)
-	if a.contextLimit > 0 {
-		pct := (a.contextUsed * 100) / a.contextLimit
-		segs = append(segs, fmt.Sprintf("%s/%s (%d%%)", formatK(a.contextUsed), formatCtxBadge(a.contextLimit), pct))
-	} else if a.contextUsed > 0 {
-		segs = append(segs, fmt.Sprintf("ctx:%s", formatK(a.contextUsed)))
-	}
-
-	// 3. Speed telemetry (TTFT & generation tok/s)
-	var speedParts []string
-	if a.lastTTFT > 0 {
-		speedParts = append(speedParts, formatDurationShort(a.lastTTFT))
-	}
-	if a.lastGenTPS > 0 {
-		speedParts = append(speedParts, fmt.Sprintf("%.0ft/s", a.lastGenTPS))
-	}
-	if len(speedParts) > 0 {
-		segs = append(segs, strings.Join(speedParts, " "))
-	}
-
-	// 4. Activity state
-	state := "Idle"
-	if a.turnActive {
-		state = a.spin.View() + " Working"
-	} else if a.compactActive {
-		state = a.spin.View() + " Compacting"
-	}
-	segs = append(segs, state)
-
-	// 5. Contextual key hint (or temporary copy/status toast)
-	if a.toastMsg != "" {
-		toastStyle := a.theme.statusRunning.Bold(true)
-		if strings.HasPrefix(a.toastMsg, "✖") {
-			toastStyle = a.theme.statusStopped.Bold(true)
-		} else if !strings.HasPrefix(a.toastMsg, "✓") {
-			toastStyle = a.theme.warnBanner
-		}
-		segs = append(segs, toastStyle.Render(a.toastMsg))
-	} else {
-		hint := "Ctrl+O tools • /copy • /settings • /help"
-		switch {
-		case a.sessionPickerOpen:
-			hint = "Type search • Enter resume • Ctrl+R refresh • Esc close"
-		case a.settingsOpen:
-			hint = "↑/↓ move • Space/Enter toggle • Esc close"
-		case a.modelPickerOpen:
-			hint = "Enter swap • Ctrl+D default • Esc close"
-		case a.helpOpen:
-			hint = "Tab tab • Esc close help"
-		case a.focusedTile != "":
-			hint = fmt.Sprintf("[%s scroll] ↑/↓ PgUp/PgDn • Esc back", a.focusedTile)
-		case a.showThinkingTile || a.showToolsTile:
-			hint = "Drag to copy • /copy • F2/Alt+↑↓ tile • /help"
-		}
-		segs = append(segs, hint)
-	}
-
-	line := strings.Join(segs, " │ ")
-	return a.theme.footerBar.Width(a.width).MaxWidth(a.width).MaxHeight(1).Render(line)
-}
-
-func (a *App) renderHelpDrawer(width, height int) string {
-	var tabs []string
-	for i, name := range helpTabNames {
-		if i == a.helpTab {
-			tabs = append(tabs, a.theme.helpTabActive.Render(name))
-		} else {
-			tabs = append(tabs, a.theme.helpTabIdle.Render(name))
-		}
-	}
-
-	content := lipgloss.JoinVertical(
-		lipgloss.Left,
-		a.theme.helpTitle.Render("Help")+"  "+a.theme.metaMuted.Render(version.Short()+" • Tab/←/→ switch • Esc close"),
-		strings.Join(tabs, " "),
-		"",
-		a.helpVP.View(),
-	)
-
-	return a.theme.helpBox.Width(width).Height(height).MaxHeight(height).Render(content)
-}
-
-func (a *App) refreshHelpContent() {
-	if !a.helpOpen {
-		return
-	}
-	innerW := max(1, a.helpVP.Width())
-	row := func(k, desc string) string {
-		return a.theme.helpKey.Width(innerW).Render(k) + "\n" +
-			a.theme.helpDesc.PaddingLeft(2).Width(innerW).Render(desc)
-	}
-
-	var body string
-	switch a.helpTab {
-	case 0: // Commands (tight primary surface; preferences & defaults live in /settings)
-		body = strings.Join([]string{
-			row("/model [name]", "Open multi-provider model picker or switch model (session-only)"),
-			row("/thinking [lvl] or /effort [lvl]", "Set thinking/effort level (auto, off, low, medium, high, max)"),
-			row("/sessions [query]  (or /resume)", "Search & switch between past sessions for this project"),
-			row("/settings", "Toggle Thinking/Tools tiles, auto-resume, defaults & sandbox network"),
-			row("/git [changes|sync|branches|worktrees|history]", "Stage, diff, commit, sync, branches, worktrees & history graph"),
-			row("/sandbox [status|net offline|net online]", "Inspect OS-native sandbox or toggle offline/online network"),
-			row("/copy [code|all]", "Copy all assistant output since your last prompt (or last code block / transcript)"),
-			row("/stats", "Cumulative Session / Project / Sandbox / Global cost & tokens"),
-			row("/compact [N%|off]", "Compact now, or set auto-compact threshold checked at turn/tool boundaries (e.g. /compact 70%)"),
-			row("/new  (or /clear)", "Start a fresh session"),
-			row("/help", "Toggle this side guide"),
-			row("/refresh (or /reload)", "Restart ovalcode and resume this session"),
-			row("/quit", "Exit ovalcode cleanly"),
-		}, "\n")
-	case 1: // Keys
-		body = strings.Join([]string{
-			row("Enter", "Send message or run /command"),
-			row("Shift+Enter  (or Ctrl+J)", "Insert newline"),
-			row("Ctrl+O", "Expand / collapse inline tool & thinking logs"),
-			row("Mouse Wheel", "Scroll Chat, Thinking, Tools, or Help pane under cursor"),
-			row("Click + Drag", "Highlight text within Chat, Thinking, Tools, or Help to auto-copy on release"),
-			row("F2  (or click tile)", "Cycle keyboard scroll focus (Chat ↔ Thinking ↔ Tools)"),
-			row("Alt+↑/↓ / Alt+PgUp/PgDn", "Scroll Thinking/Tools tile without leaving composer"),
-			row("PgUp / PgDn", "Scroll focused pane"),
-			row("Up / Down", "Input history, option picker, or focused tile scroll"),
-			row("Tab / ←/→", "Switch Help/Git tabs; fill option"),
-			row("Esc", "Close Help/Picker, exit tile scroll, or close popup"),
-			row("Ctrl+C", "Cancel turn/compaction; twice when idle exits ovalcode"),
-		}, "\n")
-	case 2: // Status
-		sessID, sessPath, msgCount := a.eng.SessionInfo()
-		modelDisp := a.modelName
-		if modelDisp == "" {
-			modelDisp = a.modelProfile
-		}
-		kv := func(k, v string) string {
-			return lipgloss.NewStyle().Width(innerW).Render(
-				a.theme.helpKey.Render(fmt.Sprintf("%-10s", k+":")) + " " + a.theme.helpDesc.Render(v),
-			)
-		}
-		tokensLine := fmt.Sprintf("in %s  out %s", formatK(a.totalInput), formatK(a.totalOutput))
-		if a.totalCacheRead > 0 && a.totalInput > 0 {
-			tokensLine += fmt.Sprintf("  cache %d%% (%s)", (a.totalCacheRead*100)/a.totalInput, formatK(a.totalCacheRead))
-		}
-		autoCompactPct := 0
-		if cfg := a.eng.Config(); cfg != nil {
-			autoCompactPct = cfg.Settings.Sessions.AutoCompactPercent
-		}
-		ctxLine := formatK(a.contextUsed)
-		if a.contextLimit > 0 {
-			ctxLine = fmt.Sprintf("%s / %s (%d%%)", formatK(a.contextUsed), formatCtxBadge(a.contextLimit), (a.contextUsed*100)/a.contextLimit)
-		}
-		if autoCompactPct > 0 {
-			ctxLine += fmt.Sprintf("  •  auto-compact @ %d%%", autoCompactPct)
-		}
-		var perfParts []string
-		if a.lastTTFT > 0 {
-			perfParts = append(perfParts, "TTFT "+formatDurationShort(a.lastTTFT))
-		}
-		if a.lastGenTPS > 0 {
-			perfParts = append(perfParts, fmt.Sprintf("gen %.1f t/s", a.lastGenTPS))
-		}
-		if a.lastPromptTPS > 0 {
-			perfParts = append(perfParts, fmt.Sprintf("pp %.1f t/s", a.lastPromptTPS))
-		}
-		perfLine := "—"
-		if len(perfParts) > 0 {
-			perfLine = strings.Join(perfParts, "  •  ")
-		}
-		promptLine := "built-in"
-		if cfg := a.eng.Config(); cfg != nil {
-			promptLine = cfg.PromptSummary(a.agentName)
-		}
-		rows := []string{
-			kv("Model", modelDisp),
-			kv("Profile", a.modelProfile),
-			kv("Effort", a.thinkingLevel),
-			kv("Agent", a.agentName),
-			kv("Prompt", promptLine),
-			kv("Tokens", tokensLine),
-			kv("Context", ctxLine),
-			kv("Speed", perfLine),
-		}
-		if a.totalCostUSD > 0 {
-			rows = append(rows, kv("Cost", formatCostUSD(a.totalCostUSD)))
-		}
-		rows = append(rows,
-			kv("Workspace", a.workspace),
-			kv("Sandbox", fmt.Sprintf("%s (%s, net=%s)", a.sandboxBackend, a.sandboxStatus, a.networkMode)),
-			kv("Tiles", fmt.Sprintf("thinking:%s  tools:%s", onOff(a.showThinkingTile), onOff(a.showToolsTile))),
-			kv("Session", fmt.Sprintf("%s (%d msgs)", sessID, msgCount)),
-			kv("File", sessPath),
-		)
-		body = strings.Join(rows, "\n")
-
-	case 3: // Stats (Session, Project/Sandbox, Global, Top Models)
-		body = a.renderStatsTab(innerW)
-	}
-
-	a.setPaneContent("help", fitPaneLines(body, a.helpVP.Width()))
-}
-
-func (a *App) renderStatsTab(innerW int) string {
-	section := func(title string) string {
-		return a.theme.helpTitle.Render(title)
-	}
-	fmtTotals := func(t session.Totals) string {
-		line := fmt.Sprintf("↑%s  ↓%s", formatK(t.InputTokens), formatK(t.OutputTokens))
-		if pct := t.CacheHitPercent(); pct > 0 {
-			line += fmt.Sprintf("  R%d%%", pct)
-		}
-		if t.CostUSD > 0 {
-			line += "  " + formatCostUSD(t.CostUSD)
-		}
-		if t.Sessions > 0 || t.Turns > 0 {
-			line += fmt.Sprintf("  (%ds / %dt)", t.Sessions, t.Turns)
-		}
-		return line
-	}
-
-	var parts []string
-
-	// 1. Current Session
-	sessTotals := session.Totals{
-		Sessions:         1,
-		InputTokens:      a.totalInput,
-		OutputTokens:     a.totalOutput,
-		CacheReadTokens:  a.totalCacheRead,
-		CacheWriteTokens: a.totalCacheWrite,
-		CostUSD:          a.totalCostUSD,
-	}
-	parts = append(parts, section("This Session"), "  "+a.theme.helpDesc.Render(fmtTotals(sessTotals)))
-
-	// 2. This Project / Sandbox
-	if wsRep, err := a.eng.WorkspaceStats(); err == nil && wsRep != nil {
-		parts = append(parts, "", section("This Project ("+filepath.Base(a.workspace)+")"))
-		parts = append(parts, "  "+a.theme.helpDesc.Render(fmtTotals(wsRep.Totals)))
-		if len(wsRep.Sandboxes) > 0 {
-			for _, sb := range wsRep.Sandboxes {
-				parts = append(parts, "  "+a.theme.metaMuted.Render("sandbox: "+truncatePlain(sb.Key, max(12, innerW-12))))
-				parts = append(parts, "    "+a.theme.helpDesc.Render(fmtTotals(sb.Totals)))
-			}
-		}
-	}
-
-	// 3. All-Time Global + Top Projects + Top Models
-	if glRep, err := a.eng.GlobalStats(); err == nil && glRep != nil {
-		parts = append(parts, "", section("All Projects (Global)"))
-		parts = append(parts, "  "+a.theme.helpDesc.Render(fmtTotals(glRep.Totals)))
-
-		if len(glRep.Projects) > 0 {
-			parts = append(parts, "", section("By Project"))
-			for i, p := range glRep.Projects {
-				if i >= 6 {
-					parts = append(parts, "  "+a.theme.metaMuted.Render(fmt.Sprintf("… +%d more (run `oval stats --all`)", len(glRep.Projects)-6)))
-					break
-				}
-				name := filepath.Base(p.Key)
-				parts = append(parts, "  "+a.theme.helpKey.Render(truncatePlain(name, max(12, innerW-4))))
-				parts = append(parts, "    "+a.theme.helpDesc.Render(fmtTotals(p.Totals)))
-			}
-		}
-
-		if len(glRep.Models) > 0 {
-			parts = append(parts, "", section("By Model"))
-			for i, m := range glRep.Models {
-				if i >= 6 {
-					break
-				}
-				parts = append(parts, "  "+a.theme.helpKey.Render(truncatePlain(m.Key, max(12, innerW-4))))
-				parts = append(parts, "    "+a.theme.helpDesc.Render(fmtTotals(m.Totals)))
-			}
-		}
-	}
-
-	parts = append(parts, "", a.theme.metaMuted.Width(innerW).Render("CLI: `oval stats` (project) or `oval stats --all` (global)"))
-	return lipgloss.NewStyle().Width(innerW).Render(strings.Join(parts, "\n"))
-}
-
-func (a *App) renderRightRail(width, height int) string {
-	if a.gitOpen {
-		return a.renderGitPanel(width, height)
-	}
-	if a.sessionPickerOpen {
-		return a.renderSessionPicker(width, height)
-	}
-	if a.settingsOpen {
-		return a.renderSettingsPanel(width, height)
-	}
-	if a.modelPickerOpen {
-		return a.renderModelPicker(width, height)
-	}
-	if a.helpOpen {
-		return a.renderHelpDrawer(width, height)
-	}
-	if a.showThinkingTile && a.showToolsTile {
-		topH := height / 2
-		botH := height - topH
-		return lipgloss.JoinVertical(
-			lipgloss.Left,
-			a.renderThinkingTile(width, topH),
-			a.renderToolsTile(width, botH),
-		)
-	}
-	if a.showThinkingTile {
-		return a.renderThinkingTile(width, height)
-	}
-	if a.showToolsTile {
-		return a.renderToolsTile(width, height)
-	}
-	return ""
-}
-
-func (a *App) renderThinkingTile(width, height int) string {
-	status := a.theme.metaMuted.Render("effort:" + a.thinkingLevel)
-	streamingThink := a.renderedThinkLive
-	if a.pipeline == nil || !a.pipeline.isAsync() {
-		streamingThink = a.turnActive && len(a.entries) > 0 && a.entries[len(a.entries)-1].kind == entryThinking
-	}
-	if !a.followThinking && a.thinkingVP.TotalLineCount() > a.thinkingVP.VisibleLineCount() {
-		pct := int(a.thinkingVP.ScrollPercent() * 100)
-		status = a.theme.warnBanner.Render(fmt.Sprintf("%d%% ↑", pct))
-	} else if streamingThink {
-		status = a.theme.statusRunning.Render("streaming…")
-	}
-	focusTag := ""
-	boxStyle := a.theme.tileBox
-	if a.focusedTile == "thinking" {
-		boxStyle = a.theme.tileBoxFocus
-		focusTag = "  " + a.theme.helpTitle.Render("[SCROLL]")
-	}
-	hdr := a.theme.tileTitleThink.Render("Thinking") + "  " + status + focusTag
-	content := lipgloss.JoinVertical(lipgloss.Left, hdr, a.thinkingVP.View())
-	return boxStyle.Width(width).Height(height).MaxHeight(height).Render(content)
-}
-
-func (a *App) renderToolsTile(width, height int) string {
-	count := a.renderedToolCount
-	running := a.renderedToolRun
-	if a.pipeline == nil || !a.pipeline.isAsync() {
-		count = 0
-		running = false
-		for _, ent := range a.entries {
-			if ent.kind == entryTool {
-				count++
-				if ent.running {
-					running = true
-				}
-			}
-		}
-	}
-	status := a.theme.metaMuted.Render(fmt.Sprintf("%d calls", count))
-	if !a.followTools && a.toolsVP.TotalLineCount() > a.toolsVP.VisibleLineCount() {
-		pct := int(a.toolsVP.ScrollPercent() * 100)
-		status = a.theme.warnBanner.Render(fmt.Sprintf("%d%% ↑", pct))
-	} else if running {
-		status = a.theme.toolHeader.Render("⋯ running")
-	}
-	focusTag := ""
-	boxStyle := a.theme.tileBox
-	if a.focusedTile == "tools" {
-		boxStyle = a.theme.tileBoxFocus
-		focusTag = "  " + a.theme.helpTitle.Render("[SCROLL]")
-	}
-	hdr := a.theme.tileTitleTools.Render("Tools") + "  " + status + focusTag
-	content := lipgloss.JoinVertical(lipgloss.Left, hdr, a.toolsVP.View())
-	return boxStyle.Width(width).Height(height).MaxHeight(height).Render(content)
-}
-
 func (a *App) currentRenderConfig() renderConfig {
 	railOpen := a.rightRailWidth() > 0
 	tilesVisible := railOpen && !a.helpOpen && !a.modelPickerOpen && !a.settingsOpen && !a.sessionPickerOpen && !a.gitOpen
@@ -2369,6 +1462,9 @@ func (a *App) currentRenderConfig() renderConfig {
 		showThinkingTile:   a.showThinkingTile && tilesVisible,
 		showToolsTile:      a.showToolsTile && tilesVisible,
 		expandTools:        a.expandTools,
+		expandOverrides:    cloneBoolMapUint64(a.expandOverrides),
+		collapsedCode:      cloneBoolMapString(a.collapsedCode),
+		compactDensity:     a.compactDensity,
 		turnActive:         a.turnActive,
 		thinkingLevel:      a.thinkingLevel,
 		theme:              a.theme,
@@ -2398,6 +1494,10 @@ func (a *App) clearLocalEntries() {
 		a.pipeline.clearEntries()
 	}
 	a.entries = nil
+	clear(a.expandOverrides)
+	clear(a.collapsedCode)
+	a.chatHits = nil
+	a.toolsHits = nil
 }
 
 func (a *App) currentEntriesSnapshot() []viewEntry {
@@ -2427,10 +1527,19 @@ func (a *App) applyRenderFrame(m renderDoneMsg) {
 	a.lastRenderVersion = m.version
 	a.renderedToolCount = m.toolCount
 	a.renderedToolRun = m.toolRunning
+	a.renderedToolElapsed = m.toolElapsed
 	a.renderedThinkLive = m.streamingThink
+	if a.turnActive && m.turnHasOutput {
+		a.turnHasOutput = true
+	}
 
 	if m.hasChat && m.chatW == a.viewport.Width() && !a.selectionHoldsPane("chat") {
 		a.setPaneContent("chat", m.chatOut)
+		a.chatHits = m.chatHits
+		if a.searchOpen && a.searchMode == "transcript" {
+			a.recomputeTranscriptMatches(false)
+			a.refreshSelectionPane("chat")
+		}
 		if a.followBottom {
 			a.viewport.GotoBottom()
 		}
@@ -2443,6 +1552,7 @@ func (a *App) applyRenderFrame(m renderDoneMsg) {
 	}
 	if m.hasTools && a.showToolsTile && tilesVisible && m.toolsW == a.toolsVP.Width() && !a.selectionHoldsPane("tools") {
 		a.setPaneContent("tools", m.toolsOut)
+		a.toolsHits = m.toolsHits
 		if a.followTools {
 			a.toolsVP.GotoBottom()
 		}
@@ -2548,28 +1658,35 @@ func waitForCoreEvent(ch <-chan core.Event) tea.Cmd {
 		return coreEventMsg{ev: ev, ok: ok}
 	}
 }
-
-func formatK(n int) string {
-	if n >= 1000 {
-		return fmt.Sprintf("%.1fk", float64(n)/1000.0)
-	}
-	return fmt.Sprintf("%d", n)
+func truncatePlain(s string, maxLen int) string {
+	return truncateDisplayWidth(s, maxLen)
 }
 
-func truncatePlain(s string, maxLen int) string {
-	if maxLen <= 3 || len(s) <= maxLen {
-		return s
+func isGitTextInputMode(mode string) bool {
+	return mode == "commit" || mode == "wt_add" || mode == "branch_add" || mode == "branch_add_base"
+}
+
+func composerStylesForTheme(th theme) textarea.Styles {
+	taStyles := textarea.DefaultDarkStyles()
+	if th.isLight {
+		taStyles = textarea.DefaultLightStyles()
 	}
-	return s[:maxLen-1] + "…"
+	taStyles.Focused.CursorLine = lipgloss.NewStyle()
+	taStyles.Focused.EndOfBuffer = lipgloss.NewStyle()
+	taStyles.Focused.Prompt = th.composerPrompt
+	taStyles.Blurred.CursorLine = lipgloss.NewStyle()
+	taStyles.Blurred.EndOfBuffer = lipgloss.NewStyle()
+	taStyles.Blurred.Prompt = th.composerBlurPmt
+	return taStyles
 }
 
 func parseToggleArg(arg string, current bool) (bool, error) {
-	switch strings.ToLower(strings.TrimSpace(arg)) {
+	switch canonicalOption(arg, toggleOptions) {
 	case "":
 		return !current, nil
-	case "on", "true", "1", "yes", "show":
+	case "on":
 		return true, nil
-	case "off", "false", "0", "no", "hide":
+	case "off":
 		return false, nil
 	default:
 		return current, fmt.Errorf("invalid toggle value %q", arg)
@@ -2583,729 +1700,87 @@ func onOff(b bool) string {
 	return "off"
 }
 
-func (a *App) openModelPicker() tea.Cmd {
-	a.helpOpen = false
-	a.settingsOpen = false
-	a.closeSessionPicker()
-	a.closeGitPanel()
-	a.modelPickerOpen = true
-	a.modelLoading = true
-	a.modelPickerIdx = 0
-	a.modelScrollTop = 0
-	a.modelFilter.Reset()
-	a.composer.Blur()
-	a.modelFilter.Focus()
+type toolTickMsg struct{}
 
-	// Populate immediately from configured profiles so the picker is responsive before probes finish.
-	if cfg := a.eng.Config(); cfg != nil {
-		cat := &core.ModelCatalog{}
-		for _, name := range cfg.ModelNames() {
-			p, _ := cfg.Model(name)
-			cat.Entries = append(cat.Entries, core.ModelCatalogEntry{
-				ProfileName:   name,
-				Dialect:       p.Dialect,
-				ModelID:       p.Model,
-				ContextWindow: p.EffectiveContextWindow(),
-				IsConfigured:  true,
-				IsActive:      name == a.modelProfile && p.Model == a.modelName,
-				IsDefault:     name == cfg.Settings.DefaultModel,
-			})
-		}
-		a.modelCatalog = cat
-	}
-
-	a.relayout()
-	return a.discoverModelsCmd()
+func toolTickCmd() tea.Cmd {
+	return tea.Tick(time.Second, func(time.Time) tea.Msg {
+		return toolTickMsg{}
+	})
 }
 
-func (a *App) closeModelPicker() {
-	if !a.modelPickerOpen {
-		return
+func (a *App) hasRunningTool() bool {
+	if a.pipeline != nil && a.pipeline.isAsync() {
+		return a.renderedToolRun
 	}
-	a.modelPickerOpen = false
-	a.modelLoading = false
-	a.modelFilter.Blur()
-	a.composer.Focus()
-	a.relayout()
-}
-
-func (a *App) discoverModelsCmd() tea.Cmd {
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-		defer cancel()
-		cat, err := a.eng.DiscoverAllModels(ctx)
-		return modelCatalogMsg{catalog: cat, err: err}
-	}
-}
-
-func (a *App) filteredCatalogEntries() []core.ModelCatalogEntry {
-	if a.modelCatalog == nil {
-		return nil
-	}
-	query := strings.ToLower(strings.TrimSpace(a.modelFilter.Value()))
-	if query == "" {
-		return a.modelCatalog.Entries
-	}
-	tokens := strings.Fields(query)
-	var out []core.ModelCatalogEntry
-	for _, entry := range a.modelCatalog.Entries {
-		haystack := strings.ToLower(entry.ProfileName + " " + entry.ModelID + " " + entry.Dialect)
-		matched := true
-		for _, tok := range tokens {
-			if !strings.Contains(haystack, tok) {
-				matched = false
-				break
-			}
+	for _, ent := range a.entries {
+		if ent.kind == entryTool && ent.running {
+			return true
 		}
-		if matched {
-			out = append(out, entry)
-		}
-	}
-	return out
-}
-
-func (a *App) modelPickerVisibleRows(height int) int {
-	// Border (2) + title (1) + providers line (1) + filter (1) + blank (1) + footer hint (1) = 7 overhead rows.
-	return max(3, height-7)
-}
-
-func (a *App) clampModelPickerCursor() {
-	entries := a.filteredCatalogEntries()
-	if len(entries) == 0 {
-		a.modelPickerIdx = 0
-		a.modelScrollTop = 0
-		return
-	}
-	if a.modelPickerIdx >= len(entries) {
-		a.modelPickerIdx = len(entries) - 1
-	}
-	if a.modelPickerIdx < 0 {
-		a.modelPickerIdx = 0
-	}
-	vis := a.modelPickerVisibleRows(a.viewport.Height())
-	if a.modelPickerIdx < a.modelScrollTop {
-		a.modelScrollTop = a.modelPickerIdx
-	}
-	if a.modelPickerIdx >= a.modelScrollTop+vis {
-		a.modelScrollTop = a.modelPickerIdx - vis + 1
-	}
-	if a.modelScrollTop < 0 {
-		a.modelScrollTop = 0
-	}
-}
-
-func (a *App) updateModelPickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	entries := a.filteredCatalogEntries()
-	vis := a.modelPickerVisibleRows(a.viewport.Height())
-
-	switch msg.String() {
-	case "esc":
-		a.closeModelPicker()
-		a.refreshViewport()
-		return a, nil
-
-	case "ctrl+c":
-		a.closeModelPicker()
-		a.refreshViewport()
-		return a, nil
-
-	case "ctrl+r":
-		a.modelLoading = true
-		return a, a.discoverModelsCmd()
-
-	case "down", "ctrl+n":
-		if len(entries) > 0 && a.modelPickerIdx < len(entries)-1 {
-			a.modelPickerIdx++
-			a.clampModelPickerCursor()
-		}
-		return a, nil
-
-	case "up", "ctrl+p":
-		if len(entries) > 0 && a.modelPickerIdx > 0 {
-			a.modelPickerIdx--
-			a.clampModelPickerCursor()
-		}
-		return a, nil
-
-	case "pgdown":
-		if len(entries) > 0 {
-			a.modelPickerIdx = min(len(entries)-1, a.modelPickerIdx+vis)
-			a.clampModelPickerCursor()
-		}
-		return a, nil
-
-	case "pgup":
-		if len(entries) > 0 {
-			a.modelPickerIdx = max(0, a.modelPickerIdx-vis)
-			a.clampModelPickerCursor()
-		}
-		return a, nil
-
-	case "enter":
-		if len(entries) == 0 {
-			return a, nil
-		}
-		chosen := entries[a.modelPickerIdx]
-		a.closeModelPicker()
-		if err := a.eng.SelectModel(chosen.ProfileName, chosen.ModelID); err != nil {
-			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
-		}
-		a.refreshViewport()
-		return a, nil
-
-	case "ctrl+d":
-		if len(entries) == 0 {
-			return a, nil
-		}
-		chosen := entries[a.modelPickerIdx]
-		a.closeModelPicker()
-		if err := a.eng.SelectModel(chosen.ProfileName, chosen.ModelID); err != nil {
-			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
-			a.refreshViewport()
-			return a, nil
-		}
-		if _, err := a.eng.SaveDefaultModel(); err != nil {
-			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
-		}
-		a.refreshViewport()
-		return a, nil
-	}
-
-	prev := a.modelFilter.Value()
-	var cmd tea.Cmd
-	a.modelFilter, cmd = a.modelFilter.Update(msg)
-	if a.modelFilter.Value() != prev {
-		a.modelPickerIdx = 0
-		a.modelScrollTop = 0
-		a.clampModelPickerCursor()
-	}
-	return a, cmd
-}
-
-func (a *App) renderModelPicker(width, height int) string {
-	innerW := max(20, width-4)
-	titleStatus := a.theme.metaMuted.Render(fmt.Sprintf("%d models", len(a.filteredCatalogEntries())))
-	if a.modelLoading {
-		titleStatus = a.theme.statusRunning.Render("discovering…")
-	}
-	title := a.theme.helpTitle.Render("Models") + "  " + titleStatus
-
-	// Provider health summary line (e.g. "openrouter:340 • local-omlx:4 • local-ollama:offline")
-	var provParts []string
-	if a.modelCatalog != nil {
-		for _, p := range a.modelCatalog.Providers {
-			if p.Reachable {
-				provParts = append(provParts, a.theme.statusRunning.Render(fmt.Sprintf("%s:%d", p.ProfileName, p.ModelCount)))
-			} else if p.Err != "" {
-				provParts = append(provParts, a.theme.metaMuted.Render(fmt.Sprintf("%s:%s", p.ProfileName, p.Err)))
-			} else {
-				provParts = append(provParts, a.theme.metaMuted.Render(p.ProfileName))
-			}
-		}
-	}
-	provLine := a.theme.metaMuted.Render("Configured profiles")
-	if len(provParts) > 0 {
-		provLine = lipgloss.NewStyle().MaxWidth(innerW).MaxHeight(1).Render(strings.Join(provParts, a.theme.metaMuted.Render(" • ")))
-	}
-
-	filterLine := a.theme.metaMuted.Render("Filter: ") + a.modelFilter.View()
-
-	entries := a.filteredCatalogEntries()
-	vis := a.modelPickerVisibleRows(height)
-	a.clampModelPickerCursor()
-
-	var rows []string
-	if len(entries) == 0 {
-		rows = append(rows, a.theme.metaMuted.Render("No matching models. Try clearing the filter or press Ctrl+R."))
-	} else {
-		end := min(len(entries), a.modelScrollTop+vis)
-		for i := a.modelScrollTop; i < end; i++ {
-			ent := entries[i]
-			cursor := "  "
-			if i == a.modelPickerIdx {
-				cursor = a.theme.suggestSel.Render("▸ ")
-			}
-
-			marker := "  "
-			switch {
-			case ent.IsActive && ent.IsDefault:
-				marker = a.theme.suggestActive.Render("★ ")
-			case ent.IsActive:
-				marker = a.theme.suggestActive.Render("● ")
-			case ent.IsDefault:
-				marker = a.theme.helpKey.Render("★ ")
-			}
-
-			tag := "[" + ent.ProfileName + "] "
-			ctxBadge := ""
-			if ent.ContextWindow > 0 {
-				ctxBadge = " " + formatCtxBadge(ent.ContextWindow)
-			}
-			availModelW := max(12, innerW-4-len(tag)-len(ctxBadge))
-			modelStr := truncatePlain(ent.ModelID, availModelW)
-
-			if i == a.modelPickerIdx {
-				rowStr := cursor + marker + a.theme.suggestSel.Render(tag+modelStr) + a.theme.metaMuted.Render(ctxBadge)
-				rows = append(rows, lipgloss.NewStyle().MaxWidth(innerW).MaxHeight(1).Render(rowStr))
-			} else {
-				rowStr := cursor + marker + a.theme.metaMuted.Render(tag) + a.theme.suggestItem.Render(modelStr) + a.theme.metaMuted.Render(ctxBadge)
-				rows = append(rows, lipgloss.NewStyle().MaxWidth(innerW).MaxHeight(1).Render(rowStr))
-			}
-		}
-	}
-
-	footerHint := a.theme.metaMuted.MaxWidth(innerW).MaxHeight(1).Render("Enter swap (session) • Ctrl+D set default • Ctrl+R refresh • Esc close")
-
-	// Pad empty rows so footer hint sits cleanly at the bottom of the drawer.
-	for len(rows) < vis {
-		rows = append(rows, "")
-	}
-
-	content := lipgloss.JoinVertical(
-		lipgloss.Left,
-		title,
-		provLine,
-		filterLine,
-		"",
-		strings.Join(rows, "\n"),
-		footerHint,
-	)
-
-	return a.theme.helpBox.Width(width).Height(height).MaxHeight(height).Render(content)
-}
-
-func formatCtxBadge(n int) string {
-	if n >= 1_000_000 {
-		return fmt.Sprintf("%.1fM", float64(n)/1_000_000.0)
-	}
-	if n >= 1000 {
-		return fmt.Sprintf("%dk", n/1000)
-	}
-	return fmt.Sprintf("%d", n)
-}
-
-func formatDurationShort(d time.Duration) string {
-	if d < time.Second {
-		return fmt.Sprintf("%dms", d.Milliseconds())
-	}
-	return fmt.Sprintf("%.1fs", d.Seconds())
-}
-
-func formatCostUSD(cost float64) string {
-	if cost < 0.01 {
-		return fmt.Sprintf("$%.4f", cost)
-	}
-	if cost < 1.0 {
-		return fmt.Sprintf("$%.3f", cost)
-	}
-	return fmt.Sprintf("$%.2f", cost)
-}
-
-func (a *App) hitTestRightRail(x, y int) string {
-	railW := a.rightRailWidth()
-	if railW <= 0 || x < a.viewport.Width() {
-		return ""
-	}
-	// Header occupies row 0; middle workspace spans rows [1 .. 1+viewport.Height()-1].
-	relY := y - 1
-	if relY < 0 || relY >= a.viewport.Height() {
-		return ""
-	}
-	if a.gitOpen {
-		return "git"
-	}
-	if a.sessionPickerOpen {
-		return "sessions"
-	}
-	if a.modelPickerOpen {
-		return "models"
-	}
-	if a.helpOpen {
-		return "help"
-	}
-	if a.showThinkingTile && a.showToolsTile {
-		if relY < a.viewport.Height()/2 {
-			return "thinking"
-		}
-		return "tools"
-	}
-	if a.showThinkingTile {
-		return "thinking"
-	}
-	if a.showToolsTile {
-		return "tools"
-	}
-	return ""
-}
-
-func (a *App) handleMouseWheel(m tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
-	pos := m.Mouse()
-	target := a.hitTestRightRail(pos.X, pos.Y)
-	var cmd tea.Cmd
-	switch target {
-	case "thinking":
-		a.thinkingVP, cmd = a.thinkingVP.Update(m)
-		a.followThinking = a.thinkingVP.AtBottom()
-		return a, cmd
-	case "tools":
-		a.toolsVP, cmd = a.toolsVP.Update(m)
-		a.followTools = a.toolsVP.AtBottom()
-		return a, cmd
-	case "help":
-		a.helpVP, cmd = a.helpVP.Update(m)
-		return a, cmd
-	case "git":
-		if a.gitDiffOpen {
-			a.gitDiffVP, cmd = a.gitDiffVP.Update(m)
-			return a, cmd
-		}
-		return a, nil
-	case "sessions":
-		items := a.filteredSessions()
-		if len(items) > 0 {
-			switch pos.Button {
-			case tea.MouseWheelUp:
-				a.sessionPickerIdx = max(0, a.sessionPickerIdx-1)
-			case tea.MouseWheelDown:
-				a.sessionPickerIdx = min(len(items)-1, a.sessionPickerIdx+1)
-			}
-			a.clampSessionPickerCursor()
-		}
-		return a, nil
-	case "models":
-		entries := a.filteredCatalogEntries()
-		if len(entries) > 0 {
-			switch pos.Button {
-			case tea.MouseWheelUp:
-				a.modelPickerIdx = max(0, a.modelPickerIdx-3)
-			case tea.MouseWheelDown:
-				a.modelPickerIdx = min(len(entries)-1, a.modelPickerIdx+3)
-			}
-			a.clampModelPickerCursor()
-		}
-		return a, nil
-	default:
-		a.viewport, cmd = a.viewport.Update(m)
-		a.followBottom = a.viewport.AtBottom()
-		return a, cmd
-	}
-}
-
-func (a *App) handleMouseClick(m tea.MouseClickMsg) {
-	if a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen || a.gitOpen || a.pendingApproval != nil {
-		return
-	}
-	pos := m.Mouse()
-	target := a.hitTestRightRail(pos.X, pos.Y)
-	switch target {
-	case "thinking", "tools":
-		a.setTileFocus(target)
-	default:
-		if a.focusedTile != "" {
-			a.setTileFocus("")
-		}
-	}
-}
-
-func (a *App) setTileFocus(target string) {
-	a.focusedTile = target
-	if target == "" {
-		a.composer.Focus()
-	} else {
-		a.composer.Blur()
-	}
-}
-
-func (a *App) cycleTileFocus() {
-	if a.helpOpen || a.modelPickerOpen || a.rightRailWidth() == 0 {
-		return
-	}
-	var order []string
-	order = append(order, "")
-	if a.showThinkingTile {
-		order = append(order, "thinking")
-	}
-	if a.showToolsTile {
-		order = append(order, "tools")
-	}
-	if len(order) <= 1 {
-		return
-	}
-	idx := 0
-	for i, name := range order {
-		if name == a.focusedTile {
-			idx = i
-			break
-		}
-	}
-	a.setTileFocus(order[(idx+1)%len(order)])
-}
-
-func (a *App) handleFocusedTileKey(key string) bool {
-	switch key {
-	case "esc":
-		a.setTileFocus("")
-		return true
-	case "up", "k":
-		a.scrollSideTile(a.focusedTile, "up")
-		return true
-	case "down", "j":
-		a.scrollSideTile(a.focusedTile, "down")
-		return true
-	case "pgup", "ctrl+u":
-		a.scrollSideTile(a.focusedTile, "pgup")
-		return true
-	case "pgdown", "ctrl+d":
-		a.scrollSideTile(a.focusedTile, "pgdown")
-		return true
-	case "home", "g":
-		a.scrollSideTile(a.focusedTile, "home")
-		return true
-	case "end", "G":
-		a.scrollSideTile(a.focusedTile, "end")
-		return true
 	}
 	return false
 }
 
-func (a *App) scrollSideTile(target, action string) {
-	var vp *viewport.Model
-	var follow *bool
-	switch target {
-	case "thinking":
-		vp = &a.thinkingVP
-		follow = &a.followThinking
-	case "tools":
-		vp = &a.toolsVP
-		follow = &a.followTools
-	default:
-		return
+func (a *App) runningToolDirtyMask() paneMask {
+	cfg := a.currentRenderConfig()
+	if cfg.showToolsTile && cfg.railOpen {
+		return paneTools
 	}
-
-	switch action {
-	case "up":
-		vp.ScrollUp(3)
-	case "down":
-		vp.ScrollDown(3)
-	case "pgup":
-		vp.PageUp()
-	case "pgdown":
-		vp.PageDown()
-	case "home":
-		vp.GotoTop()
-	case "end":
-		vp.GotoBottom()
-	}
-	*follow = vp.AtBottom()
+	return paneChat
 }
 
-const settingsBaseRowCount = 11
-
-func settingsTotalRows() int {
-	return settingsBaseRowCount
-}
-
-func (a *App) openSettings() {
-	a.helpOpen = false
-	a.closeModelPicker()
-	a.closeSessionPicker()
-	a.closeGitPanel()
-	a.setTileFocus("")
-	a.composer.Blur()
-	a.settingsOpen = true
-	a.settingsMsg = ""
-	a.relayout()
-}
-
-func (a *App) closeSettings() {
-	if !a.settingsOpen {
-		return
+func (a *App) buildTurnSummaryText() string {
+	if !a.turnActive {
+		return ""
 	}
-	a.settingsOpen = false
-	a.settingsMsg = ""
-	a.composer.Focus()
-	a.relayout()
-}
-
-func (a *App) updateSettingsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case "esc", "q", "ctrl+c":
-		a.closeSettings()
-		a.refreshViewport()
-		return a, nil
-	case "up", "k":
-		total := settingsTotalRows()
-		a.settingsIdx = (a.settingsIdx - 1 + total) % total
-		return a, nil
-	case "down", "j":
-		total := settingsTotalRows()
-		a.settingsIdx = (a.settingsIdx + 1) % total
-		return a, nil
-	case "left", "h":
-		cmd := a.applySettingRow(a.settingsIdx, -1, false)
-		a.refreshViewport()
-		return a, cmd
-	case "right", "l":
-		cmd := a.applySettingRow(a.settingsIdx, 1, false)
-		a.refreshViewport()
-		return a, cmd
-	case "space", "enter":
-		cmd := a.applySettingRow(a.settingsIdx, 1, true)
-		a.refreshViewport()
-		return a, cmd
+	dIn := max(0, a.totalInput-a.turnSnapInput)
+	dOut := max(0, a.totalOutput-a.turnSnapOutput)
+	dCR := max(0, a.totalCacheRead-a.turnSnapCacheRd)
+	dCost := a.totalCostUSD - a.turnSnapCostUSD
+	if dCost < 0 {
+		dCost = 0
 	}
-	return a, nil
-}
-
-func (a *App) applySettingRow(row, dir int, activate bool) tea.Cmd {
-	cfg := a.eng.Config()
-	switch row {
-	case 0: // Auto-resume last session
-		next := true
-		if cfg != nil {
-			next = !cfg.Settings.Sessions.AutoResume
-		}
-		if err := a.eng.SetAutoResume(next); err != nil {
-			a.settingsMsg = "✖ " + err.Error()
-			return nil
-		}
-		a.settingsMsg = fmt.Sprintf("✓ Auto-resume %s (saved to ~/.oval/settings.json)", onOff(next))
-
-	case 1: // Auto-compact threshold (off or preset %)
-		cur := 0
-		if cfg != nil {
-			cur = cfg.Settings.Sessions.AutoCompactPercent
-		}
-		next := stepAutoCompactPreset(cur, dir)
-		if err := a.eng.SetAutoCompactPercent(next); err != nil {
-			a.settingsMsg = "✖ " + err.Error()
-			return nil
-		}
-		if next == 0 {
-			a.settingsMsg = "✓ Auto-compact turned off (saved to ~/.oval/settings.json)"
-		} else {
-			a.settingsMsg = fmt.Sprintf("✓ Auto-compact set to %d%% at safe boundaries (saved)", next)
-		}
-
-	case 2: // Thinking side tile
-		a.showThinkingTile = !a.showThinkingTile
-		a.followThinking = true
-		if err := a.eng.SetUIPrefs(a.showThinkingTile, a.showToolsTile); err != nil {
-			a.settingsMsg = "✖ " + err.Error()
-			return nil
-		}
-		a.settingsMsg = fmt.Sprintf("✓ Thinking side tile %s (saved)", onOff(a.showThinkingTile))
-
-	case 3: // Tools side tile
-		a.showToolsTile = !a.showToolsTile
-		a.followTools = true
-		if err := a.eng.SetUIPrefs(a.showThinkingTile, a.showToolsTile); err != nil {
-			a.settingsMsg = "✖ " + err.Error()
-			return nil
-		}
-		a.settingsMsg = fmt.Sprintf("✓ Tools side tile %s (saved)", onOff(a.showToolsTile))
-
-	case 4: // Default thinking / effort level
-		levels := config.ThinkingLevels
-		curIdx := 0
-		for i, lvl := range levels {
-			if lvl == a.thinkingLevel {
-				curIdx = i
-				break
-			}
-		}
-		nextLvl := levels[(curIdx+dir+len(levels))%len(levels)]
-		if err := a.eng.SetThinking(nextLvl); err != nil {
-			a.settingsMsg = "✖ " + err.Error()
-			return nil
-		}
-		a.thinkingLevel = nextLvl
-		if _, err := a.eng.SaveDefaultThinking(); err != nil {
-			a.settingsMsg = "✖ " + err.Error()
-			return nil
-		}
-		a.settingsMsg = fmt.Sprintf("✓ Default effort set to %s (saved)", nextLvl)
-
-	case 5: // Sandbox network policy (deny_all offline vs allow_all online)
-		next := config.NetworkPolicyAllowAll
-		if cfg != nil && cfg.Settings.Sandbox.Network.DefaultPolicy == config.NetworkPolicyAllowAll {
-			next = config.NetworkPolicyDenyAll
-		}
-		if err := a.eng.SetSandboxNetwork(next); err != nil {
-			a.settingsMsg = "✖ " + err.Error()
-			return nil
-		}
-		a.networkMode = next
-		a.settingsMsg = fmt.Sprintf("✓ Sandbox network set to %s (applied & saved)", next)
-
-	case 6: // Save active model as default
-		if _, err := a.eng.SaveDefaultModel(); err != nil {
-			a.settingsMsg = "✖ " + err.Error()
-			return nil
-		}
-		a.settingsMsg = fmt.Sprintf("✓ Default model saved (%s / %s)", a.modelProfile, a.modelName)
-
-	case 7: // Agent persona
-		if cfg == nil {
-			return nil
-		}
-		names := cfg.AgentNames()
-		if len(names) <= 1 {
-			a.settingsMsg = "Only 1 agent defined in .oval/agents.json"
-			return nil
-		}
-		curIdx := 0
-		for i, n := range names {
-			if n == a.agentName {
-				curIdx = i
-				break
-			}
-		}
-		nextAgent := names[(curIdx+dir+len(names))%len(names)]
-		if err := a.eng.SwitchAgent(nextAgent); err != nil {
-			a.settingsMsg = "✖ " + err.Error()
-			return nil
-		}
-		a.agentName = nextAgent
-		a.settingsMsg = fmt.Sprintf("✓ Switched active agent to %s", nextAgent)
-
-	case 8: // Edit global ~/.oval/SYSTEM_PROMPT.md
-		if !activate {
-			return nil
-		}
-		return a.launchPromptEditor("global")
-
-	case 9: // Edit repo <workspace>/.oval/SYSTEM_PROMPT.md
-		if !activate {
-			return nil
-		}
-		return a.launchPromptEditor("repo")
-
-	case 10: // UI Theme (built-in presets + ~/.oval/themes/*.json)
-		globalDir := ""
-		if cfg != nil {
-			globalDir = cfg.GlobalDir
-		}
-		themes := AvailableThemes(globalDir)
-		if len(themes) == 0 {
-			return nil
-		}
-		curIdx := 0
-		for i, tm := range themes {
-			if tm.Name == a.themeName {
-				curIdx = i
-				break
-			}
-		}
-		next := themes[(curIdx+dir+len(themes))%len(themes)]
-		a.applyTheme(next.Name)
-		if err := a.eng.SetUITheme(next.Name); err != nil {
-			a.settingsMsg = "✖ " + err.Error()
-			return nil
-		}
-		a.settingsMsg = fmt.Sprintf("✓ Theme set to %s (saved)", next.Name)
+	var dur time.Duration
+	if !a.turnStartedAt.IsZero() {
+		dur = max(0, a.now().Sub(a.turnStartedAt))
 	}
-	return nil
+	if dIn == 0 && dOut == 0 && a.turnToolCount == 0 && dur == 0 {
+		return ""
+	}
+
+	var parts []string
+	if dur > 0 {
+		parts = append(parts, formatElapsed(dur))
+	}
+	if a.turnSnapModel != "" {
+		parts = append(parts, truncateDisplayWidth(a.turnSnapModel, 28))
+	}
+	if a.turnSnapEffort != "" {
+		parts = append(parts, "effort:"+a.turnSnapEffort)
+	}
+	if a.turnToolCount == 1 {
+		parts = append(parts, "1 tool")
+	} else if a.turnToolCount > 1 {
+		parts = append(parts, fmt.Sprintf("%d tools", a.turnToolCount))
+	}
+	if dIn > 0 || dOut > 0 {
+		prefix := ""
+		if a.turnAnyEst {
+			prefix = "~"
+		}
+		tok := fmt.Sprintf("↑%s%s ↓%s", prefix, formatK(dIn), formatK(dOut))
+		if dCR > 0 && dIn > 0 {
+			tok += fmt.Sprintf(" R%d%%", (dCR*100)/dIn)
+		}
+		parts = append(parts, tok)
+	}
+	if dCost > 0 {
+		prefix := ""
+		if a.turnAnyEst {
+			prefix = "~"
+		}
+		parts = append(parts, prefix+formatCostUSD(dCost))
+	}
+	return "── " + strings.Join(parts, " · ")
 }
 
 // applyTheme reloads and hot-swaps the active theme across all TUI components immediately.
@@ -3319,585 +1794,16 @@ func (a *App) applyTheme(name string) {
 	a.themeName = spec.Name
 	a.themeGen++
 
-	taStyles := textarea.DefaultDarkStyles()
-	taStyles.Focused.CursorLine = lipgloss.NewStyle()
-	taStyles.Focused.EndOfBuffer = lipgloss.NewStyle()
-	taStyles.Focused.Prompt = th.composerPrompt
-	taStyles.Blurred.CursorLine = lipgloss.NewStyle()
-	taStyles.Blurred.EndOfBuffer = lipgloss.NewStyle()
-	taStyles.Blurred.Prompt = th.composerBlurPmt
-	a.composer.SetStyles(taStyles)
+	a.composer.SetStyles(composerStylesForTheme(th))
 	a.spin.Style = th.spinnerStyle
-}
-
-func (a *App) launchPromptEditor(scope string) tea.Cmd {
-	cfg := a.eng.Config()
-	if cfg == nil {
-		a.settingsMsg = "✖ Configuration not loaded"
-		return nil
+	if a.gitDiffOpen && a.gitDiffRaw != "" {
+		a.gitDiffWidth = max(16, a.gitDiffVP.Width())
+		yOff := a.gitDiffVP.YOffset()
+		a.gitDiffVP.SetContent(colorizeUnifiedDiff(a.gitDiffRaw, a.gitDiffWidth, a.theme))
+		a.gitDiffVP.SetYOffset(yOff)
 	}
-	cmd, meta, err := preparePromptEdit(cfg, scope)
-	if err != nil {
-		a.settingsMsg = "✖ " + err.Error()
-		return nil
-	}
-	return tea.ExecProcess(cmd, func(execErr error) tea.Msg {
-		meta.err = execErr
-		return meta
-	})
-}
-
-func (a *App) handlePromptEdited(m promptEditedMsg) {
-	if m.err != nil {
-		if m.scope == "repo" && m.createdNew {
-			cleanupUnchangedPromptFile(m.path, m.seededContent)
-		}
-		a.settingsMsg = "✖ Editor exited with error: " + m.err.Error()
-		return
-	}
-	if m.scope == "repo" && m.createdNew {
-		if cleanupUnchangedPromptFile(m.path, m.seededContent) {
-			_, _ = a.eng.ReloadPrompts()
-			a.settingsMsg = "No changes — repo continues inheriting global SYSTEM_PROMPT.md"
-			return
-		}
-	}
-	summary, err := a.eng.ReloadPrompts()
-	if err != nil {
-		a.settingsMsg = "✖ Failed to reload prompt: " + err.Error()
-		return
-	}
-	a.settingsMsg = "✓ Prompt reloaded: " + summary
-}
-
-func preparePromptEdit(cfg *config.Resolved, scope string) (*exec.Cmd, promptEditedMsg, error) {
-	var (
-		path          string
-		createdNew    bool
-		seededContent string
-	)
-
-	switch scope {
-	case "global":
-		path = cfg.GlobalSystemPromptPath()
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return nil, promptEditedMsg{}, fmt.Errorf("create %s: %w", filepath.Dir(path), err)
-		}
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			seed := config.DefaultSystemPrompt
-			if strings.TrimSpace(cfg.GlobalSystemPrompt) != "" {
-				seed = strings.TrimSpace(cfg.GlobalSystemPrompt)
-			}
-			seededContent = seed + "\n"
-			if err := os.WriteFile(path, []byte(seededContent), 0o644); err != nil {
-				return nil, promptEditedMsg{}, fmt.Errorf("create %s: %w", path, err)
-			}
-			createdNew = true
-		}
-
-	case "repo":
-		path = cfg.RepoSystemPromptPath()
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-				return nil, promptEditedMsg{}, fmt.Errorf("create %s: %w", filepath.Dir(path), err)
-			}
-			seed := config.DefaultSystemPrompt
-			if strings.TrimSpace(cfg.GlobalSystemPrompt) != "" {
-				seed = strings.TrimSpace(cfg.GlobalSystemPrompt)
-			}
-			seededContent = seed + "\n"
-			if err := os.WriteFile(path, []byte(seededContent), 0o644); err != nil {
-				return nil, promptEditedMsg{}, fmt.Errorf("create %s: %w", path, err)
-			}
-			createdNew = true
-		}
-
-	default:
-		return nil, promptEditedMsg{}, fmt.Errorf("unknown prompt scope %q", scope)
-	}
-
-	cmd, err := resolveEditorCommand(path)
-	if err != nil {
-		if scope == "repo" && createdNew {
-			cleanupUnchangedPromptFile(path, seededContent)
-		}
-		return nil, promptEditedMsg{}, err
-	}
-	return cmd, promptEditedMsg{
-		scope:         scope,
-		path:          path,
-		createdNew:    createdNew,
-		seededContent: seededContent,
-	}, nil
-}
-
-func resolveEditorCommand(targetPath string) (*exec.Cmd, error) {
-	for _, envKey := range []string{"VISUAL", "EDITOR"} {
-		if raw := strings.TrimSpace(os.Getenv(envKey)); raw != "" {
-			parts := strings.Fields(raw)
-			if len(parts) > 0 {
-				args := append(parts[1:], targetPath)
-				return exec.Command(parts[0], args...), nil
-			}
-		}
-	}
-	candidates := []string{"nano", "vim", "vi"}
-	if runtime.GOOS == "windows" {
-		candidates = []string{"notepad", "code"}
-	}
-	for _, bin := range candidates {
-		if p, err := exec.LookPath(bin); err == nil {
-			return exec.Command(p, targetPath), nil
-		}
-	}
-	return nil, fmt.Errorf("no editor found — set $EDITOR (e.g. export EDITOR=nano)")
-}
-
-// cleanupUnchangedPromptFile deletes a newly seeded repo SYSTEM_PROMPT.md (and removes .oval/
-// only if it became empty) when the user closed the editor without making edits.
-func cleanupUnchangedPromptFile(path, seededContent string) bool {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return false
-	}
-	if strings.TrimSpace(string(data)) == "" || string(data) == seededContent {
-		_ = os.Remove(path)
-		_ = os.Remove(filepath.Dir(path)) // succeeds only if .oval/ is empty
-		return true
-	}
-	return false
-}
-
-func stepAutoCompactPreset(cur, dir int) int {
-	presets := config.AutoCompactPresets
-	if len(presets) == 0 {
-		return 0
-	}
-	for i, p := range presets {
-		if p == cur {
-			return presets[(i+dir+len(presets))%len(presets)]
-		}
-	}
-	if dir >= 0 {
-		for _, p := range presets {
-			if p > cur {
-				return p
-			}
-		}
-		return presets[0]
-	}
-	for i := len(presets) - 1; i >= 0; i-- {
-		if presets[i] < cur {
-			return presets[i]
-		}
-	}
-	return presets[len(presets)-1]
-}
-
-func (a *App) renderSettingsPanel(width, height int) string {
-	innerW := max(20, width-4)
-	cfg := a.eng.Config()
-
-	autoResume := false
-	autoCompactPct := 0
-	netPolicy := config.NetworkPolicyDenyAll
-	isDefaultModel := false
-	hasRepoPrompt := false
-	hasAgentsMD := false
-	if cfg != nil {
-		autoResume = cfg.Settings.Sessions.AutoResume
-		autoCompactPct = cfg.Settings.Sessions.AutoCompactPercent
-		hasRepoPrompt = cfg.HasRepoSystemPrompt()
-		hasAgentsMD = cfg.HasAgentsMD()
-		if cfg.Settings.Sandbox.Network.DefaultPolicy != "" {
-			netPolicy = cfg.Settings.Sandbox.Network.DefaultPolicy
-		}
-		if prof, ok := cfg.Model(cfg.Settings.DefaultModel); ok {
-			isDefaultModel = cfg.Settings.DefaultModel == a.modelProfile && prof.Model == a.modelName
-		}
-	}
-
-	badgeBool := func(v bool) string {
-		if v {
-			return a.theme.statusRunning.Render("[ ON  ]")
-		}
-		return a.theme.metaMuted.Render("[ OFF ]")
-	}
-	badgeVal := func(v string) string {
-		return a.theme.effortPill.Render(v)
-	}
-	autoCompactVal := a.theme.metaMuted.Render("[ OFF ]")
-	if autoCompactPct > 0 {
-		autoCompactVal = badgeVal(config.FormatAutoCompactPercent(autoCompactPct))
-	}
-	repoPromptVal := a.theme.metaMuted.Render("inherit ↗")
-	if hasRepoPrompt {
-		repoPromptVal = a.theme.statusRunning.Render("[ override ]")
-	}
-	repoPromptDesc := "Edit .oval/SYSTEM_PROMPT.md in $EDITOR (overrides global)"
-	if hasAgentsMD {
-		repoPromptDesc = "Edit .oval/SYSTEM_PROMPT.md (AGENTS.md auto-detected)"
-	}
-
-	defaultModelVal := badgeVal("save active")
-	if isDefaultModel {
-		defaultModelVal = a.theme.statusRunning.Render("★ saved")
-	}
-
-	type settingRow struct {
-		label string
-		value string
-		desc  string
-	}
-	rows := []settingRow{
-		{
-			label: "Auto-resume session",
-			value: badgeBool(autoResume),
-			desc:  "Resume latest workspace session on launch (`ov -n` starts fresh)",
-		},
-		{
-			label: "Auto-compact",
-			value: autoCompactVal,
-			desc:  "Auto-compact at safe boundaries at >= % context (←/→ or /compact 70%)",
-		},
-		{
-			label: "Thinking side tile",
-			value: badgeBool(a.showThinkingTile),
-			desc:  "Stream live model reasoning in right-side tile (persisted)",
-		},
-		{
-			label: "Tools side tile",
-			value: badgeBool(a.showToolsTile),
-			desc:  "Stream live tool commands & output in right-side tile (persisted)",
-		},
-		{
-			label: "Default effort",
-			value: badgeVal(a.thinkingLevel),
-			desc:  "Thinking/effort level saved on active profile (←/→ or Space)",
-		},
-		{
-			label: "Sandbox network",
-			value: badgeVal(netPolicy),
-			desc:  "deny_all blocks outbound/LAN (offline); allow_all permits package installs",
-		},
-		{
-			label: "Default model",
-			value: defaultModelVal,
-			desc:  fmt.Sprintf("Active: %s (Enter saves as default; /model picks)", truncatePlain(a.modelName, max(12, innerW-26))),
-		},
-		{
-			label: "Agent persona",
-			value: badgeVal(a.agentName),
-			desc:  "Cycle personas from .oval/agents.json",
-		},
-		{
-			label: "Global system prompt",
-			value: badgeVal("edit ↗"),
-			desc:  "Edit ~/.oval/SYSTEM_PROMPT.md in $EDITOR (live reload)",
-		},
-		{
-			label: "Repo system prompt",
-			value: repoPromptVal,
-			desc:  repoPromptDesc,
-		},
-		{
-			label: "Theme",
-			value: badgeVal(a.themeName),
-			desc:  "Live UI/Markdown/diagram theme (←/→ or ~/.oval/themes/*.json)",
-		},
-	}
-
-	// Window visible rows so small terminals never clip selected rows or the status footer.
-	availLines := max(4, height-6) // border(2) + title(2) + status(2)
-	rowsPerPage := max(2, availLines/2)
-	if a.settingsIdx < a.settingsScrollTop {
-		a.settingsScrollTop = a.settingsIdx
-	}
-	if a.settingsIdx >= a.settingsScrollTop+rowsPerPage {
-		a.settingsScrollTop = a.settingsIdx - rowsPerPage + 1
-	}
-	maxTop := max(0, len(rows)-rowsPerPage)
-	if a.settingsScrollTop > maxTop {
-		a.settingsScrollTop = maxTop
-	}
-	endIdx := min(len(rows), a.settingsScrollTop+rowsPerPage)
-
-	var rendered []string
-	for i := a.settingsScrollTop; i < endIdx; i++ {
-		r := rows[i]
-		cursor := "  "
-		lbl := a.theme.suggestItem.Render(fmt.Sprintf("%-21s", r.label))
-		if i == a.settingsIdx {
-			cursor = a.theme.suggestSel.Render("▸ ")
-			lbl = a.theme.suggestSel.Render(fmt.Sprintf("%-21s", r.label))
-		}
-		rendered = append(rendered, cursor+lbl+" "+r.value)
-		rendered = append(rendered, a.theme.metaMuted.PaddingLeft(4).Width(innerW).Render(truncatePlain(r.desc, max(12, innerW-4))))
-	}
-
-	scrollHint := ""
-	if len(rows) > rowsPerPage {
-		scrollHint = fmt.Sprintf("  (%d/%d)", a.settingsIdx+1, len(rows))
-	}
-
-	statusLine := a.theme.metaMuted.Render("Changes save automatically to ~/.oval/settings.json")
-	if a.settingsMsg != "" {
-		if strings.HasPrefix(a.settingsMsg, "✖") {
-			statusLine = a.theme.errBanner.Width(innerW).Render(a.settingsMsg)
-		} else {
-			statusLine = a.theme.statusRunning.Width(innerW).Render(a.settingsMsg)
-		}
-	}
-
-	content := lipgloss.JoinVertical(
-		lipgloss.Left,
-		a.theme.helpTitle.Render("Settings")+a.theme.metaMuted.Render(scrollHint+"  ↑/↓ • Enter/Space • Esc"),
-		"",
-		strings.Join(rendered, "\n"),
-		"",
-		statusLine,
-	)
-
-	return a.theme.helpBox.Width(width).Height(height).MaxHeight(height).Render(content)
-}
-
-func (a *App) openSessionPicker(initialQuery string) {
-	a.helpOpen = false
-	a.closeModelPicker()
-	a.closeSettings()
-	a.closeGitPanel()
-	a.setTileFocus("")
-	a.composer.Blur()
-	a.sessionPickerOpen = true
-	a.sessionPickerIdx = 0
-	a.sessionScrollTop = 0
-	a.sessionFilter.SetValue(strings.TrimSpace(initialQuery))
-	a.sessionFilter.CursorEnd()
-	a.sessionFilter.Focus()
-	a.reloadSessions()
-	a.relayout()
-}
-
-func (a *App) closeSessionPicker() {
-	if !a.sessionPickerOpen {
-		return
-	}
-	a.sessionPickerOpen = false
-	a.sessionFilter.Blur()
-	a.composer.Focus()
-	a.relayout()
-}
-
-func (a *App) reloadSessions() {
-	items, err := a.eng.ListSessions()
-	if err != nil {
-		a.appendLocalEntry(viewEntry{kind: entryError, text: "List sessions error: " + err.Error()})
-		a.sessionList = nil
-		return
-	}
-	a.sessionList = items
-	a.clampSessionPickerCursor()
-}
-
-func (a *App) filteredSessions() []session.Summary {
-	query := a.sessionFilter.Value()
-	if strings.TrimSpace(query) == "" {
-		return a.sessionList
-	}
-	var out []session.Summary
-	for _, s := range a.sessionList {
-		if s.MatchesQuery(query) {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
-func (a *App) sessionPickerVisibleCards(height int) int {
-	// Border (2) + title (1) + search (1) + blank (1) + footer (1) = 6 overhead rows; each card is 2 lines.
-	return max(2, (height-6)/2)
-}
-
-func (a *App) clampSessionPickerCursor() {
-	items := a.filteredSessions()
-	if len(items) == 0 {
-		a.sessionPickerIdx = 0
-		a.sessionScrollTop = 0
-		return
-	}
-	if a.sessionPickerIdx >= len(items) {
-		a.sessionPickerIdx = len(items) - 1
-	}
-	if a.sessionPickerIdx < 0 {
-		a.sessionPickerIdx = 0
-	}
-	vis := a.sessionPickerVisibleCards(a.viewport.Height())
-	if a.sessionPickerIdx < a.sessionScrollTop {
-		a.sessionScrollTop = a.sessionPickerIdx
-	}
-	if a.sessionPickerIdx >= a.sessionScrollTop+vis {
-		a.sessionScrollTop = a.sessionPickerIdx - vis + 1
-	}
-	if a.sessionScrollTop < 0 {
-		a.sessionScrollTop = 0
-	}
-}
-
-func (a *App) updateSessionPickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	items := a.filteredSessions()
-	vis := a.sessionPickerVisibleCards(a.viewport.Height())
-
-	switch msg.String() {
-	case "esc", "ctrl+c":
-		a.closeSessionPicker()
-		a.refreshViewport()
-		return a, nil
-
-	case "ctrl+r":
-		a.reloadSessions()
-		return a, nil
-
-	case "down", "ctrl+n":
-		if len(items) > 0 && a.sessionPickerIdx < len(items)-1 {
-			a.sessionPickerIdx++
-			a.clampSessionPickerCursor()
-		}
-		return a, nil
-
-	case "up", "ctrl+p":
-		if len(items) > 0 && a.sessionPickerIdx > 0 {
-			a.sessionPickerIdx--
-			a.clampSessionPickerCursor()
-		}
-		return a, nil
-
-	case "pgdown":
-		if len(items) > 0 {
-			a.sessionPickerIdx = min(len(items)-1, a.sessionPickerIdx+vis)
-			a.clampSessionPickerCursor()
-		}
-		return a, nil
-
-	case "pgup":
-		if len(items) > 0 {
-			a.sessionPickerIdx = max(0, a.sessionPickerIdx-vis)
-			a.clampSessionPickerCursor()
-		}
-		return a, nil
-
-	case "enter":
-		if len(items) == 0 {
-			return a, nil
-		}
-		chosen := items[a.sessionPickerIdx]
-		a.closeSessionPicker()
-		if err := a.eng.SwitchSession(chosen.Path); err != nil {
-			a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
-		}
-		a.refreshViewport()
-		return a, nil
-	}
-
-	prev := a.sessionFilter.Value()
-	var cmd tea.Cmd
-	a.sessionFilter, cmd = a.sessionFilter.Update(msg)
-	if a.sessionFilter.Value() != prev {
-		a.sessionPickerIdx = 0
-		a.sessionScrollTop = 0
-		a.clampSessionPickerCursor()
-	}
-	return a, cmd
-}
-
-func (a *App) renderSessionPicker(width, height int) string {
-	innerW := max(20, width-4)
-	items := a.filteredSessions()
-	activeID, activePath, _ := a.eng.SessionInfo()
-
-	title := a.theme.helpTitle.Render("Sessions") + "  " +
-		a.theme.metaMuted.Render(fmt.Sprintf("%d/%d in %s", len(items), len(a.sessionList), filepath.Base(a.workspace)))
-	searchLine := a.theme.metaMuted.Render("Search: ") + a.sessionFilter.View()
-
-	vis := a.sessionPickerVisibleCards(height)
-	a.clampSessionPickerCursor()
-
-	var rows []string
-	if len(items) == 0 {
-		rows = append(rows, a.theme.metaMuted.Render("No matching sessions. Clear search or start chatting!"))
-	} else {
-		end := min(len(items), a.sessionScrollTop+vis)
-		for i := a.sessionScrollTop; i < end; i++ {
-			s := items[i]
-			isCurrent := s.ID == activeID || (activePath != "" && s.Path == activePath)
-
-			cursor := "  "
-			if i == a.sessionPickerIdx {
-				cursor = a.theme.suggestSel.Render("▸ ")
-			}
-			marker := "  "
-			if isCurrent {
-				marker = a.theme.suggestActive.Render("● ")
-			}
-
-			preview := truncatePlain(s.Preview, max(12, innerW-5))
-			if i == a.sessionPickerIdx {
-				rows = append(rows, lipgloss.NewStyle().MaxWidth(innerW).MaxHeight(1).Render(cursor+marker+a.theme.suggestSel.Render(preview)))
-			} else {
-				rows = append(rows, lipgloss.NewStyle().MaxWidth(innerW).MaxHeight(1).Render(cursor+marker+a.theme.suggestItem.Render(preview)))
-			}
-
-			metaParts := []string{formatRelativeAge(s.ModTime)}
-			if s.Totals.Turns > 0 {
-				metaParts = append(metaParts, fmt.Sprintf("%dt", s.Totals.Turns))
-			} else {
-				metaParts = append(metaParts, fmt.Sprintf("%dm", s.MessageCount))
-			}
-			if s.Totals.InputTokens > 0 || s.Totals.OutputTokens > 0 {
-				metaParts = append(metaParts, fmt.Sprintf("↑%s ↓%s", formatK(s.Totals.InputTokens), formatK(s.Totals.OutputTokens)))
-			}
-			if s.Totals.CostUSD > 0 {
-				metaParts = append(metaParts, formatCostUSD(s.Totals.CostUSD))
-			}
-			if s.Model != "" {
-				metaParts = append(metaParts, truncatePlain(s.Model, 22))
-			}
-			metaLine := "    " + strings.Join(metaParts, " • ")
-			rows = append(rows, a.theme.metaMuted.MaxWidth(innerW).MaxHeight(1).Render(metaLine))
-		}
-	}
-
-	targetLines := vis * 2
-	for len(rows) < targetLines {
-		rows = append(rows, "")
-	}
-	footerHint := a.theme.metaMuted.MaxWidth(innerW).MaxHeight(1).Render("Enter resume • Type to search • Ctrl+R refresh • Esc close")
-
-	content := lipgloss.JoinVertical(
-		lipgloss.Left,
-		title,
-		searchLine,
-		"",
-		strings.Join(rows, "\n"),
-		footerHint,
-	)
-	return a.theme.helpBox.Width(width).Height(height).MaxHeight(height).Render(content)
-}
-
-func formatRelativeAge(t time.Time) string {
-	if t.IsZero() {
-		return "unknown"
-	}
-	d := time.Since(t)
-	switch {
-	case d < time.Minute:
-		return "just now"
-	case d < time.Hour:
-		return fmt.Sprintf("%dm ago", int(d.Minutes()))
-	case d < 24*time.Hour:
-		return fmt.Sprintf("%dh ago", int(d.Hours()))
-	case d < 7*24*time.Hour:
-		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
-	default:
-		return t.Format("Jan 2")
+	if a.pendingApproval != nil && a.approvalReviewOpen {
+		a.approvalDiffW = 0
+		a.layoutApprovalReview()
 	}
 }

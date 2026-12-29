@@ -157,4 +157,4 @@ One top-level slash command (`/git`, with optional shortcuts `/git changes`, `/g
 5. **`History` (Read-Only Organizational Graph)**
    - Runs bounded host-side `git log --all --graph` over local branches, remote-tracking branches, and tags (up to 200 commits), preserving forks and merges rather than showing only a linear recent list.
    - Shows commit SHA, subject, author/time, branch/remote/tag refs, and `wt:` labels for branches checked out in worktrees (including dirty markers).
-   - Keys: `↑`/`↓` select commits, `PgUp`/`PgDn` scroll, `r` refresh. This tab performs no Git mutations and does not switch branches or workspaces. `/git log`, `/git tree`, and `/git graph` are aliases.
+   - Keys: `↑`/`↓` select commits, `PgUp`/`PgDn` scroll, `r` refresh. This tab performs no Git mutations and does not switch branches or workspaces. `/git log`, `/git tree`, and `/git graph` are aliases; autocomplete matches these aliases but inserts canonical `/git history`.

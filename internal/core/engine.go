@@ -1823,7 +1823,7 @@ func (e *Engine) runTurn(ctx context.Context, turnID int, userText string, done 
 				CallID:      tc.ID,
 				Name:        tc.Name,
 				Target:      target,
-				ArgsPreview: formatArgsPreview(tc.Arguments),
+				ArgsPreview: formatToolArgsPreview(tc.Name, tc.Arguments),
 			})
 
 			// Approval policy hook (MVP defaults to "auto"; ready for tiered/strict policies).
@@ -1924,7 +1924,7 @@ func (e *Engine) emitStopReasonWarnings(stopReason string, textLen, thinkingLen 
 		if textLen == 0 && thinkingLen > 0 {
 			e.emit(WarningEvent{
 				Code:    "output_truncated",
-				Message: fmt.Sprintf("Response stopped mid-thinking at the max output token limit (%d tokens, stop_reason=%s) before emitting visible output. Lower /effort or unset/increase max_tokens in ~/.oval/settings.json.", outTok, stopReason),
+				Message: fmt.Sprintf("Response stopped mid-thinking at the max output token limit (%d tokens, stop_reason=%s) before emitting visible output. Lower /thinking or unset/increase max_tokens in ~/.oval/settings.json.", outTok, stopReason),
 			})
 		} else {
 			e.emit(WarningEvent{
@@ -2059,7 +2059,7 @@ func (e *Engine) buildApprovalEvent(ctx context.Context, tc llm.ToolCall, target
 		Kind:     "tool_call",
 		ToolName: tc.Name,
 		Target:   target,
-		Summary:  fmt.Sprintf("Run %s (%s): %s", tc.Name, target, formatArgsPreview(tc.Arguments)),
+		Summary:  fmt.Sprintf("Run %s (%s): %s", tc.Name, target, formatToolArgsPreview(tc.Name, tc.Arguments)),
 	}
 	switch tc.Name {
 	case "host_make":
@@ -2608,31 +2608,217 @@ func estimateHistoryTokens(msgs []llm.Message) int {
 }
 
 func formatArgsPreview(raw json.RawMessage) string {
+	return formatToolArgsPreview("", raw)
+}
+
+func formatToolArgsPreview(toolName string, raw json.RawMessage) string {
 	s := strings.TrimSpace(string(raw))
 	if s == "" || s == "{}" {
 		return ""
 	}
 	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err == nil {
-		// Show compact key=value pairs for common fields.
-		parts := make([]string, 0, len(m))
-		for _, key := range []string{"command", "path", "pattern", "workdir"} {
-			if v, ok := m[key]; ok {
-				parts = append(parts, fmt.Sprintf("%s=%q", key, fmt.Sprint(v)))
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return truncatePreviewRunes(flattenPreviewText(s), 80)
+	}
+
+	// Layer 2: prefer model-supplied short UI summary when present.
+	if sum := previewStringField(m, "summary"); sum != "" {
+		return truncatePreviewRunes(flattenPreviewText(sum), 80)
+	}
+
+	// Layer 1: deterministic tool-aware formatting (0ms, 0 tokens).
+	switch toolName {
+	case "bash":
+		cmd := cleanBashPreviewCommand(previewStringField(m, "command"))
+		if cmd != "" {
+			if wd := previewStringField(m, "workdir"); wd != "" && wd != "." {
+				return truncatePreviewRunes(fmt.Sprintf("%s (in %s)", cmd, wd), 80)
+			}
+			return truncatePreviewRunes(cmd, 80)
+		}
+	case "read_file":
+		if p := previewStringField(m, "path"); p != "" {
+			off := previewIntField(m, "offset")
+			lim := previewIntField(m, "limit")
+			switch {
+			case off > 0 && lim > 0:
+				return truncatePreviewRunes(fmt.Sprintf("read %s (L%d–%d)", p, off, off+lim-1), 80)
+			case off > 0:
+				return truncatePreviewRunes(fmt.Sprintf("read %s (L%d+)", p, off), 80)
+			case lim > 0:
+				return truncatePreviewRunes(fmt.Sprintf("read %s (first %d lines)", p, lim), 80)
+			default:
+				return truncatePreviewRunes("read "+p, 80)
 			}
 		}
-		if len(parts) > 0 {
-			joined := strings.Join(parts, " ")
-			if len(joined) > 90 {
-				return joined[:87] + "..."
+	case "write_file":
+		if p := previewStringField(m, "path"); p != "" {
+			if content, ok := m["content"].(string); ok && content != "" {
+				nLines := strings.Count(strings.TrimRight(content, "\n"), "\n") + 1
+				unit := "lines"
+				if nLines == 1 {
+					unit = "line"
+				}
+				return truncatePreviewRunes(fmt.Sprintf("write %s (%d %s)", p, nLines, unit), 80)
 			}
-			return joined
+			return truncatePreviewRunes("write "+p, 80)
+		}
+	case "edit_file":
+		if p := previewStringField(m, "path"); p != "" {
+			return truncatePreviewRunes("edit "+p, 80)
+		}
+	case "list_files":
+		p := previewStringField(m, "path")
+		if p == "" {
+			p = "."
+		}
+		return truncatePreviewRunes("list "+p, 80)
+	case "grep":
+		pat := previewStringField(m, "pattern")
+		p := previewStringField(m, "path")
+		glob := previewStringField(m, "glob")
+		if pat != "" {
+			out := fmt.Sprintf("search %q", pat)
+			if p != "" && p != "." {
+				out += " in " + p
+			}
+			if glob != "" {
+				out += " (" + glob + ")"
+			}
+			return truncatePreviewRunes(out, 80)
+		}
+	case "oval_docs":
+		act := previewStringField(m, "action")
+		if q := previewStringField(m, "query"); q != "" {
+			return truncatePreviewRunes(fmt.Sprintf("docs %s %q", act, q), 80)
+		}
+		if doc := previewStringField(m, "doc"); doc != "" {
+			return truncatePreviewRunes(fmt.Sprintf("docs %s %s", act, doc), 80)
+		}
+		if act != "" {
+			return truncatePreviewRunes("docs "+act, 80)
+		}
+	case "host_make":
+		if tgt := previewStringField(m, "target"); tgt != "" {
+			return truncatePreviewRunes("make "+tgt, 80)
+		}
+	case "git_diff":
+		p := previewStringField(m, "path")
+		if p == "" {
+			p = "all"
+		}
+		if staged, _ := m["staged"].(bool); staged {
+			return truncatePreviewRunes(p+" (staged)", 80)
+		}
+		return truncatePreviewRunes(p, 80)
+	case "git_stage":
+		verb := "stage"
+		if unstage, _ := m["unstage"].(bool); unstage {
+			verb = "unstage"
+		}
+		if all, _ := m["all"].(bool); all {
+			return verb + " all"
+		}
+		if rawPaths, ok := m["paths"].([]any); ok && len(rawPaths) > 0 {
+			paths := make([]string, 0, len(rawPaths))
+			for _, rp := range rawPaths {
+				if ps, ok := rp.(string); ok && strings.TrimSpace(ps) != "" {
+					paths = append(paths, strings.TrimSpace(ps))
+				}
+			}
+			if len(paths) > 0 {
+				return truncatePreviewRunes(verb+" "+strings.Join(paths, ", "), 80)
+			}
+		}
+		return verb
+	case "git_commit":
+		if msg := previewStringField(m, "message"); msg != "" {
+			firstLine, _, _ := strings.Cut(msg, "\n")
+			return truncatePreviewRunes(fmt.Sprintf("%q", strings.TrimSpace(firstLine)), 80)
+		}
+	case "git_fetch", "git_pull", "git_push":
+		remote := previewStringField(m, "remote")
+		branch := previewStringField(m, "branch")
+		parts := []string{}
+		if remote != "" {
+			parts = append(parts, remote)
+		}
+		if branch != "" {
+			parts = append(parts, branch)
+		}
+		return truncatePreviewRunes(strings.Join(parts, " "), 80)
+	case "git_branch_create":
+		name := previewStringField(m, "name")
+		base := previewStringField(m, "base_ref")
+		if name != "" && base != "" {
+			return truncatePreviewRunes(fmt.Sprintf("%s from %s", name, base), 80)
+		}
+		return truncatePreviewRunes(name, 80)
+	case "git_branch_switch", "git_branch_delete":
+		return truncatePreviewRunes(previewStringField(m, "name"), 80)
+	case "git_branch_merge":
+		return truncatePreviewRunes(previewStringField(m, "branch"), 80)
+	}
+
+	// Generic fallback for unknown/custom tools.
+	parts := make([]string, 0, len(m))
+	for _, key := range []string{"command", "path", "pattern", "workdir"} {
+		if v, ok := m[key]; ok {
+			parts = append(parts, fmt.Sprintf("%s=%q", key, flattenPreviewText(fmt.Sprint(v))))
 		}
 	}
-	if len(s) > 90 {
-		return s[:87] + "..."
+	if len(parts) > 0 {
+		return truncatePreviewRunes(strings.Join(parts, " "), 80)
 	}
-	return s
+	return truncatePreviewRunes(flattenPreviewText(s), 80)
+}
+
+func previewStringField(m map[string]any, key string) string {
+	v, ok := m[key].(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(v)
+}
+
+func previewIntField(m map[string]any, key string) int {
+	switch v := m[key].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	default:
+		return 0
+	}
+}
+
+func cleanBashPreviewCommand(cmd string) string {
+	cmd = flattenPreviewText(cmd)
+	// Strip trivial leading "cd <dir> && " boilerplate when displaying compact previews.
+	if strings.HasPrefix(cmd, "cd ") {
+		if idx := strings.Index(cmd, " && "); idx > 0 && idx+4 < len(cmd) {
+			cmd = strings.TrimSpace(cmd[idx+4:])
+		}
+	}
+	return cmd
+}
+
+func flattenPreviewText(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func truncatePreviewRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 1 {
+		return "…"
+	}
+	return string(r[:maxRunes-1]) + "…"
 }
 
 func summarizeToolResult(content string) string {

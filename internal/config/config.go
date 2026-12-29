@@ -144,24 +144,33 @@ type ModelProfile struct {
 // ThinkingLevels lists the canonical supported thinking/effort levels.
 var ThinkingLevels = []string{ThinkingAuto, ThinkingOff, ThinkingLow, ThinkingMedium, ThinkingHigh, ThinkingMax}
 
+// ThinkingLevelAliases maps each canonical thinking/effort level to its accepted aliases.
+var ThinkingLevelAliases = map[string][]string{
+	ThinkingAuto:   {"default"},
+	ThinkingOff:    {"none", "disabled", "0"},
+	ThinkingLow:    {"minimal"},
+	ThinkingMedium: {"med"},
+	ThinkingHigh:   nil,
+	ThinkingMax:    {"xhigh"},
+}
+
 // NormalizeThinkingLevel validates and normalizes a user-supplied thinking/effort level.
 func NormalizeThinkingLevel(raw string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "auto", "default":
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" {
 		return ThinkingAuto, nil
-	case "off", "none", "disabled", "0":
-		return ThinkingOff, nil
-	case "low", "minimal":
-		return ThinkingLow, nil
-	case "medium", "med":
-		return ThinkingMedium, nil
-	case "high":
-		return ThinkingHigh, nil
-	case "max", "xhigh":
-		return ThinkingMax, nil
-	default:
-		return "", fmt.Errorf("invalid thinking/effort level %q (choose: %s)", raw, strings.Join(ThinkingLevels, ", "))
 	}
+	for _, lvl := range ThinkingLevels {
+		if norm == lvl {
+			return lvl, nil
+		}
+		for _, alias := range ThinkingLevelAliases[lvl] {
+			if norm == alias {
+				return lvl, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("invalid thinking/effort level %q (choose: %s)", raw, strings.Join(ThinkingLevels, ", "))
 }
 
 var envVarPattern = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
