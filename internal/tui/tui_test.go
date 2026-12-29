@@ -399,7 +399,7 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 	if len(app.entries) != entriesBefore {
 		t.Errorf("/help should not append chat entries (got %d -> %d)", entriesBefore, len(app.entries))
 	}
-	if !strings.Contains(app.View().Content, "Commands") || !strings.Contains(app.View().Content, "/thinking [lvl] or /effort [lvl]") {
+	if !strings.Contains(app.View().Content, "Commands") || !strings.Contains(app.View().Content, "/thinking [lvl] (alias: /effort)") {
 		t.Errorf("expected right-side Help drawer with combined /thinking or /effort entry:\n%s", app.View().Content)
 	}
 	if strings.Contains(app.View().Content, "Alias for /thinking") {
@@ -440,7 +440,7 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 		}
 	}
 
-	// Typing `/effort h` filters down to `high`, Down picks it, Enter applies `/effort high`.
+	// Typing the `/effort` alias filters down to `high`; Enter applies canonical `/thinking high`.
 	app.composer.SetValue("/effort h")
 	app.syncSuggestions()
 	if len(app.suggestions) != 1 || app.suggestions[0].label != config.ThinkingHigh {
@@ -451,22 +451,22 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 	m, _ = app.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	app = m.(*App)
 	if eng.thinking != config.ThinkingHigh {
-		t.Errorf("expected Down+Enter on /effort popup to apply high, got %q", eng.thinking)
+		t.Errorf("expected Down+Enter on /effort alias popup to apply /thinking high, got %q", eng.thinking)
 	}
 	if len(app.suggestions) != 0 {
 		t.Errorf("expected suggestions popup to clear after applying")
 	}
 
-	// Test /show-thinking and /show-tools side tiles + stacked height exactness + /help overlay restore.
-	app.composer.SetValue("/show-thinking")
+	// Test /thinking-box and /tool-box side tiles + stacked height exactness + /help overlay restore.
+	app.composer.SetValue("/thinking-box")
 	app.syncSuggestions()
 	if len(app.suggestions) != 2 || app.suggestions[0].label != "on" || app.suggestions[1].label != "off" {
-		t.Fatalf("expected [on, off] suggestions for /show-thinking, got %+v", app.suggestions)
+		t.Fatalf("expected [on, off] suggestions for /thinking-box, got %+v", app.suggestions)
 	}
 	app.composer.Reset()
 	app.syncSuggestions()
 
-	app.handleSlashCommand("/show-thinking on")
+	app.handleSlashCommand("/thinking-box on")
 	app.refreshViewport()
 	if !app.showThinkingTile {
 		t.Fatal("expected showThinkingTile=true")
@@ -482,7 +482,7 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 	// Turn on Tools tile too -> both stack cleanly on the right rail with exact height match.
 	// When Tools tile is ON, tool calls stay out of main panel; Ctrl+O toggles compact vs expanded INSIDE the Tools tile (keeping #ms!).
 	app.expandTools = false
-	app.handleSlashCommand("/show-tools on")
+	app.handleSlashCommand("/tool-box on")
 	app.refreshViewport()
 	if !app.showToolsTile {
 		t.Fatal("expected showToolsTile=true")
@@ -532,8 +532,8 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 	}
 
 	// Turning both off restores full width to main viewport.
-	app.handleSlashCommand("/show-thinking off")
-	app.handleSlashCommand("/show-tools off")
+	app.handleSlashCommand("/thinking-box off")
+	app.handleSlashCommand("/tool-box off")
 	if app.rightRailWidth() != 0 {
 		t.Errorf("expected rightRailWidth=0 after closing all side tiles, got %d", app.rightRailWidth())
 	}
@@ -541,7 +541,7 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 	// Verify Thinking tile is generously wide on 140-col terminal and wraps at word boundaries (never splits "Minecraft").
 	m, _ = app.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
 	app = m.(*App)
-	app.handleSlashCommand("/show-thinking on")
+	app.handleSlashCommand("/thinking-box on")
 	m, _ = app.Update(coreEventMsg{
 		ev: core.ThinkingDeltaEvent{
 			Text: "We are designing a voxel world renderer inspired by Minecraft with chunk meshing and ambient occlusion for smooth terrain.",
@@ -646,7 +646,7 @@ func TestTUIRenderingEventsAndCommands(t *testing.T) {
 	}
 
 	// Test scrolling inside the Thinking side tile (both via F2 keyboard focus and mouse wheel) + sticky pause!
-	app.handleSlashCommand("/show-thinking on")
+	app.handleSlashCommand("/thinking-box on")
 	var longThinking strings.Builder
 	for i := 1; i <= 60; i++ {
 		longThinking.WriteString("Reasoning step line number ")

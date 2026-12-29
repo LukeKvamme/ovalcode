@@ -60,25 +60,27 @@ func (a *App) refreshHelpContent() {
 	case 0: // Commands (tight primary surface; preferences & defaults live in /settings)
 		body = strings.Join([]string{
 			row("/model [name]", "Open multi-provider model picker or switch model (session-only)"),
-			row("/thinking [lvl] or /effort [lvl]", "Set thinking/effort level (auto, off, low, medium, high, max)"),
-			row("/sessions [query]  (or /resume)", "Search & switch between past sessions for this project"),
+			row("/thinking [lvl] (alias: /effort)", "Set thinking/effort level (auto, off, low, medium, high, max)"),
+			row("/sessions [query] (alias: /resume)", "Search & switch between past sessions for this project"),
 			row("/settings", "Toggle Thinking/Tools tiles, auto-resume, defaults & sandbox network"),
 			row("/git [changes|sync|branches|worktrees|history]", "Stage, diff, commit, sync, branches, worktrees & history graph"),
 			row("/sandbox [status|net offline|net online]", "Inspect OS-native sandbox or toggle offline/online network"),
 			row("/copy [code|all]", "Copy all assistant output since your last prompt (or last code block / transcript)"),
 			row("/stats", "Cumulative Session / Project / Sandbox / Global cost & tokens"),
 			row("/compact [N%|off]", "Compact now, or set auto-compact threshold checked at turn/tool boundaries (e.g. /compact 70%)"),
-			row("/new  (or /clear)", "Start a fresh session"),
+			row("/new (alias: /clear)", "Start a fresh session"),
+			row("/thinking-box [on|off]", "Toggle the live Thinking side box (alias: /show-thinking)"),
+			row("/tool-box [on|off]", "Toggle the live Tools side box (alias: /show-tools)"),
 			row("/help", "Toggle this side guide"),
-			row("/refresh (or /reload)", "Restart ovalcode and resume this session"),
-			row("/quit", "Exit ovalcode cleanly"),
+			row("/refresh (alias: /reload)", "Restart ovalcode and resume this session"),
+			row("/quit (alias: /exit)", "Exit ovalcode cleanly"),
 		}, "\n")
 	case 1: // Keys
 		body = strings.Join([]string{
 			row("Enter", "Send message or run /command"),
 			row("Shift+Enter  (or Ctrl+J)", "Insert newline"),
 			row("Ctrl+O", "Expand / collapse all inline tool & thinking logs"),
-			row("Ctrl+F  (or /find)", "Fuzzy search chat transcript (Enter/Ctrl+P next/prev)"),
+			row("Ctrl+F  (or /find, alias: /search)", "Fuzzy search chat transcript (Enter/Ctrl+P next/prev)"),
 			row("Ctrl+R", "Fuzzy reverse search prompt history"),
 			row("Alt+[ / Alt+]", "Jump to previous / next user turn"),
 			row("Alt+T / Alt+R  (or click)", "Toggle latest tool / thinking block individually"),

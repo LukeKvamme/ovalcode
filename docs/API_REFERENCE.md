@@ -199,7 +199,9 @@ type Tool interface {
   - `BuildExecCommand(steps []ProvisionStep) *exec.Cmd` — builds interactive shell script run via `tea.ExecProcess`.
 - `internal/tui`:
   - `EngineClient` interface — narrow frontend boundary satisfied by `*core.Engine` and unit-tested with `stubEngine`.
-  - `/sandbox [status|net offline|net online]` inspects sandbox status or instantaneously toggles offline/online network egress.
+  - Slash-command autocomplete uses one canonical entry per command and argument group. Aliases remain dispatchable but complete to canonical names: `/effort` → `/thinking`, `/reload` → `/refresh`, `/git status` → `/git changes`, and `/show-thinking` → `/thinking-box`.
+  - `/thinking [level]` (alias `/effort`) sets thinking/effort. `/thinking-box [on|off]` (alias `/show-thinking`) and `/tool-box [on|off]` (alias `/show-tools`) toggle the live side boxes.
+  - `/sandbox [status|net offline|net online]` inspects sandbox status or instantaneously toggles offline/online network egress. `network` is an alias for `net`; policy aliases complete to `offline` or `online`.
   - `/refresh` (alias `/reload`) builds a `RestartRequest` from `Engine.RuntimeState()` (cancelling and requiring confirmation if a turn is active; blocked while an approval is pending) and quits so `cmd/oval` can replace the process in-place (`syscall.Exec` on Unix, `Start`/`Release` on non-Unix, stripping Linux `" (deleted)"` executable suffixes after atomic `make install`).
   - `/quit`, `/exit`, and confirmed double-`Ctrl+C` exit immediately via `tea.Quit`, letting `Engine.Shutdown` wipe the ephemeral sandbox temp dir.
   - `Run(eng EngineClient) error` / `RunWithRestart(eng EngineClient, requestRestart func(RestartRequest) tea.Cmd) error` / `NewApp(eng EngineClient) *App` — Bubble Tea v2 AltScreen + `MouseModeCellMotion` tiled workspace.

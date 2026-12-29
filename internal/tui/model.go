@@ -1681,12 +1681,12 @@ func composerStylesForTheme(th theme) textarea.Styles {
 }
 
 func parseToggleArg(arg string, current bool) (bool, error) {
-	switch strings.ToLower(strings.TrimSpace(arg)) {
+	switch canonicalOption(arg, toggleOptions) {
 	case "":
 		return !current, nil
-	case "on", "true", "1", "yes", "show":
+	case "on":
 		return true, nil
-	case "off", "false", "0", "no", "hide":
+	case "off":
 		return false, nil
 	default:
 		return current, fmt.Errorf("invalid toggle value %q", arg)

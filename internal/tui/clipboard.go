@@ -83,16 +83,16 @@ func formatCharCount(n int) string {
 // handleCopyCommand implements `/copy`, `/copy code`, and `/copy all`.
 func (a *App) handleCopyCommand(arg string) tea.Cmd {
 	entries := a.currentEntriesSnapshot()
-	sub := strings.ToLower(strings.TrimSpace(arg))
+	sub := canonicalOption(arg, copyOptions)
 	switch sub {
-	case "", "last", "turn":
+	case "", "turn":
 		text := extractLastTurnAssistant(entries)
 		if text == "" {
 			return a.showToast("Nothing to copy from the latest turn")
 		}
 		return a.copyText(text, "")
 
-	case "code", "block":
+	case "code":
 		code, lang := extractLastCodeBlock(entries)
 		if code == "" {
 			return a.showToast("No fenced code block found in the latest turn")
@@ -103,7 +103,7 @@ func (a *App) handleCopyCommand(arg string) tea.Cmd {
 		}
 		return a.copyText(code, lbl)
 
-	case "all", "session", "transcript":
+	case "all":
 		text := extractFullTranscript(entries)
 		if text == "" {
 			return a.showToast("Session has no messages to copy")

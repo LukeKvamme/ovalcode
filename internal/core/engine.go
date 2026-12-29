@@ -1924,7 +1924,7 @@ func (e *Engine) emitStopReasonWarnings(stopReason string, textLen, thinkingLen 
 		if textLen == 0 && thinkingLen > 0 {
 			e.emit(WarningEvent{
 				Code:    "output_truncated",
-				Message: fmt.Sprintf("Response stopped mid-thinking at the max output token limit (%d tokens, stop_reason=%s) before emitting visible output. Lower /effort or unset/increase max_tokens in ~/.oval/settings.json.", outTok, stopReason),
+				Message: fmt.Sprintf("Response stopped mid-thinking at the max output token limit (%d tokens, stop_reason=%s) before emitting visible output. Lower /thinking or unset/increase max_tokens in ~/.oval/settings.json.", outTok, stopReason),
 			})
 		} else {
 			e.emit(WarningEvent{

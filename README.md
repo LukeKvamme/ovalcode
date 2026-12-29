@@ -108,25 +108,27 @@ oval stats [--all] [--json]     Show cumulative token, cache, and cost stats
 
 ## In-TUI Commands & Keybindings
 
-Typing **`/`** opens a live predictive command popup directly above the composer (`Tab` autocompletes, `↑`/`↓` + `Enter` runs).
+Typing **`/`** opens a live predictive command popup directly above the composer (`Tab` autocompletes, `↑`/`↓` + `Enter` runs). Each command group appears once with its canonical name and aliases. Typing a canonical name or alias can complete to the canonical form; for example, `/effort l` completes to `/thinking low`, and `/git status` completes to `/git changes`.
 
 ### Slash Commands
 
 | Command | Action |
 |---|---|
 | `/model [name]` | Open the right-side multi-provider **Model Picker** (queries cloud APIs & local servers in parallel). `Enter` swaps for the current session; `Ctrl+D` swaps and saves as default. |
-| `/effort [lvl]` or `/thinking [lvl]` | Change thinking/effort level (`auto`, `off`, `low`, `medium`, `high`, `max`) with a live option popup. |
-| `/sessions [query]` or `/resume` | Open the right-side full-text searchable **Session Picker** and hot-switch sessions seamlessly. |
+| `/thinking [lvl]` (alias: `/effort`) | Change thinking/effort level (`auto`, `off`, `low`, `medium`, `high`, `max`) with a live option popup. Autocomplete matches aliases but inserts the canonical command. |
+| `/sessions [query]` (alias: `/resume`) | Open the right-side full-text searchable **Session Picker** and hot-switch sessions seamlessly. |
 | `/git [changes\|sync\|branches\|worktrees\|history]` | Open the right-side tabbed **Git** panel: **Changes** (stage/unstage, colored diff, discard, commit + `Ctrl+G` AI commit message draft, or `i` to `git init`), **Sync** (host `fetch --prune`, `pull --ff-only`, confirmed `push` using host SSH), **Branches** (in-place switch, worktree jump prompt, create, branch diff `d`, dry-run merge `m`, safe/force delete `D`), **Worktrees** (create/switch/merge-check/remove under `~/.oval/worktrees/`), and read-only **History** (all-refs ASCII ancestry graph with branch, remote, tag, and worktree labels). `/git log`, `/git tree`, and `/git graph` open History directly. |
-| `/settings` (or `/set`) | Open the flat right-side **Settings** panel to toggle auto-resume, auto-compact threshold, Thinking/Tools side tiles, default effort, sandbox network (`deny_all`/`allow_all`), default model, agent persona, theme, and edit global/repo `SYSTEM_PROMPT.md` in `$EDITOR` (persisted & hot-reloaded immediately). |
+| `/settings` (alias: `/set`) | Open the flat right-side **Settings** panel to toggle auto-resume, auto-compact threshold, Thinking/Tools side tiles, default effort, sandbox network (`deny_all`/`allow_all`), default model, agent persona, theme, and edit global/repo `SYSTEM_PROMPT.md` in `$EDITOR` (persisted & hot-reloaded immediately). |
 | `/stats` | View cumulative **This Session**, **This Project / Sandbox**, **All Projects (Global)**, and **By Model** token, cache %, and `$` cost totals. |
 | `/sandbox [status\|net offline\|net online]` | Inspect active OS-native sandbox status or instantaneously toggle offline (`deny_all`) vs online (`allow_all`) network egress. |
 | `/copy [code\|all]` | Copy all assistant output since your last prompt (`code` = last fenced code block, `all` = full session transcript). Dragging with the mouse inside Chat, Thinking, Tools, or Help also auto-copies on release. |
 | `/compact [N%\|off]` | Summarize older turns now, or set an automatic compaction threshold checked at turn and tool-batch boundaries (e.g. `/compact 70%`, `/compact off`). |
-| `/new` (or `/clear`) | Start a fresh JSONL session. |
+| `/new` (alias: `/clear`) | Start a fresh JSONL session. |
+| `/thinking-box [on\|off]` (alias: `/show-thinking`) | Toggle the live Thinking side box. |
+| `/tool-box [on\|off]` (alias: `/show-tools`) | Toggle the live Tools side box. |
 | `/help` | Toggle the right-side tabbed guide (**Commands**, **Keys**, **Status**, **Stats**). |
-| `/refresh` (or `/reload`) | Cleanly stop the TUI and engine, then replace the process with the newly installed `oval` binary (`syscall.Exec` on Unix preserving PID/TTY, `Start`/`Release` on non-Unix; strips Linux `" (deleted)"` after atomic `make install`). Resumes the exact JSONL session, workspace, model ID/profile, agent, thinking level, sandbox backend, and network policy. During an active turn, the first invocation cancels the turn; invoke once more to confirm the restart. |
-| `/quit` (or `/exit`) | Clean up the ephemeral sandbox temp dir and exit `ovalcode`. |
+| `/refresh` (alias: `/reload`) | Cleanly stop the TUI and engine, then replace the process with the newly installed `oval` binary (`syscall.Exec` on Unix preserving PID/TTY, `Start`/`Release` on non-Unix; strips Linux `" (deleted)"` after atomic `make install`). Resumes the exact JSONL session, workspace, model ID/profile, agent, thinking level, sandbox backend, and network policy. During an active turn, the first invocation cancels the turn; invoke once more to confirm the restart. |
+| `/quit` (alias: `/exit`) | Clean up the ephemeral sandbox temp dir and exit `ovalcode`. |
 
 ### Keybindings
 

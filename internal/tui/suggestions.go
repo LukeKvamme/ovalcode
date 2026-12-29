@@ -27,46 +27,149 @@ var thinkingOptionDescs = map[string]string{
 
 const maxSuggestionRows = 7
 
+type commandOption struct {
+	name        string
+	aliases     []string
+	description string
+}
+
 type slashCmdMeta struct {
 	name       string
+	aliases    []string
 	desc       string
 	insertText string // optional trailing space when arg is expected
 	primary    bool
 }
 
 var slashCommands = []slashCmdMeta{
-	{name: "/model", desc: "open multi-provider model picker or switch model", insertText: "/model", primary: true},
-	{name: "/effort", desc: "set thinking/effort level (auto, off, low, med, high, max)", insertText: "/effort ", primary: true},
-	{name: "/thinking", desc: "alias for /effort", insertText: "/thinking ", primary: false},
-	{name: "/sessions", desc: "search & switch past sessions (alias: /resume)", insertText: "/sessions", primary: true},
-	{name: "/resume", desc: "alias for /sessions", insertText: "/resume", primary: false},
-	{name: "/settings", desc: "toggle tiles, auto-resume, defaults & sandbox network", insertText: "/settings", primary: true},
+	{name: "/model", desc: "open multi-provider model picker, switch model, or save default", insertText: "/model", primary: true},
+	{name: "/thinking", aliases: []string{"/effort"}, desc: "set thinking level (alias: /effort)", insertText: "/thinking ", primary: true},
+	{name: "/sessions", aliases: []string{"/resume"}, desc: "search & switch past sessions (alias: /resume)", insertText: "/sessions", primary: true},
+	{name: "/settings", aliases: []string{"/set"}, desc: "toggle tiles, auto-resume, defaults & sandbox network (alias: /set)", insertText: "/settings", primary: true},
 	{name: "/stats", desc: "cumulative session, project, sandbox & global cost/tokens", insertText: "/stats", primary: true},
 	{name: "/git", desc: "stage, diff, commit, sync, branches, worktrees & history graph", insertText: "/git", primary: true},
 	{name: "/sandbox", desc: "inspect sandbox status or toggle offline/online network", insertText: "/sandbox ", primary: true},
-	{name: "/copy", desc: "copy last agent turn output (/copy, /copy code, /copy all)", insertText: "/copy", primary: true},
-	{name: "/find", desc: "fuzzy search within current chat transcript (Ctrl+F)", insertText: "/find ", primary: true},
-	{name: "/search", desc: "alias for /find", insertText: "/search ", primary: false},
-	{name: "/compact", desc: "compact now, or set auto-compact limit (e.g. /compact 70%)", insertText: "/compact", primary: true},
-	{name: "/new", desc: "start a fresh session", insertText: "/new", primary: true},
+	{name: "/copy", desc: "copy the latest response, last code block, or full transcript", insertText: "/copy", primary: true},
+	{name: "/find", aliases: []string{"/search"}, desc: "fuzzy search current chat transcript (alias: /search)", insertText: "/find ", primary: true},
+	{name: "/compact", desc: "compact now, inspect status, or set auto-compact limit", insertText: "/compact", primary: true},
+	{name: "/new", aliases: []string{"/clear"}, desc: "start a fresh session (alias: /clear)", insertText: "/new", primary: true},
 	{name: "/help", desc: "toggle right-side help guide", insertText: "/help", primary: true},
-	{name: "/refresh", desc: "restart the oval process and resume this session (alias: /reload)", insertText: "/refresh", primary: true},
-	{name: "/quit", desc: "exit ovalcode cleanly", insertText: "/quit", primary: true},
-	{name: "/show-thinking", desc: "toggle right-side live Thinking tile", insertText: "/show-thinking ", primary: false},
-	{name: "/show-tools", desc: "toggle right-side live Tools tile", insertText: "/show-tools ", primary: false},
-	{name: "/default", desc: "save active model and/or effort as default", insertText: "/default ", primary: false},
+	{name: "/refresh", aliases: []string{"/reload"}, desc: "restart & resume this session (alias: /reload)", insertText: "/refresh", primary: true},
+	{name: "/quit", aliases: []string{"/exit"}, desc: "exit ovalcode cleanly (alias: /exit)", insertText: "/quit", primary: true},
+	{name: "/thinking-box", aliases: []string{"/show-thinking"}, desc: "toggle live Thinking box (alias: /show-thinking)", insertText: "/thinking-box ", primary: true},
+	{name: "/tool-box", aliases: []string{"/show-tools"}, desc: "toggle live Tools box (alias: /show-tools)", insertText: "/tool-box ", primary: true},
+	{name: "/default", desc: "save active model and/or thinking as default", insertText: "/default ", primary: false},
 	{name: "/agent", desc: "list or switch .oval/agents.json persona", insertText: "/agent ", primary: false},
-	{name: "/clear", desc: "alias for /new", insertText: "/clear", primary: false},
 	{name: "/session", desc: "print current JSONL session ID & file path", insertText: "/session", primary: false},
+}
+
+var thinkingOptions = func() []commandOption {
+	out := make([]commandOption, 0, len(config.ThinkingLevels))
+	for _, lvl := range config.ThinkingLevels {
+		out = append(out, commandOption{
+			name:    lvl,
+			aliases: config.ThinkingLevelAliases[lvl],
+		})
+	}
+	return out
+}()
+
+var toggleOptions = []commandOption{
+	{name: "on", aliases: []string{"true", "1", "yes", "show"}, description: "show side tile"},
+	{name: "off", aliases: []string{"false", "0", "no", "hide"}, description: "hide side tile"},
+}
+
+var defaultOptions = []commandOption{
+	{name: "all", description: "save both active model & thinking as default"},
+	{name: "model", description: "save active model as default in settings.json"},
+	{name: "thinking", aliases: []string{"effort"}, description: "save active thinking/effort as default"},
+}
+
+var gitOptions = []commandOption{
+	{name: "changes", aliases: []string{"status", "diff"}, description: "stage, unstage, diff, discard & commit local changes"},
+	{name: "sync", aliases: []string{"remote", "push", "pull", "fetch"}, description: "fetch, pull --ff-only, push & recent commit log"},
+	{name: "branches", aliases: []string{"branch", "br"}, description: "list, create, switch, diff, merge & delete local branches"},
+	{name: "worktrees", aliases: []string{"worktree", "wt"}, description: "create, merge-check & manage ~/.oval/worktrees"},
+	{name: "history", aliases: []string{"log", "tree", "graph"}, description: "read-only commit graph, refs & worktree labels"},
+}
+
+var copyOptions = []commandOption{
+	{name: "turn", aliases: []string{"", "last"}, description: "copy all assistant output since your last prompt (default)"},
+	{name: "code", aliases: []string{"block"}, description: "copy the last fenced code block from the latest turn"},
+	{name: "all", aliases: []string{"session", "transcript"}, description: "copy the full session conversation transcript"},
+}
+
+var sandboxStatusOptions = []commandOption{
+	{name: "status", description: "inspect active OS-native sandbox backend & network policy"},
+}
+
+var sandboxRootOptions = []commandOption{
+	{name: "status", description: "inspect active OS-native sandbox backend & network policy"},
+	{name: "net offline", description: "block outbound network (deny_all; recommended)"},
+	{name: "net online", description: "allow outbound network (allow_all; package downloads)"},
+}
+
+var sandboxNetworkOptions = []commandOption{
+	{name: "net", aliases: []string{"network"}, description: "change sandbox network policy"},
+}
+
+var sandboxOfflineOptions = []commandOption{
+	{name: "offline", aliases: []string{"off", "deny", "deny_all", "deny-all"}, description: "block outbound network (deny_all; recommended)"},
+}
+
+var sandboxOnlineOptions = []commandOption{
+	{name: "online", aliases: []string{"on", "allow", "allow_all", "allow-all"}, description: "allow outbound network (allow_all; package downloads)"},
+}
+
+var compactStatusOptions = []commandOption{
+	{name: "status", aliases: []string{"auto"}, description: "inspect current auto-compact threshold"},
+}
+
+var compactOffOptions = []commandOption{
+	{name: "off", aliases: []string{"none", "disabled", "0", "0%"}, description: "disable automatic compaction"},
+}
+
+var modelDefaultOptions = []commandOption{
+	{name: "default", aliases: []string{"set-default"}, description: "save active model as default"},
+}
+
+func optionExactMatch(input string, option commandOption) bool {
+	if option.name != "" && option.name == input {
+		return true
+	}
+	for _, alias := range option.aliases {
+		if alias != "" && alias == input {
+			return true
+		}
+	}
+	return false
+}
+
+// optionMatches reports whether the typed value starts with the canonical name
+// or one of its aliases. A prefix match is required so partial input remains useful.
+func optionMatches(input string, option commandOption) bool {
+	if input == "" {
+		return true
+	}
+	if option.name != "" && strings.HasPrefix(option.name, input) {
+		return true
+	}
+	for _, alias := range option.aliases {
+		if alias != "" && strings.HasPrefix(alias, input) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) popupHeight() int {
 	if len(a.suggestions) == 0 {
 		return 0
 	}
-	// Border top+bottom (2) + header hint line (1) + up to maxSuggestionRows option rows.
+	// Border popup (2) + header hint (1) + up to maxSuggestionRows option rows.
 	return 3 + min(len(a.suggestions), maxSuggestionRows)
 }
+
 func (a *App) syncSuggestions() {
 	a.suggestions = a.computeSuggestions()
 	if a.suggestIdx >= len(a.suggestions) {
@@ -78,6 +181,59 @@ func (a *App) syncSuggestions() {
 	}
 }
 
+// commandInvocation splits a slash command into a lowercase command and its
+// unmodified argument. Aliases share this parser with command dispatch.
+func commandInvocation(raw string) (string, string) {
+	cmd, arg := rawCommandInvocation(raw)
+	return cmd, strings.TrimSpace(arg)
+}
+
+func rawCommandInvocation(raw string) (string, string) {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return "", ""
+	}
+	cmd := strings.ToLower(fields[0])
+	// Keep whitespace after the command for argument completion. In particular,
+	// "/sandbox net " must be distinguishable from "/sandbox net".
+	arg := strings.TrimPrefix(raw, fields[0])
+	return cmd, arg
+}
+
+// filteredOptions returns one canonical suggestion per option. Matching accepts
+// aliases, while insertText always uses the canonical spelling.
+func filteredOptions(input, prefix string, options []commandOption) []suggestion {
+	// An exact canonical name or alias is unambiguous, even when another
+	// option has the same prefix (for example, "status" versus "sync").
+	exact := false
+	for _, option := range options {
+		if optionExactMatch(input, option) {
+			exact = true
+			break
+		}
+	}
+	var out []suggestion
+	for _, option := range options {
+		if exact {
+			if !optionExactMatch(input, option) {
+				continue
+			}
+		} else if !optionMatches(input, option) {
+			continue
+		}
+		description := option.description
+		if description == "" {
+			description = thinkingOptionDescs[option.name]
+		}
+		out = append(out, suggestion{
+			label:       option.name,
+			description: description,
+			insertText:  strings.TrimSpace(prefix + " " + option.name),
+		})
+	}
+	return out
+}
+
 func (a *App) computeSuggestions() []suggestion {
 	if a.suggestDismissed {
 		return nil
@@ -86,266 +242,229 @@ func (a *App) computeSuggestions() []suggestion {
 	if !strings.HasPrefix(val, "/") || strings.Contains(val, "\n") {
 		return nil
 	}
-
 	lower := strings.ToLower(val)
+	cmd, rawArg := rawCommandInvocation(lower)
+	arg := strings.TrimSpace(rawArg)
+	argPrefix := strings.ToLower(arg)
 
-	// /thinking or /effort -> show thinking/effort levels immediately!
-	for _, prefix := range []string{"/thinking", "/effort"} {
-		if lower == prefix || strings.HasPrefix(lower, prefix+" ") {
-			argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, prefix))
-			var out []suggestion
-			for _, lvl := range config.ThinkingLevels {
-				if argPrefix == "" || strings.HasPrefix(lvl, argPrefix) {
-					out = append(out, suggestion{
-						label:       lvl,
-						description: thinkingOptionDescs[lvl],
-						insertText:  prefix + " " + lvl,
-						active:      lvl == a.thinkingLevel,
-					})
-				}
-			}
-			return out
+	// Every alias completes to the canonical command. Preserve canonical spacing
+	// for option values while leaving free-form session and search queries alone.
+	switch cmd {
+	case "/thinking", "/effort":
+		out := filteredOptions(argPrefix, "/thinking", thinkingOptions)
+		for i := range out {
+			out[i].active = out[i].label == a.thinkingLevel
 		}
-	}
-
-	// /show-thinking and /show-tools -> show on / off toggles
-	for _, item := range []struct {
-		prefix  string
-		active  bool
-		onDesc  string
-		offDesc string
-	}{
-		{"/show-thinking", a.showThinkingTile, "stream live reasoning in right-side tile", "hide right-side thinking tile"},
-		{"/show-tools", a.showToolsTile, "stream live tool output in right-side tile", "hide right-side tools tile"},
-	} {
-		if lower == item.prefix || strings.HasPrefix(lower, item.prefix+" ") {
-			argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, item.prefix))
-			opts := []struct {
-				val  string
-				desc string
-				on   bool
-			}{
-				{"on", item.onDesc, item.active},
-				{"off", item.offDesc, !item.active},
-			}
-			var out []suggestion
-			for _, o := range opts {
-				if argPrefix == "" || strings.HasPrefix(o.val, argPrefix) {
-					out = append(out, suggestion{
-						label:       o.val,
-						description: o.desc,
-						insertText:  item.prefix + " " + o.val,
-						active:      o.on,
-					})
-				}
-			}
-			return out
+		return out
+	case "/thinking-box", "/show-thinking":
+		out := filteredOptions(argPrefix, "/thinking-box", toggleOptions)
+		for i := range out {
+			out[i].active = (out[i].label == "on") == a.showThinkingTile
 		}
-	}
-
-	// /default -> show what can be saved as default
-	if lower == "/default" || strings.HasPrefix(lower, "/default ") {
-		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/default"))
-		subs := []struct{ name, desc string }{
-			{"all", "save both active model & effort as default"},
-			{"model", "save active model as default in settings.json"},
-			{"effort", "save active thinking/effort as default"},
-			{"thinking", "alias for effort"},
+		return out
+	case "/tool-box", "/show-tools":
+		out := filteredOptions(argPrefix, "/tool-box", toggleOptions)
+		for i := range out {
+			out[i].active = (out[i].label == "on") == a.showToolsTile
 		}
-		var out []suggestion
-		for _, s := range subs {
-			if argPrefix == "" || strings.HasPrefix(s.name, argPrefix) {
-				out = append(out, suggestion{
-					label:       s.name,
-					description: s.desc,
-					insertText:  "/default " + s.name,
-				})
+		return out
+	case "/default":
+		return filteredOptions(argPrefix, "/default", defaultOptions)
+	case "/git":
+		if !strings.Contains(lower, " ") {
+			break
+		}
+		return filteredOptions(argPrefix, "/git", gitOptions)
+	case "/copy":
+		if !strings.Contains(lower, " ") {
+			break
+		}
+		out := filteredOptions(argPrefix, "/copy", copyOptions)
+		for i := range out {
+			if out[i].label == "turn" {
+				out[i].insertText = "/copy"
 			}
 		}
 		return out
+	case "/compact":
+		if !strings.Contains(lower, " ") {
+			break
+		}
+		return a.compactSuggestions(arg)
+	case "/sandbox":
+		return a.sandboxSuggestions(rawArg)
+	case "/model":
+		var options []suggestion
+		if strings.Contains(lower, " ") && argPrefix != "" {
+			options = filteredOptions(argPrefix, "/model", modelDefaultOptions)
+		}
+		models := a.modelSuggestions(argPrefix)
+		if len(models) > 0 {
+			return append(options, models...)
+		}
+		if strings.Contains(lower, " ") {
+			return options
+		}
+		break
+	case "/agent":
+		return a.agentSuggestions(argPrefix)
 	}
 
-	// /compact <arg> -> show auto-compact threshold presets (bare "/compact" runs compaction immediately)
-	if strings.HasPrefix(lower, "/compact ") {
-		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/compact"))
-		argPrefix = strings.TrimSpace(strings.TrimPrefix(argPrefix, "auto"))
-		curPct := 0
-		if cfg := a.eng.Config(); cfg != nil {
-			curPct = cfg.Settings.Sessions.AutoCompactPercent
-		}
-		var out []suggestion
-		for _, pct := range config.AutoCompactPresets {
-			lbl := config.FormatAutoCompactPercent(pct)
-			desc := fmt.Sprintf("auto-compact at safe boundaries when context reaches ≥%d%%", pct)
-			if pct == 0 {
-				desc = "disable automatic compaction"
-			}
-			if argPrefix == "" || strings.HasPrefix(lbl, argPrefix) || strings.HasPrefix(strings.TrimSuffix(lbl, "%"), argPrefix) {
-				out = append(out, suggestion{
-					label:       lbl,
-					description: desc,
-					insertText:  "/compact " + lbl,
-					active:      pct == curPct,
-				})
-			}
-		}
-		return out
+	// Free-form arguments open their picker directly; they do not need value suggestions.
+	if (cmd == "/find" || cmd == "/search" || cmd == "/sessions" || cmd == "/resume") && strings.Contains(lower, " ") {
+		return nil
 	}
 
-	// /git <subcommand> -> show Git panel tabs
-	if strings.HasPrefix(lower, "/git ") {
-		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/git"))
-		subs := []struct{ name, desc string }{
-			{"changes", "stage, unstage, diff, discard & commit local changes"},
-			{"sync", "fetch, pull --ff-only, push & recent commit log"},
-			{"branches", "list, create, switch, diff, merge & delete local branches"},
-			{"worktrees", "create, merge-check & manage ~/.oval/worktrees"},
-			{"history", "read-only commit graph, refs & worktree labels"},
-		}
-		var out []suggestion
-		for _, s := range subs {
-			if argPrefix == "" || strings.HasPrefix(s.name, argPrefix) {
-				out = append(out, suggestion{
-					label:       s.name,
-					description: s.desc,
-					insertText:  "/git " + s.name,
-				})
-			}
-		}
-		return out
-	}
-
-	// /refresh and /reload restart the process and resume the current session.
-	for _, prefix := range []string{"/refresh", "/reload"} {
-		if lower == prefix || strings.HasPrefix(lower, prefix+" ") {
-			argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, prefix))
-			var out []suggestion
-			for _, name := range []string{"/refresh", "/reload"} {
-				if argPrefix == "" || strings.Contains(name, argPrefix) {
-					out = append(out, suggestion{label: name, description: "restart ovalcode and resume this session", insertText: name})
-				}
-			}
-			return out
-		}
-	}
-
-	// /sandbox -> show subcommands.
-	if lower == "/sandbox" || strings.HasPrefix(lower, "/sandbox ") {
-		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/sandbox"))
-		subs := []struct{ name, desc string }{
-			{"status", "inspect active OS-native sandbox backend & network policy"},
-			{"net offline", "block outbound network (deny_all; recommended)"},
-			{"net online", "allow outbound network (allow_all) for package downloads"},
-		}
-		var out []suggestion
-		for _, s := range subs {
-			if argPrefix == "" || strings.HasPrefix(s.name, argPrefix) {
-				out = append(out, suggestion{
-					label:       s.name,
-					description: s.desc,
-					insertText:  "/sandbox " + s.name,
-				})
-			}
-		}
-		return out
-	}
-
-	// /model -> show configured model profiles
-	if lower == "/model" || strings.HasPrefix(lower, "/model ") {
-		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/model"))
-		if cfg := a.eng.Config(); cfg != nil {
-			var out []suggestion
-			for _, name := range cfg.ModelNames() {
-				if argPrefix == "" || strings.Contains(strings.ToLower(name), argPrefix) {
-					prof, _ := cfg.Model(name)
-					out = append(out, suggestion{
-						label:       name,
-						description: prof.Model + " (" + prof.Dialect + ")",
-						insertText:  "/model " + name,
-						active:      name == a.modelProfile,
-					})
-				}
-			}
-			return out
-		}
-	}
-
-	// /copy -> show copy scopes when user adds a trailing space (pressing Enter on bare /copy copies last turn immediately).
-	if strings.HasPrefix(lower, "/copy ") {
-		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/copy"))
-		copyOpts := []struct{ label, desc, insert string }{
-			{"turn", "copy all assistant output since your last prompt (default)", "/copy"},
-			{"code", "copy the last fenced code block from the latest turn", "/copy code"},
-			{"all", "copy the full session conversation transcript", "/copy all"},
-		}
-		var out []suggestion
-		for _, o := range copyOpts {
-			if argPrefix == "" || strings.HasPrefix(o.label, argPrefix) {
-				out = append(out, suggestion{
-					label:       o.label,
-					description: o.desc,
-					insertText:  o.insert,
-				})
-			}
-		}
-		return out
-	}
-
-	// /agent -> show configured agent personas
-	if lower == "/agent" || strings.HasPrefix(lower, "/agent ") {
-		argPrefix := strings.TrimSpace(strings.TrimPrefix(lower, "/agent"))
-		if cfg := a.eng.Config(); cfg != nil {
-			var out []suggestion
-			for _, name := range cfg.AgentNames() {
-				if argPrefix == "" || strings.Contains(strings.ToLower(name), argPrefix) {
-					ag, _ := cfg.Agent(name)
-					out = append(out, suggestion{
-						label:       name,
-						description: ag.Description,
-						insertText:  "/agent " + name,
-						active:      name == a.agentName,
-					})
-				}
-			}
-			return out
-		}
-	}
-
-	// Top-level slash command prediction (e.g. "/", "/s", "/sessio", "/st", "/co").
+	// Top-level slash command prediction. Exact canonical and alias matches do
+	// not produce a redundant popup; longer siblings still remain completable.
 	if !strings.Contains(lower, " ") {
 		var prefixMatches, subMatches []suggestion
 		for _, c := range slashCommands {
-			if lower == "/" {
-				if c.primary {
-					prefixMatches = append(prefixMatches, suggestion{
-						label:       c.name,
-						description: c.desc,
-						insertText:  c.insertText,
-					})
+			names := append([]string{c.name}, c.aliases...)
+			matched := false
+			prefixMatch := false
+			for _, name := range names {
+				if lower == name {
+					matched = true
+					break
+				}
+				if strings.HasPrefix(name, lower) {
+					prefixMatch = true
+				}
+			}
+			if matched {
+				// A typed alias resolves to one canonical command. Canonical
+				// commands keep their existing exact-match behavior.
+				if lower != c.name {
+					prefixMatches = append(prefixMatches, suggestion{label: c.name, description: c.desc, insertText: c.insertText})
 				}
 				continue
 			}
-			if lower == c.name {
-				// Exact match for a zero-arg command: keep showing it subtly only if there are longer siblings (e.g. /set -> /settings).
-				continue
-			}
-			if strings.HasPrefix(c.name, lower) {
-				prefixMatches = append(prefixMatches, suggestion{
-					label:       c.name,
-					description: c.desc,
-					insertText:  c.insertText,
-				})
+			if lower == "/" {
+				if c.primary {
+					prefixMatches = append(prefixMatches, suggestion{label: c.name, description: c.desc, insertText: c.insertText})
+				}
+			} else if prefixMatch {
+				prefixMatches = append(prefixMatches, suggestion{label: c.name, description: c.desc, insertText: c.insertText})
 			} else if len(lower) >= 2 && strings.Contains(c.name, strings.TrimPrefix(lower, "/")) {
-				subMatches = append(subMatches, suggestion{
-					label:       c.name,
-					description: c.desc,
-					insertText:  c.insertText,
-				})
+				subMatches = append(subMatches, suggestion{label: c.name, description: c.desc, insertText: c.insertText})
 			}
 		}
 		return append(prefixMatches, subMatches...)
 	}
 
+	return nil
+}
+
+func (a *App) compactSuggestions(arg string) []suggestion {
+	lowerArg := strings.ToLower(arg)
+	if lowerArg != "" {
+		if options := filteredOptions(lowerArg, "/compact", compactStatusOptions); len(options) > 0 {
+			return options
+		}
+		if options := filteredOptions(lowerArg, "/compact", compactOffOptions); len(options) > 0 {
+			return options
+		}
+	}
+
+	// Keep the existing "auto" prefix for thresholds, but always insert the
+	// simpler canonical "/compact N%" form.
+	rawThreshold := strings.TrimSpace(strings.TrimPrefix(lowerArg, "auto"))
+	curPct := 0
+	if cfg := a.eng.Config(); cfg != nil {
+		curPct = cfg.Settings.Sessions.AutoCompactPercent
+	}
+	var out []suggestion
+	for _, pct := range config.AutoCompactPresets {
+		label := config.FormatAutoCompactPercent(pct)
+		if rawThreshold != "" && !strings.HasPrefix(label, rawThreshold) && !strings.HasPrefix(strings.TrimSuffix(label, "%"), rawThreshold) {
+			continue
+		}
+		description := fmt.Sprintf("auto-compact at safe boundaries when context reaches ≥%d%%", pct)
+		if pct == 0 {
+			description = "disable automatic compaction"
+		}
+		out = append(out, suggestion{
+			label:       label,
+			description: description,
+			insertText:  "/compact " + label,
+			active:      pct == curPct,
+		})
+	}
+	return out
+}
+
+func (a *App) sandboxSuggestions(rawArg string) []suggestion {
+	lowerArg := strings.ToLower(rawArg)
+	trimmedArg := strings.TrimSpace(lowerArg)
+	fields := strings.Fields(trimmedArg)
+	if len(fields) == 0 {
+		return filteredOptions("", "/sandbox", sandboxRootOptions)
+	}
+	if len(fields) == 1 && !strings.HasSuffix(lowerArg, " ") {
+		input := fields[0]
+		if canonicalOption(input, sandboxNetworkOptions) == "net" {
+			// Exact "net"/"network" input still shows the policy choices; a
+			// partial "n" continues to show the root command options.
+			if input == "net" || input == "network" {
+				return a.sandboxPolicySuggestions("")
+			}
+			return filteredOptions(input, "/sandbox", sandboxNetworkOptions)
+		}
+		return filteredOptions(input, "/sandbox", sandboxRootOptions)
+	}
+
+	// Match exact "net" or its "network" alias, then complete offline/online values.
+	if canonicalOption(fields[0], sandboxNetworkOptions) != "net" {
+		return nil
+	}
+	policyInput := strings.TrimSpace(strings.TrimPrefix(trimmedArg, fields[0]))
+	return a.sandboxPolicySuggestions(policyInput)
+}
+
+func (a *App) sandboxPolicySuggestions(input string) []suggestion {
+	options := append([]commandOption{}, sandboxOfflineOptions...)
+	options = append(options, sandboxOnlineOptions...)
+	return filteredOptions(input, "/sandbox net", options)
+}
+
+func (a *App) agentSuggestions(argPrefix string) []suggestion {
+	if cfg := a.eng.Config(); cfg != nil {
+		var out []suggestion
+		for _, name := range cfg.AgentNames() {
+			if argPrefix != "" && !strings.Contains(strings.ToLower(name), argPrefix) {
+				continue
+			}
+			agent, _ := cfg.Agent(name)
+			out = append(out, suggestion{
+				label:       name,
+				description: agent.Description,
+				insertText:  "/agent " + name,
+				active:      name == a.agentName,
+			})
+		}
+		return out
+	}
+	return nil
+}
+
+func (a *App) modelSuggestions(argPrefix string) []suggestion {
+	if cfg := a.eng.Config(); cfg != nil {
+		var out []suggestion
+		for _, name := range cfg.ModelNames() {
+			if argPrefix != "" && !strings.Contains(strings.ToLower(name), argPrefix) {
+				continue
+			}
+			prof, _ := cfg.Model(name)
+			out = append(out, suggestion{
+				label:       name,
+				description: prof.Model + " (" + prof.Dialect + ")",
+				insertText:  "/model " + name,
+				active:      name == a.modelProfile,
+			})
+		}
+		return out
+	}
 	return nil
 }
 

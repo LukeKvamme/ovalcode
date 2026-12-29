@@ -815,7 +815,7 @@ func (r *paneRenderer) renderThinkingPane(entries []entrySnap, cfg renderConfig)
 		blocks = append(blocks, rendered)
 	}
 	if len(blocks) == 0 {
-		return fitPaneLines(cfg.theme.metaMuted.Width(innerW).Render("Live model reasoning streams here.\n\nUse /effort high (or /thinking high) to increase reasoning."), cfg.thinkW)
+		return fitPaneLines(cfg.theme.metaMuted.Width(innerW).Render("Live model reasoning streams here.\n\nUse /thinking high to increase reasoning (alias: /effort)."), cfg.thinkW)
 	}
 	return fitPaneLines(strings.Join(blocks, "\n"), cfg.thinkW)
 }

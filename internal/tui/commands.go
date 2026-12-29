@@ -49,19 +49,42 @@ func (a *App) handleRefreshCommand() tea.Cmd {
 	return cmd
 }
 
+func canonicalSlashCommand(cmd string) string {
+	for _, command := range slashCommands {
+		if cmd == command.name {
+			return command.name
+		}
+		for _, alias := range command.aliases {
+			if cmd == alias {
+				return command.name
+			}
+		}
+	}
+	return cmd
+}
+
+func canonicalOption(input string, options []commandOption) string {
+	normalized := strings.ToLower(strings.TrimSpace(input))
+	for _, option := range options {
+		if optionExactMatch(normalized, option) {
+			return option.name
+		}
+	}
+	return normalized
+}
+
 func (a *App) handleSlashCommand(raw string) tea.Cmd {
-	fields := strings.Fields(raw)
-	if len(fields) == 0 {
+	cmd, arg := commandInvocation(raw)
+	if cmd == "" {
 		return nil
 	}
-	cmd := strings.ToLower(fields[0])
-	arg := strings.TrimSpace(strings.TrimPrefix(raw, fields[0]))
+	cmd = canonicalSlashCommand(cmd)
 
 	switch cmd {
-	case "/quit", "/exit":
+	case "/quit":
 		return tea.Quit
 
-	case "/refresh", "/reload":
+	case "/refresh":
 		return a.handleRefreshCommand()
 
 	case "/help":
@@ -83,7 +106,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		return nil
 
 	case "/git":
-		sub := strings.ToLower(strings.TrimSpace(arg))
+		sub := canonicalOption(arg, gitOptions)
 		switch sub {
 		case "":
 			if a.gitOpen {
@@ -91,15 +114,15 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 				return nil
 			}
 			return a.openGitPanel(0)
-		case "changes", "status", "diff":
+		case "changes":
 			return a.openGitPanel(0)
-		case "sync", "remote", "push", "pull", "fetch":
+		case "sync":
 			return a.openGitPanel(1)
-		case "branches", "branch", "br":
+		case "branches":
 			return a.openGitPanel(2)
-		case "worktrees", "worktree", "wt":
+		case "worktrees":
 			return a.openGitPanel(3)
-		case "history", "log", "tree", "graph":
+		case "history":
 			return a.openGitPanel(4)
 		default:
 			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /git [changes|sync|branches|worktrees|history]"})
@@ -147,10 +170,10 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		}
 		return nil
 
-	case "/show-thinking":
+	case "/thinking-box":
 		next, err := parseToggleArg(arg, a.showThinkingTile)
 		if err != nil {
-			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /show-thinking [on|off]"})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /thinking-box [on|off]"})
 			return nil
 		}
 		a.showThinkingTile = next
@@ -164,10 +187,10 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		a.relayout()
 		return nil
 
-	case "/show-tools":
+	case "/tool-box":
 		next, err := parseToggleArg(arg, a.showToolsTile)
 		if err != nil {
-			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /show-tools [on|off]"})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /tool-box [on|off]"})
 			return nil
 		}
 		a.showToolsTile = next
@@ -181,11 +204,11 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		a.relayout()
 		return nil
 
-	case "/thinking", "/effort":
+	case "/thinking":
 		if arg == "" {
 			a.appendLocalEntry(viewEntry{
 				kind: entryInfo,
-				text: fmt.Sprintf("Current thinking/effort: %s\nUsage: /thinking <level> or /effort <level>\nLevels: %s\n(Use /default effort to save as default)",
+				text: fmt.Sprintf("Current thinking/effort: %s\nUsage: /thinking <level> (alias: /effort)\nLevels: %s\n(Use /default thinking to save as default)",
 					a.thinkingLevel, strings.Join(config.ThinkingLevels, ", ")),
 			})
 			return nil
@@ -196,7 +219,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		return nil
 
 	case "/default":
-		sub := strings.ToLower(strings.TrimSpace(arg))
+		sub := canonicalOption(arg, defaultOptions)
 		switch sub {
 		case "", "all":
 			if _, err := a.eng.SaveDefaults(); err != nil {
@@ -211,7 +234,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 				a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
 			}
 		default:
-			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /default [all|model|effort|thinking]"})
+			a.appendLocalEntry(viewEntry{kind: entryError, text: "Usage: /default [all|model|thinking]"})
 		}
 		return nil
 
@@ -219,7 +242,7 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 		if arg == "" {
 			return a.openModelPicker()
 		}
-		if strings.EqualFold(arg, "default") || strings.EqualFold(arg, "set-default") {
+		if canonicalOption(arg, modelDefaultOptions) == "default" {
 			if _, err := a.eng.SaveDefaultModel(); err != nil {
 				a.appendLocalEntry(viewEntry{kind: entryError, text: err.Error()})
 			}
@@ -332,7 +355,7 @@ func (a *App) handleSandboxSlashCommand(_, arg string) tea.Cmd {
 	sub := ""
 	subArg := ""
 	if len(parts) > 0 {
-		sub = parts[0]
+		sub = canonicalOption(parts[0], append(append([]commandOption{}, sandboxStatusOptions...), sandboxNetworkOptions...))
 	}
 	if len(parts) > 1 {
 		subArg = parts[1]
@@ -353,12 +376,13 @@ func (a *App) handleSandboxSlashCommand(_, arg string) tea.Cmd {
 			return slashResultMsg{output: fmt.Sprintf("Sandbox: backend=%s, state=%s, network=%s (id=%s)%s",
 				st.Backend, st.State, st.NetworkMode, st.DisplayName, extra)}
 		}
-	case "net", "network":
+	case "net":
 		var policy string
-		switch subArg {
-		case "offline", "off", "deny", "deny_all", "deny-all":
+		policyOptions := append(append([]commandOption{}, sandboxOfflineOptions...), sandboxOnlineOptions...)
+		switch canonicalOption(subArg, policyOptions) {
+		case "offline":
 			policy = config.NetworkPolicyDenyAll
-		case "online", "on", "allow", "allow_all", "allow-all":
+		case "online":
 			policy = config.NetworkPolicyAllowAll
 		default:
 			a.appendLocalEntry(viewEntry{
