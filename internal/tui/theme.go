@@ -55,6 +55,7 @@ var builtinThemeOrder = []string{
 	"gruvbox-dark",
 	"emacs-ansi",
 	"monochrome",
+	"high-contrast",
 }
 
 var builtinThemes = map[string]ThemeSpec{
@@ -212,6 +213,32 @@ var builtinThemes = map[string]ThemeSpec{
 			"orange":       "15",
 			"red":          "15",
 			"comment":      "8",
+		},
+	},
+	"high-contrast": {
+		Name:        "high-contrast",
+		Description: "Maximum-contrast dark palette with thick focus borders",
+		Border:      "thick",
+		Palette: map[string]string{
+			"bg_bar":       "#000000",
+			"bg_surface":   "#161616",
+			"bg_selection": "#ffffff",
+			"fg_primary":   "#ffffff",
+			"fg_secondary": "#e6e6e6",
+			"fg_muted":     "#b8b8b8",
+			"fg_selection": "#000000",
+			"border":       "#9e9e9e",
+			"border_focus": "#00e5ff",
+			"accent":       "#00e5ff",
+			"accent_alt":   "#ff80ff",
+			"cyan":         "#5ce1ff",
+			"green":        "#4dff88",
+			"green_bg":     "#003314",
+			"yellow":       "#ffe047",
+			"yellow_bg":    "#332b00",
+			"orange":       "#ffaa33",
+			"red":          "#ff5c77",
+			"comment":      "#b8b8b8",
 		},
 	},
 }

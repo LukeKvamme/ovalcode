@@ -10,7 +10,7 @@ import (
 	"github.com/LukeKvamme/ovalcode/internal/config"
 )
 
-const settingsBaseRowCount = 11
+const settingsBaseRowCount = 13
 
 func settingsTotalRows() int {
 	return settingsBaseRowCount
@@ -215,6 +215,15 @@ func (a *App) applySettingRow(row, dir int, activate bool) tea.Cmd {
 			return nil
 		}
 		a.settingsMsg = fmt.Sprintf("✓ Theme set to %s (saved)", next.Name)
+
+	case 11: // Reduced motion (static spinner & status glyphs)
+		a.reducedMotion = !a.reducedMotion
+		a.settingsMsg = fmt.Sprintf("✓ Reduced motion %s", onOff(a.reducedMotion))
+
+	case 12: // Compact density (tighter spacing & 1-row minimum composer)
+		a.compactDensity = !a.compactDensity
+		a.relayout()
+		a.settingsMsg = fmt.Sprintf("✓ Compact density %s", onOff(a.compactDensity))
 	}
 	return nil
 }
@@ -354,6 +363,16 @@ func (a *App) renderSettingsPanel(width, height int) string {
 			label: "Theme",
 			value: badgeVal(a.themeName),
 			desc:  "Live UI/Markdown/diagram theme (←/→ or ~/.oval/themes/*.json)",
+		},
+		{
+			label: "Reduced motion",
+			value: badgeBool(a.reducedMotion),
+			desc:  "Disable spinner animation; keep static text & symbol status cues",
+		},
+		{
+			label: "Compact density",
+			value: badgeBool(a.compactDensity),
+			desc:  "Tighter chat turn spacing and 1-row minimum composer height",
 		},
 	}
 

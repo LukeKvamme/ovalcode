@@ -232,6 +232,8 @@ type App struct {
 	helpTab          int
 	showThinkingTile bool
 	showToolsTile    bool
+	reducedMotion    bool
+	compactDensity   bool
 	railPct          int // right-rail width percentage (0 -> default 44, clamped 25..65)
 	thinkingSplitPct int // Thinking tile height share when both tiles visible (0 -> 50, clamped 25..75)
 	focusedTile      string // "", "thinking", "tools"
@@ -496,6 +498,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case spinner.TickMsg:
+		if a.reducedMotion {
+			return a, nil
+		}
 		// Only animate the spinner in the 1-line footer; never rebuild viewport content on ticks.
 		var cmd tea.Cmd
 		a.spin, cmd = a.spin.Update(m)
@@ -1197,7 +1202,10 @@ func (a *App) layout() {
 }
 
 func (a *App) desiredComposerInnerHeight() int {
-	const minRows = 3
+	minRows := 3
+	if a.compactDensity {
+		minRows = 1
+	}
 	maxRows := 8
 	if a.height > 0 {
 		maxRows = min(8, max(minRows, a.height/4))
@@ -1456,6 +1464,7 @@ func (a *App) currentRenderConfig() renderConfig {
 		expandTools:        a.expandTools,
 		expandOverrides:    cloneBoolMapUint64(a.expandOverrides),
 		collapsedCode:      cloneBoolMapString(a.collapsedCode),
+		compactDensity:     a.compactDensity,
 		turnActive:         a.turnActive,
 		thinkingLevel:      a.thinkingLevel,
 		theme:              a.theme,

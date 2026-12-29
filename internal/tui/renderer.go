@@ -115,6 +115,7 @@ type renderConfig struct {
 	expandTools        bool
 	expandOverrides    map[uint64]bool
 	collapsedCode      map[string]bool
+	compactDensity     bool
 	turnActive         bool
 	thinkingLevel      string
 	theme              theme
@@ -375,6 +376,12 @@ func (r *paneRenderer) renderChatPaneWithHits(entries []entrySnap, cfg renderCon
 
 	var blocks []string
 	var hits []hitRegion
+	sep := "\n\n"
+	sepLines := 1
+	if cfg.compactDensity {
+		sep = "\n"
+		sepLines = 0
+	}
 	curLine := 0
 	lastIdx := len(entries) - 1
 	for _, turn := range turns {
@@ -383,7 +390,7 @@ func (r *paneRenderer) renderChatPaneWithHits(entries []entrySnap, cfg renderCon
 		turnLine := 0
 		appendTurnPart := func(part string, partHits []hitRegion) {
 			if len(turnParts) > 0 {
-				turnLine++ // "\n\n" separator inside turn
+				turnLine += sepLines
 			}
 			for _, hr := range partHits {
 				hr.pane = "chat"
@@ -442,18 +449,18 @@ func (r *paneRenderer) renderChatPaneWithHits(entries []entrySnap, cfg renderCon
 
 		if len(turnParts) > 0 {
 			if len(blocks) > 0 {
-				curLine++ // "\n\n" separator between turns
+				curLine += sepLines
 			}
 			for _, hr := range turnHits {
 				hr.line += curLine
 				hits = append(hits, hr)
 			}
-			joined := strings.Join(turnParts, "\n\n")
+			joined := strings.Join(turnParts, sep)
 			blocks = append(blocks, joined)
 			curLine += strings.Count(joined, "\n") + 1
 		}
 	}
-	return fitPaneLines(strings.Join(blocks, "\n\n"), cfg.chatW), hits
+	return fitPaneLines(strings.Join(blocks, sep), cfg.chatW), hits
 }
 
 func renderUserPrompt(text string, w int, th theme) string {
@@ -1061,7 +1068,7 @@ func (p *streamPipeline) updateConfig(cfg renderConfig, forceDirty paneMask) {
 	if cfg.toolsW != prev.toolsW || cfg.showToolsTile != prev.showToolsTile {
 		dirty |= paneTools
 	}
-	if cfg.expandTools != prev.expandTools || !boolMapsEqualUint64(cfg.expandOverrides, prev.expandOverrides) {
+	if cfg.expandTools != prev.expandTools || cfg.compactDensity != prev.compactDensity || !boolMapsEqualUint64(cfg.expandOverrides, prev.expandOverrides) {
 		dirty |= paneChat | paneTools
 	}
 	if !boolMapsEqualString(cfg.collapsedCode, prev.collapsedCode) {

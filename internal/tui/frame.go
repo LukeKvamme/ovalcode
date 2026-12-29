@@ -176,9 +176,9 @@ func (a *App) renderFooter() string {
 		}
 		switch {
 		case pct >= 85 || (autoCompactPct > 0 && pct >= autoCompactPct):
-			ctxSeg = a.theme.errBanner.Render(ctxPlain)
+			ctxSeg = a.theme.errBanner.Render(ctxPlain + "!!")
 		case pct >= 70 || (autoCompactPct > 0 && pct >= autoCompactPct-10):
-			ctxSeg = a.theme.warnBanner.Render(ctxPlain)
+			ctxSeg = a.theme.warnBanner.Render(ctxPlain + "!")
 		default:
 			ctxSeg = ctxPlain
 		}
@@ -197,6 +197,10 @@ func (a *App) renderFooter() string {
 	speedSeg := strings.Join(speedParts, " ")
 
 	// 4. Activity state (distinguish local Prefilling vs Generating + live elapsed timer).
+	spinGlyph := a.spin.View()
+	if a.reducedMotion {
+		spinGlyph = "•"
+	}
 	state := "Idle"
 	if a.turnActive {
 		phase := "Prefilling…"
@@ -206,9 +210,9 @@ func (a *App) renderFooter() string {
 		if !a.turnStartedAt.IsZero() {
 			phase += " " + formatElapsed(a.now().Sub(a.turnStartedAt))
 		}
-		state = a.spin.View() + " " + phase
+		state = spinGlyph + " " + phase
 	} else if a.compactActive {
-		state = a.spin.View() + " Compacting"
+		state = spinGlyph + " Compacting"
 	}
 
 	scrollSeg := ""

@@ -108,18 +108,18 @@ func TestFooterContextPressureColorCoding(t *testing.T) {
 		t.Fatalf("expected unstyled context string %q in footer %q", ctxPlain, plain)
 	}
 
-	// 75%: yellow warnBanner.
+	// 75%: yellow warnBanner + non-color '!' cue.
 	app.contextUsed = 7500
 	warn := app.renderFooter()
-	wantWarn := app.theme.warnBanner.Render("7.5k/10k (75%)")
+	wantWarn := app.theme.warnBanner.Render("7.5k/10k (75%)!")
 	if !strings.Contains(warn, wantWarn) {
 		t.Fatalf("expected warn-styled context string in footer %q", warn)
 	}
 
-	// 90%: red errBanner.
+	// 90%: red errBanner + non-color '!!' cue.
 	app.contextUsed = 9000
 	crit := app.renderFooter()
-	wantCrit := app.theme.errBanner.Render("9.0k/10k (90%)")
+	wantCrit := app.theme.errBanner.Render("9.0k/10k (90%)!!")
 	if !strings.Contains(crit, wantCrit) {
 		t.Fatalf("expected err-styled context string in footer %q", crit)
 	}
@@ -127,11 +127,11 @@ func TestFooterContextPressureColorCoding(t *testing.T) {
 	// Custom auto-compact threshold (65%) shifts warn/err down accordingly.
 	cfg.Settings.Sessions.AutoCompactPercent = 65
 	app.contextUsed = 6000 // 60% >= 65-10 -> warn
-	if !strings.Contains(app.renderFooter(), app.theme.warnBanner.Render("6.0k/10k (60%)")) {
+	if !strings.Contains(app.renderFooter(), app.theme.warnBanner.Render("6.0k/10k (60%)!")) {
 		t.Fatalf("expected warn-styled context string near auto-compact threshold")
 	}
 	app.contextUsed = 6500 // 65% >= 65 -> err
-	if !strings.Contains(app.renderFooter(), app.theme.errBanner.Render("6.5k/10k (65%)")) {
+	if !strings.Contains(app.renderFooter(), app.theme.errBanner.Render("6.5k/10k (65%)!!")) {
 		t.Fatalf("expected err-styled context string at auto-compact threshold")
 	}
 }
