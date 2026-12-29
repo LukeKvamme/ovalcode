@@ -45,9 +45,16 @@ type theme struct {
 	suggestActive  lipgloss.Style
 
 	// Chat / Thinking / Tools / Banners / Selection
-	userLabel      lipgloss.Style
-	assistantLabel lipgloss.Style
-	thinkingBlock  lipgloss.Style
+	userLabel        lipgloss.Style
+	hasUserPromptBG  bool
+	userPromptPad    lipgloss.Style
+	userPromptPfx    lipgloss.Style
+	userPromptText   lipgloss.Style
+	assistantLabel   lipgloss.Style
+	chatThinkSummary lipgloss.Style
+	chatToolSummary  lipgloss.Style
+	chatRoundSep     lipgloss.Style
+	thinkingBlock    lipgloss.Style
 	thinkingProse  lipgloss.Style
 	toolHeader     lipgloss.Style
 	toolHeaderErr  lipgloss.Style

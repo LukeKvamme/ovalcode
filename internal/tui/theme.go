@@ -537,6 +537,9 @@ func compileTheme(spec ThemeSpec) theme {
 		// Chat / Thinking / Tools / Banners
 		userLabel:      ov("chat.user", fg("cyan").Bold(true)),
 		assistantLabel: ov("chat.assistant", fg("green").Bold(true)),
+		chatThinkSummary: ov("chat.thinking.summary", fg("accent_alt")),
+		chatToolSummary:  ov("chat.tool.summary", fg("orange")),
+		chatRoundSep:     ov("chat.round.sep", fg("border")),
 		thinkingBlock:  ov("chat.thinking", applyColorBorderFG(fg("fg_muted").Italic(true).Border(lipgloss.NormalBorder(), false, false, false, true).PaddingLeft(1), tok("border"))),
 		thinkingProse:  ov("tile.thinking.prose", fg("fg_secondary").Italic(true)),
 		toolHeader:     ov("tool.header", fg("yellow").Bold(true)),
@@ -605,6 +608,20 @@ func compileTheme(spec ThemeSpec) theme {
 		mmNoteBorder:     ov("mermaid.note.border", fg("yellow")),
 		mmNoteText:       ov("mermaid.note.text", fg("fg_secondary").Italic(true)),
 		mmCaption:        ov("mermaid.caption", fg("fg_muted").Italic(true)),
+	}
+
+	// Build cohesive user prompt band styles with zero ANSI-reset holes across the background.
+	bgSurf := tok("bg_surface")
+	if strings.HasPrefix(bgSurf, "#") {
+		t.hasUserPromptBG = true
+		t.userPromptPad = applyColorBG(lipgloss.NewStyle(), bgSurf)
+		t.userPromptPfx = ov("chat.user.prefix", applyColorBG(fg("cyan").Bold(true), bgSurf))
+		t.userPromptText = ov("chat.user.text", applyColorBG(fg("fg_primary"), bgSurf))
+	} else {
+		t.hasUserPromptBG = false
+		t.userPromptPad = fg("cyan").Bold(true)
+		t.userPromptPfx = ov("chat.user.prefix", fg("cyan").Bold(true))
+		t.userPromptText = ov("chat.user.text", fg("fg_primary"))
 	}
 	return t
 }

@@ -283,19 +283,207 @@ func fitPaneLines(rendered string, width int) string {
 
 func (r *paneRenderer) renderChatPane(entries []entrySnap, cfg renderConfig) string {
 	w := max(20, cfg.chatW-1)
-	blocks := make([]string, 0, len(entries))
+
+	type chatTurn struct {
+		user     *entrySnap
+		thinking []*entrySnap
+		tools    []*entrySnap
+		items    []*entrySnap // assistant, info, warning, error, compaction in order
+		// Track which entry index in `entries` is the last entry so streaming detection stays exact.
+		lastIdx  int
+		itemIdxs []int
+	}
+
+	var turns []chatTurn
+	cur := chatTurn{}
+	hasCur := false
+	flush := func() {
+		if hasCur {
+			turns = append(turns, cur)
+			cur = chatTurn{}
+			hasCur = false
+		}
+	}
+
 	for i := range entries {
 		ent := &entries[i]
-		if ent.kind == entryThinking && cfg.hideInlineThinking {
-			continue
+		switch ent.kind {
+		case entryUser:
+			flush()
+			hasCur = true
+			cur.user = ent
+			cur.lastIdx = i
+		case entryCompaction:
+			flush()
+			hasCur = true
+			cur.items = append(cur.items, ent)
+			cur.itemIdxs = append(cur.itemIdxs, i)
+			cur.lastIdx = i
+		case entryThinking:
+			if cfg.hideInlineThinking {
+				continue
+			}
+			hasCur = true
+			cur.thinking = append(cur.thinking, ent)
+			cur.lastIdx = i
+		case entryTool:
+			if cfg.hideInlineTools {
+				continue
+			}
+			hasCur = true
+			cur.tools = append(cur.tools, ent)
+			cur.lastIdx = i
+		default:
+			hasCur = true
+			cur.items = append(cur.items, ent)
+			cur.itemIdxs = append(cur.itemIdxs, i)
+			cur.lastIdx = i
 		}
-		if ent.kind == entryTool && cfg.hideInlineTools {
-			continue
+	}
+	flush()
+
+	var blocks []string
+	lastIdx := len(entries) - 1
+	for _, turn := range turns {
+		var turnParts []string
+		if turn.user != nil {
+			turnParts = append(turnParts, renderUserPrompt(turn.user.text, w, cfg.theme))
 		}
-		isStreaming := cfg.turnActive && i == len(entries)-1 && ent.kind == entryAssistant
-		blocks = append(blocks, r.renderChatEntryCached(ent, w, cfg, isStreaming))
+
+		// Grouped activity block directly underneath the user prompt (Antigravity style):
+		// compact 1-line thinking + 1-line latest tool when collapsed; full thinking +
+		// latest-first tool list when expanded via Ctrl+O.
+		if activity := renderTurnActivity(turn.thinking, turn.tools, w, cfg.theme, cfg.expandTools, cfg.turnActive && turn.lastIdx == lastIdx); activity != "" {
+			turnParts = append(turnParts, activity)
+		}
+
+		assistantHeaderShown := false
+		for j, ent := range turn.items {
+			origIdx := turn.itemIdxs[j]
+			isStreaming := cfg.turnActive && origIdx == lastIdx && ent.kind == entryAssistant
+			rendered := r.renderChatEntryCached(ent, w, cfg, isStreaming)
+			if ent.kind == entryAssistant {
+				if !assistantHeaderShown {
+					rendered = cfg.theme.assistantLabel.Render("ovalcode") + "\n" + rendered
+					assistantHeaderShown = true
+				} else {
+					sep := cfg.theme.chatRoundSep.Render(strings.Repeat("─", min(w, 16)))
+					rendered = sep + "\n" + rendered
+				}
+			}
+			turnParts = append(turnParts, rendered)
+		}
+
+		if len(turnParts) > 0 {
+			blocks = append(blocks, strings.Join(turnParts, "\n\n"))
+		}
 	}
 	return fitPaneLines(strings.Join(blocks, "\n\n"), cfg.chatW)
+}
+
+func renderUserPrompt(text string, w int, th theme) string {
+	innerW := max(10, w-4) // pad/bar (2) + "› " (2) or right pad (1)
+	var rows []string
+	rawLines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	for _, raw := range rawLines {
+		wrapped := lipgloss.NewStyle().Width(innerW).Render(raw)
+		for _, wl := range strings.Split(wrapped, "\n") {
+			padRight := max(0, innerW-lipgloss.Width(wl))
+			prefix := "  "
+			if len(rows) == 0 {
+				prefix = "› "
+			}
+			line := th.userPromptPfx.Render(prefix) + th.userPromptText.Render(wl+strings.Repeat(" ", padRight))
+			if th.hasUserPromptBG {
+				rows = append(rows, th.userPromptPad.Render(" ")+line+th.userPromptPad.Render(" "))
+			} else {
+				rows = append(rows, th.userPromptPad.Render("▌ ")+line)
+			}
+		}
+	}
+	return strings.Join(rows, "\n")
+}
+
+func renderTurnActivity(thinking, tools []*entrySnap, w int, th theme, expanded, turnStreaming bool) string {
+	if len(thinking) == 0 && len(tools) == 0 {
+		return ""
+	}
+	var sections []string
+
+	if !expanded {
+		if len(thinking) > 0 {
+			totalChars := 0
+			for _, ent := range thinking {
+				totalChars += len(ent.text)
+			}
+			lbl := fmt.Sprintf("▸ thinking: %d chars", totalChars)
+			if len(thinking) > 1 {
+				lbl = fmt.Sprintf("▸ thinking: %d chars (%d steps)", totalChars, len(thinking))
+			}
+			if turnStreaming && len(tools) == 0 {
+				lbl += " · Ctrl+O to expand"
+			} else if len(tools) == 0 {
+				lbl += " · Ctrl+O"
+			}
+			sections = append(sections, th.chatThinkSummary.Render(truncateDisplayWidth(lbl, w)))
+		}
+		if len(tools) > 0 {
+			latest := tools[len(tools)-1]
+			status := fmt.Sprintf("✓ %s", latest.duration.Round(time.Millisecond))
+			style := th.chatToolSummary
+			if latest.running {
+				status = "⋯ running"
+			} else if latest.isError {
+				status = fmt.Sprintf("✖ exit %d", latest.exitCode)
+				style = th.toolHeaderErr
+			}
+			args := ""
+			if latest.args != "" {
+				args = "(" + truncateDisplayWidth(latest.args, max(12, w/3)) + ")"
+			}
+			var lbl string
+			if len(tools) == 1 {
+				lbl = fmt.Sprintf("▸ %s%s  %s", latest.toolName, args, status)
+			} else {
+				lbl = fmt.Sprintf("▸ %d tools · latest: %s%s  %s", len(tools), latest.toolName, args, status)
+			}
+			sections = append(sections, style.Render(truncateDisplayWidth(lbl, w)))
+		}
+		return strings.Join(sections, "\n")
+	}
+
+	// Expanded (Ctrl+O): show thinking blocks + full tool list with most recent tool on top.
+	if len(thinking) > 0 {
+		totalChars := 0
+		var bodies []string
+		for _, ent := range thinking {
+			totalChars += len(ent.text)
+			if t := strings.TrimSpace(ent.text); t != "" {
+				bodies = append(bodies, t)
+			}
+		}
+		hdr := fmt.Sprintf("▾ thinking (%d chars)", totalChars)
+		if len(thinking) > 1 {
+			hdr = fmt.Sprintf("▾ thinking (%d steps · %d chars)", len(thinking), totalChars)
+		}
+		block := th.chatThinkSummary.Render(truncateDisplayWidth(hdr, w))
+		if len(bodies) > 0 {
+			block += "\n" + th.thinkingBlock.Width(w).Render(strings.Join(bodies, "\n\n"))
+		}
+		sections = append(sections, block)
+	}
+	if len(tools) > 0 {
+		hdr := fmt.Sprintf("▾ tools (%d calls, latest first)", len(tools))
+		if len(tools) == 1 {
+			hdr = "▾ tool (1 call)"
+		}
+		lines := []string{th.chatToolSummary.Render(truncateDisplayWidth(hdr, w))}
+		for i := len(tools) - 1; i >= 0; i-- {
+			lines = append(lines, renderToolEntryAtWidth(tools[i], w, th, true))
+		}
+		sections = append(sections, strings.Join(lines, "\n"))
+	}
+	return strings.Join(sections, "\n\n")
 }
 
 func (r *paneRenderer) renderChatEntryCached(ent *entrySnap, w int, cfg renderConfig, streaming bool) string {
@@ -327,15 +515,15 @@ func renderChatEntry(ent *entrySnap, w int, th theme, expandTools, streaming boo
 	}
 	switch ent.kind {
 	case entryUser:
-		return th.userLabel.Render("You:") + "\n" + wrapText(ent.text)
+		return renderUserPrompt(ent.text, w, th)
 	case entryThinking:
 		// Keep a constant 1-line height in compact mode (both while streaming and after) to prevent viewport jumping.
 		if !expandTools {
-			return th.metaMuted.Width(w).Render(fmt.Sprintf("▸ [thinking: %d chars — Ctrl+O to expand]", len(ent.text)))
+			return th.chatThinkSummary.Width(w).Render(fmt.Sprintf("▸ thinking: %d chars · Ctrl+O", len(ent.text)))
 		}
 		return th.thinkingBlock.Width(w).Render("thinking: " + strings.TrimSpace(ent.text))
 	case entryAssistant:
-		return th.assistantLabel.Render("ovalcode:") + "\n" + renderMarkdown(ent.text, w, th, streaming)
+		return renderMarkdown(ent.text, w, th, streaming)
 	case entryTool:
 		return renderToolEntryAtWidth(ent, w, th, expandTools)
 	case entryCompaction:
