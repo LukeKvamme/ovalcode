@@ -118,6 +118,9 @@ func (a *App) handleMouseClick(m tea.MouseClickMsg) {
 	if a.modelPickerOpen || a.settingsOpen || a.sessionPickerOpen || a.gitOpen || a.pendingApproval != nil {
 		return
 	}
+	if a.handleComposerClick(m) {
+		return
+	}
 	pos := m.Mouse()
 	target := a.hitTestRightRail(pos.X, pos.Y)
 	switch target {
