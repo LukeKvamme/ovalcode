@@ -292,6 +292,14 @@ type App struct {
 	approvalVP         viewport.Model
 	approvalDiffW      int
 
+	searchOpen      bool
+	searchMode      string // "", "transcript", "history"
+	searchInput     textinput.Model
+	searchMatches   []searchMatch
+	searchMatchIdx  int
+	historyMatches  []historySearchMatch
+	historyMatchIdx int
+
 	suggestions        []suggestion
 	suggestIdx         int
 	suggestPicked      bool
@@ -386,6 +394,10 @@ func NewApp(eng EngineClient) *App {
 	gi.Placeholder = "Commit message..."
 	gi.SetWidth(36)
 
+	sr := textinput.New()
+	sr.Placeholder = "Find in chat..."
+	sr.SetWidth(32)
+
 	gdVP := viewport.New()
 	gdVP.SoftWrap = false
 	gdVP.MouseWheelEnabled = true
@@ -411,6 +423,7 @@ func NewApp(eng EngineClient) *App {
 		modelFilter:      mf,
 		sessionFilter:    sf,
 		gitInput:         gi,
+		searchInput:      sr,
 		composer:         ta,
 		spin:             sp,
 		thinkingLevel:    config.ThinkingAuto,
@@ -708,6 +721,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a.updateSessionPickerKey(m)
 		}
 
+		// When the inline transcript/history search bar is open, route keys directly to it.
+		if a.searchOpen {
+			return a.updateSearchKey(m)
+		}
+
 		// F2 cycles keyboard scroll focus between Composer -> Thinking -> Tools -> Composer.
 		if key == "f2" {
 			a.cycleTileFocus()
@@ -867,6 +885,22 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.toggleLatestEntryOfKind(entryThinking)
 			return a, nil
 
+		case "ctrl+f":
+			a.openTranscriptSearch("")
+			return a, nil
+
+		case "ctrl+r":
+			a.openHistorySearch()
+			return a, nil
+
+		case "alt+[":
+			a.jumpUserTurn(-1)
+			return a, nil
+
+		case "alt+]":
+			a.jumpUserTurn(1)
+			return a, nil
+
 		case "pgup":
 			a.viewport.PageUp()
 			a.followBottom = a.viewport.AtBottom()
@@ -987,6 +1021,8 @@ func (a *App) View() tea.View {
 			parts := []string{header, body}
 			if a.pendingApproval != nil {
 				parts = append(parts, a.renderApprovalBanner())
+			} else if a.searchOpen {
+				parts = append(parts, a.renderSearchBar())
 			} else if len(a.suggestions) > 0 {
 				parts = append(parts, a.renderSuggestionsPopup())
 			}
@@ -1026,6 +1062,9 @@ func (a *App) layout() {
 	}
 	headerH := 1
 	popupH := a.approvalBannerHeight()
+	if popupH == 0 {
+		popupH = a.searchBarHeight()
+	}
 	if popupH == 0 {
 		popupH = a.popupHeight()
 	}
@@ -1413,6 +1452,10 @@ func (a *App) applyRenderFrame(m renderDoneMsg) {
 	if m.hasChat && m.chatW == a.viewport.Width() && !a.selectionHoldsPane("chat") {
 		a.setPaneContent("chat", m.chatOut)
 		a.chatHits = m.chatHits
+		if a.searchOpen && a.searchMode == "transcript" {
+			a.recomputeTranscriptMatches(false)
+			a.refreshSelectionPane("chat")
+		}
 		if a.followBottom {
 			a.viewport.GotoBottom()
 		}

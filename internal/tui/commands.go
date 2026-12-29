@@ -109,6 +109,10 @@ func (a *App) handleSlashCommand(raw string) tea.Cmd {
 	case "/copy":
 		return a.handleCopyCommand(arg)
 
+	case "/find", "/search":
+		a.openTranscriptSearch(arg)
+		return nil
+
 	case "/settings", "/set":
 		if a.settingsOpen {
 			a.closeSettings()

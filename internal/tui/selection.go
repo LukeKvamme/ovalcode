@@ -136,12 +136,16 @@ func (a *App) setPaneContent(pane, raw string) {
 		return
 	}
 	yOff := vp.YOffset()
+	display := raw
+	if pane == "chat" {
+		display = a.applyTranscriptSearchOverlay(display)
+	}
 	if a.sel.active && a.sel.dragged && a.sel.pane == pane {
-		vp.SetContent(highlightContent(raw, a.sel, a.theme.selOpenANSI))
+		vp.SetContent(highlightContent(display, a.sel, a.theme.selOpenANSI))
 		vp.SetYOffset(yOff)
 		return
 	}
-	vp.SetContent(raw)
+	vp.SetContent(display)
 }
 
 func (a *App) refreshSelectionPane(pane string) {
@@ -151,10 +155,14 @@ func (a *App) refreshSelectionPane(pane string) {
 	}
 	raw := a.paneRaw[pane]
 	yOff := vp.YOffset()
+	display := raw
+	if pane == "chat" {
+		display = a.applyTranscriptSearchOverlay(display)
+	}
 	if a.sel.active && a.sel.dragged && a.sel.pane == pane {
-		vp.SetContent(highlightContent(raw, a.sel, a.theme.selOpenANSI))
+		vp.SetContent(highlightContent(display, a.sel, a.theme.selOpenANSI))
 	} else {
-		vp.SetContent(raw)
+		vp.SetContent(display)
 	}
 	vp.SetYOffset(yOff)
 }
