@@ -9,6 +9,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	uv "github.com/charmbracelet/ultraviolet"
 
 	"github.com/LukeKvamme/ovalcode/internal/config"
 	"github.com/LukeKvamme/ovalcode/internal/core"
@@ -176,6 +177,64 @@ func TestHeaderPriorityTruncationPreservesModelAndEffort(t *testing.T) {
 	}
 	if !strings.Contains(unsbxPlain, "effort:high") {
 		t.Fatalf("expected effort pill retained alongside unsandboxed warning at 64 cols, got %q", unsbxPlain)
+	}
+}
+
+func TestHeaderUsesAvailableModelWidthWithoutPaintingUnusedColumns(t *testing.T) {
+	cfg, err := config.Load(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := NewApp(&stubEngine{cfg: cfg, events: make(chan core.Event, 4)})
+	app.theme, _ = LoadTheme("", "catppuccin-mocha")
+	app.branch = "feat/very-long-branch-name-for-testing"
+	app.sandboxBackend = sandbox.BackendBwrap
+	app.sandboxStatus = "running"
+	app.networkMode = config.NetworkPolicyDenyAll
+	const model = "qwen2.5-coder-32b-instruct-q4_k_m"
+	app.modelName = model
+	app.thinkingLevel = "max"
+	app.Update(tea.WindowSizeMsg{Width: 160, Height: 24})
+
+	hdr := app.renderHeader()
+	plain := stripANSI(hdr)
+	if !strings.Contains(plain, model) {
+		t.Fatalf("expected full model name at 160 cols, got %q", plain)
+	}
+	if !strings.Contains(plain, "effort:max") {
+		t.Fatalf("expected effort pill preserved at 160 cols, got %q", plain)
+	}
+	if lipgloss.Width(hdr) > 160 {
+		t.Fatalf("expected header width <= 160, got %d (%q)", lipgloss.Width(hdr), plain)
+	}
+
+	// The header must not paint its background over columns beyond its content.
+	// This keeps the effort pill's background from appearing to bleed rightward.
+	contentWidth := lipgloss.Width(hdr)
+	buf := uv.NewScreenBuffer(160, 1)
+	uv.NewStyledString(hdr).Draw(buf, buf.Bounds())
+	pillBG := app.theme.effortPill.GetBackground()
+	for x := contentWidth; x < buf.Width(); x++ {
+		cell := buf.CellAt(x, 0)
+		if cell != nil && cell.Style.Bg != nil {
+			t.Fatalf("header painted unused column %d with background %v; content width=%d", x, cell.Style.Bg, contentWidth)
+		}
+	}
+	pillStart := strings.Index(plain, "effort:max")
+	if pillStart < 0 {
+		t.Fatal("effort pill missing from plain header")
+	}
+	pillStart = lipgloss.Width(plain[:pillStart])
+	for x := pillStart; x < pillStart+len("effort:max"); x++ {
+		cell := buf.CellAt(x, 0)
+		if cell == nil || cell.Style.Bg == nil {
+			t.Fatalf("expected effort text cell %d to retain its background", x)
+		}
+		r1, g1, b1, _ := cell.Style.Bg.RGBA()
+		r2, g2, b2, _ := pillBG.RGBA()
+		if r1 != r2 || g1 != g2 || b1 != b2 {
+			t.Fatalf("effort text cell %d has background %v, want %v", x, cell.Style.Bg, pillBG)
+		}
 	}
 }
 

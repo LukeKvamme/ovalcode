@@ -95,7 +95,7 @@ func (a *App) renderHeader() string {
 		return strings.Join(parts, sep)
 	}
 	modelEffort := func(maxModel int) string {
-		if maxModel <= 0 {
+		if maxModel <= 0 || modelDisplay == "" {
 			return effortPart
 		}
 		return a.theme.modelPill.Render(truncateDisplayWidth(modelDisplay, maxModel)) + " " + effortPart
@@ -104,24 +104,58 @@ func (a *App) renderHeader() string {
 		return a.theme.metaMuted.Render("git:" + truncateDisplayWidth(branchText, maxBranch))
 	}
 
-	candidates := []string{
-		joinHeader(brand, gitPart(24), sandboxFull, modelEffort(32)),
-		joinHeader(brand, gitPart(14), sandboxFull, modelEffort(22)),
-		joinHeader(brand, gitPart(10), sandboxShort, modelEffort(18)),
-		joinHeader(brand, sandboxShort, modelEffort(24)),
-		joinHeader(brand, sandboxShort, modelEffort(14)),
+	// Keep the existing priority order, but give the model all the columns left
+	// after the higher-priority segments instead of imposing a fixed cap.
+	type headerCandidate struct {
+		branchWidth int
+		sandbox     string
+		minModel    int
+	}
+	candidates := []headerCandidate{
+		{branchWidth: 24, sandbox: sandboxFull, minModel: 32},
+		{branchWidth: 14, sandbox: sandboxFull, minModel: 22},
+		{branchWidth: 10, sandbox: sandboxShort, minModel: 18},
+		{branchWidth: 0, sandbox: sandboxShort, minModel: 24},
+		{branchWidth: 0, sandbox: sandboxShort, minModel: 14},
 	}
 	if !unsandboxed {
 		candidates = append(candidates,
-			joinHeader(brand, modelEffort(24)),
-			joinHeader(brand, modelEffort(14)),
+			headerCandidate{sandbox: "", minModel: 24},
+			headerCandidate{sandbox: "", minModel: 14},
 		)
 	}
 
 	line := ""
-	for _, cand := range candidates {
-		if lipgloss.Width(cand) <= innerW {
-			line = cand
+	for _, candidate := range candidates {
+		parts := []string{brand}
+		if candidate.branchWidth > 0 {
+			parts = append(parts, gitPart(candidate.branchWidth))
+		}
+		if candidate.sandbox != "" {
+			parts = append(parts, candidate.sandbox)
+		}
+
+		if modelDisplay == "" {
+			candidateLine := joinHeader(append(parts, effortPart)...)
+			if lipgloss.Width(candidateLine) <= innerW {
+				line = candidateLine
+				break
+			}
+			continue
+		}
+
+		// modelEffort adds one space between the model and effort pill. The
+		// remaining columns belong to the model, including when the full name
+		// is shorter than the candidate's minimum.
+		withEffort := joinHeader(append(parts, effortPart)...)
+		available := innerW - lipgloss.Width(withEffort) - 1
+		required := min(candidate.minModel, lipgloss.Width(modelDisplay))
+		if available < required {
+			continue
+		}
+		candidateLine := joinHeader(append(parts, modelEffort(available))...)
+		if lipgloss.Width(candidateLine) <= innerW {
+			line = candidateLine
 			break
 		}
 	}
@@ -141,7 +175,10 @@ func (a *App) renderHeader() string {
 			line = effortPart
 		}
 	}
-	return a.theme.headerBar.Width(a.width).MaxWidth(a.width).MaxHeight(1).Render(line)
+	// Do not pad the header to the terminal width. JoinVertical adds unstyled
+	// spacing between panes, while a styled Width here paints the unused right
+	// side with the header background and can make the pill appear to bleed.
+	return a.theme.headerBar.MaxWidth(a.width).MaxHeight(1).Render(line)
 }
 
 func (a *App) renderFooter() string {
